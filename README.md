@@ -41,6 +41,7 @@ npm run typecheck  # TypeScript 严格类型检查
 
 ## 安全说明（重要）
 
+- **分层现状（诚实说明）**：视图/组件已不再直连 db 层（统一经 `modules/save` 的查询/维护服务与各 store）；但 `engine ⇄ ai` 仍存在目录级双向依赖（`proposal-verifier` 复用 `output-validator.checkReferences`，反向为 `ai-service` 等引用 engine 类型与注册表），拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。
 - 本项目为纯静态网页，浏览器内的 API Key **无法对使用者本人保密**。密钥默认仅保存在当前会话内存中；只有用户明确勾选「本地保存」时才**以明文写入浏览器 IndexedDB**（随 AI 配置文件同库，不再有 localStorage 副本），删除该配置或「清空所有本地数据」时一并清除。
 - 密钥不会写入源码、版本控制、日志或导出的存档文件；供应商错误信息会脱敏。
 - 部分 AI 服务商不允许浏览器跨域（CORS）直连。引擎会明确提示 CORS 限制，并提供兼容的服务地址或可选后端代理方案说明，不会通过关闭浏览器安全机制解决。
@@ -52,7 +53,7 @@ src/
   app/          路由、布局、Pinia stores（world / game / settings / ai-config，仅编排，不含规则实现）
   components/   common / plugin 组件
   modules/      world / engine / ai / memory / narrative / save / plugin 领域模块
-  db/           IndexedDB 薄封装 + Repository 层（19 个对象仓库）
+  db/           IndexedDB 薄封装 + Repository 层（20 个对象仓库）
   types/        全部核心类型定义（唯一类型源头）
   views/        Home / Game / WorldEditor / Character / Inventory / Quest / Map / Relationships / Journal / Memory / Save / Settings / AiSettings / Plugin / Debug
   styles/       tokens.css / global.css（CSS Variables 主题）

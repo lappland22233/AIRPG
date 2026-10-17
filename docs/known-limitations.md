@@ -2,6 +2,16 @@
 
 > 诚实工程原则：以下为当前版本（v0.1.0）真实存在的限制，不回避、不伪装为已实现。
 
+## 2026-10-18 审查修复后仍然存在的结构性事项
+
+- **模块依赖环**：`engine ⇄ ai` 仍为值级双向依赖（`engine/proposal-verifier` 复用 `ai/output-validator.checkReferences`；`ai/*` 大量引用 engine 注册表与状态类型）。`engine ⇄ relations` 亦为双向（6 处 engine → `relations/favorability`，`relations/greetings` → `engine/time-engine`）。未做契约层拆分。
+- **store 未拆分**：`app/stores/game.ts` 仍同时承担回合编排、AI 提议落地、叙事生成与 UI 快照；`turnId` 字典序契约、图遍历与 `startingGold` 常量仍在 store 内。`game-proposals.ts` / `game-narration.ts` 的拆分尚未进行。
+- **长函数/长文件**：`game-state.applyEvent`（约 430 行 switch）、`AiService.generate`（约 190 行）、`turn-pipeline.ts`（约 800 行）、`game.ts`、`SaveView.vue` / `GameView.vue` 仍未拆分。
+- **剩余死代码**：`ai/token-stats.ts` 的 `aggregateUsage` / `cacheHitRates`、`engine/random-source.ts` 的 `records` 字段与 `RecordingRandom`、`plugin/ui-registry.ts` 的 `unregister*` / `listPluginComponents`、`db/migrations.ts` 的 `MIGRATIONS`（未接入升级路径）尚未处置。
+- **`relationships` 对象仓库**：`schema.ts` 中声明但没有任何读写方（空 store），删除需要数据库版本迁移，暂保留并在此声明。
+- **可访问性未全量核验**：`global.css` 已有 `:focus-visible` 与 `prefers-reduced-motion` 降级；但 `GameView` / `CharacterView` / `InventoryView` / `QuestView` / `MapView` / `RelationshipsView` / `JournalView` 仍缺 `aria-*` / `<label>` 覆盖，未按 Web Interface Guidelines 逐条审核（对比度、键盘路径、焦点管理、响应式断点）。
+- **魔法数字仍有残留**：fixpoint 上界已命名为 `MAX_DERIVE_ITERATIONS`，但好感度上限、topK 默认值、重试策略、`startingGold` 等仍以字面量分散在多处。
+
 ## 引擎与状态
 
 - **权威状态为事件溯源**：`GameRuntime.load` 只读事件日志（快照 + 增量）重建状态。实体文档（characters/quests/items）仅作查询缓存。因此父时间线与分支共存时，同一领域 ID 的实体查询缓存可能相互覆盖——权威状态不受影响。

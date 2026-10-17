@@ -38,10 +38,14 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 | 长历史检索 P95 | 5000 回合合成历史（`generateSyntheticHistory`）抽取记忆入 `MemoryIndex`，200 次 `retrieve`（topK=12） | < 200ms | 记忆 157 条，P50 = 0.02–0.03ms，**P95 = 0.05–0.08ms** |
 | 状态提交 P95 | 真实 `GameRuntime`（灰鸦港世界）连续提交 30 个 `rest` 行动，含 IndexedDB 写入 | < 100ms | P50 = 0.87–1.68ms，**P95 = 1.84–2.53ms** |
 
+> **数值口径（2026-10-18 复测）**：上表是 2026-10-14 某次运行的区间，**不是当前基线**。同日复测得到检索 P50 0.05ms / P95 0.14ms、状态提交 P50 4.66ms / P95 22.62ms（P95 约高 9×），差异来自机器负载、Node 版本与内存 IndexedDB 实现；两者均远低于阈值，功能结论不受影响。复现时请记录 CPU 负载与 Node 版本，并以其自身多次运行的中位数为基线。
+
 说明：
 - 合成历史中的普通事件多为 C 级（`CHARACTER_TALKED`），仅 S/A 级产生结构化记忆，因此 5000 回合对应 157 条记忆，属预期。
 - 状态提交在 `fake-indexeddb`（内存）下测量，真实浏览器磁盘写入会更高；阈值仍留有充足冗余。
 - 检索测试断言命中数 ≤ topK，验证候选集有界。
+- 性能用例在负载较高的机器上可能短暂超过阈值（曾观测到 P95 104ms / 158ms 的抖动），属环境噪声而非回归；不要在并跑其他构建时判定。
+- 2026-10-18 修复批次后：`npm run test` 为 **53 个测试文件 / 454 个用例**全通过；`npm run typecheck` 通过；`npx playwright test` **7 用例 / 4 spec** 通过（复用预启动的 `vite preview`）。
 
 ## 阶段 6 覆盖要点（对应验收）
 

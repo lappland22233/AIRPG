@@ -26,7 +26,7 @@ export interface PromptMessage {
 
 export interface BuiltPrompt {
   messages: PromptMessage[];
-  /** 稳定前缀的 SHA-256（缓存键组成部分，阶段 5） */
+  /** 稳定前缀的 FNV-1a 哈希（缓存键组成部分；仅作键，不用于安全场景） */
   stablePrefixHash: string;
   promptVersion: string;
 }

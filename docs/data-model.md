@@ -492,7 +492,10 @@ interface ObjectiveProgress {
   targetId?: EntityId; required: number; current: number;
   completed: boolean; dynamicRule?: RuleCondition;  // 动态目标
 }
-interface QuestHistoryEntry { from: QuestStatus | null; to: QuestStatus; at: number; eventId: EventId; note?: string }
+interface QuestHistoryEntry {
+  from: QuestStatus | null; to: QuestStatus; at: number; eventId: EventId; note?: string;
+  fromStage?: number; toStage?: number;   // 仅 QUEST_STAGE_CHANGED 记录：阶段推进的真实跨度
+}
 ```
 
 任务状态机：`locked →(前置满足) available →(接受) active →(成功条件) completed / (失败条件|超时) failed →(主动放弃) abandoned`。状态只能由 quest-engine 依据事件推进，AI 叙述不能直接改状态。

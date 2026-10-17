@@ -23,23 +23,17 @@ import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository
 import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { countPlayerTurns } from "@/modules/engine/turn-count";
 
 const STATE_STORES: StoreName[] = ["characters", "quests", "items", "locations", "gameStates"];
 
 /**
- * 从事件日志推导回合数：一次 submit = 一个非系统来源行动。
- * CHARACTER_SPAWNED / COMBAT_STARTED 由系统行动产生，不计入回合。
+ * 从事件日志推导回合数（P2-3：转发到引擎侧唯一实现）。
+ * 除 CHARACTER_SPAWNED / COMBAT_STARTED 外，AI 提议落地批（`ai-prop-*`）与
+ * 玩家确认单条（`ai-confirm-*`）同样不计入回合——修复回档 / 分支 / 导入后回合数被放大。
  */
 export function deriveTurnCount(events: GameEvent[]): number {
-  const systemActions = new Set<string>();
-  for (const e of events) {
-    if (e.type === "CHARACTER_SPAWNED" || e.type === "COMBAT_STARTED") systemActions.add(e.sourceActionId);
-  }
-  const submitActions = new Set<string>();
-  for (const e of events) {
-    if (!systemActions.has(e.sourceActionId)) submitActions.add(e.sourceActionId);
-  }
-  return submitActions.size;
+  return countPlayerTurns(events);
 }
 
 /** 将运行时权威状态落库（实体文档 + 状态头），使存储与内存一致 */

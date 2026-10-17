@@ -27,6 +27,10 @@ export interface QuestHistoryEntry {
   at: number;
   eventId: EventId;
   note?: string;
+  /** 阶段推进的起点（仅 QUEST_STAGE_CHANGED 记录，P2-2：不再用固定 from/to 伪装状态变迁） */
+  fromStage?: number;
+  /** 阶段推进的终点 */
+  toStage?: number;
 }
 
 export interface QuestState {

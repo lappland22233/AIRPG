@@ -74,6 +74,25 @@ export function checkStateIntegrity(state: GameState, memories: MemoryRecord[] =
         detail: `任务 ${quest.id} 历史终点 ${last.to} 与当前状态 ${quest.status} 不一致`,
       });
     }
+    // P2-2：阶段推进记录必须带真实阶段跨度，且最终阶段与当前阶段一致
+    for (const entry of quest.history) {
+      const stageEntry = entry.fromStage !== undefined || entry.toStage !== undefined;
+      if (stageEntry && (entry.fromStage === undefined || entry.toStage === undefined)) {
+        problems.push({
+          severity: "warning",
+          code: "quest_stage_history_incomplete",
+          detail: `任务 ${quest.id} 的阶段历史缺少完整跨度（fromStage/toStage）`,
+        });
+      }
+    }
+    const lastStageChange = [...quest.history].reverse().find((h) => h.toStage !== undefined);
+    if (lastStageChange && lastStageChange.toStage !== quest.stage) {
+      problems.push({
+        severity: "warning",
+        code: "quest_stage_mismatch",
+        detail: `任务 ${quest.id} 阶段历史终点 ${lastStageChange.toStage} 与当前阶段 ${quest.stage} 不一致`,
+      });
+    }
     // 目标进度不得超出需求
     for (const objective of quest.objectives) {
       if (objective.current > objective.required) {

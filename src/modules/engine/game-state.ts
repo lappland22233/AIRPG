@@ -436,9 +436,11 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         if (!canTransition(quest.status, "active")) {
           throw new Error(`applyEvents: 任务状态不允许接受 ${quest.status}`);
         }
+        // from 取真实前态（重复任务可从 completed 重新激活，不能一律写成 available）
+        const from = quest.status;
         quest.status = "active";
         quest.updatedAt = state.worldTime;
-        quest.history.push({ from: "available", to: "active", at: state.worldTime, eventId: event.id });
+        quest.history.push({ from, to: "active", at: state.worldTime, eventId: event.id });
       }
       break;
     }
@@ -462,9 +464,21 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     case "QUEST_STAGE_CHANGED": {
       const quest = state.quests.get(String(p.questId));
       if (quest) {
-        quest.stage = Number(p.toStage);
+        // P2-2：阶段推进不是状态变迁——记录真实阶段跨度（fromStage/toStage），
+        // 而不是 push 一条 from/to 都是 "active" 的伪状态历史
+        const fromStage = quest.stage;
+        const toStage = Number(p.toStage);
+        quest.stage = toStage;
         quest.updatedAt = state.worldTime;
-        quest.history.push({ from: "active", to: "active", at: state.worldTime, eventId: event.id, note: `阶段 → ${p.toStage}` });
+        quest.history.push({
+          from: quest.status,
+          to: quest.status,
+          fromStage,
+          toStage,
+          at: state.worldTime,
+          eventId: event.id,
+          note: `阶段 ${fromStage} → ${toStage}`,
+        });
       }
       break;
     }

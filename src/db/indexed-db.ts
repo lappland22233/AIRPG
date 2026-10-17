@@ -127,7 +127,14 @@ export function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-/** 事务助手：work 中创建的所有请求随事务提交；任一步失败整体回滚 */
+/**
+ * 事务助手：work 中创建的所有请求随事务提交；任一步失败整体回滚。
+ *
+ * P2-18 修复：事件处理器**在调用 work 之前**挂载。旧实现在 `await work(tx)` 之后才挂
+ * `oncomplete`——若 work 中 await 了非 IndexedDB 的 Promise，事务会提前结束，
+ * 之后挂上的 oncomplete 永不触发（调用方永久挂起）。现在既不会漏事件，
+ * 也会在检测到「事务先于 work 结束」时显式告警（写入可能不属于本次事务）。
+ */
 export async function runInTransaction<T>(
   stores: StoreName[],
   mode: IDBTransactionMode,
@@ -135,22 +142,45 @@ export async function runInTransaction<T>(
 ): Promise<T> {
   const db = await openDatabase();
   const tx = db.transaction(stores, mode);
-  let result: T;
+  let finished = false;
+  const completion = new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => {
+      finished = true;
+      resolve();
+    };
+    tx.onerror = () => reject(classifyError(tx.error));
+    tx.onabort = () => {
+      finished = true;
+      reject(classifyError(tx.error ?? new Error("事务中止")));
+    };
+  });
+
+  let result: T | undefined;
+  let workError: unknown;
+  let failed = false;
   try {
     result = await work(tx);
   } catch (error) {
+    failed = true;
+    workError = error;
     try {
       tx.abort();
     } catch {
       /* 已中止则忽略 */
     }
-    throw classifyError(error);
   }
-  return new Promise<T>((resolve, reject) => {
-    tx.oncomplete = () => resolve(result);
-    tx.onerror = () => reject(classifyError(tx.error));
-    tx.onabort = () => reject(classifyError(tx.error ?? new Error("事务中止")));
-  });
+  if (!failed && finished) {
+    console.warn(
+      "[lappland] 事务在回调返回前已结束：work 中 await 了非 IndexedDB 的 Promise，本次写入可能未包含在该事务中",
+    );
+  }
+  try {
+    await completion;
+  } catch (error) {
+    throw failed ? classifyError(workError) : error;
+  }
+  if (failed) throw classifyError(workError);
+  return result as T;
 }
 
 /** 单仓库便捷助手 */

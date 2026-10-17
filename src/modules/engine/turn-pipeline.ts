@@ -52,6 +52,7 @@ import { timelinesRepository, mainTimelineId } from "@/db/repositories/timelines
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import { formulaRegistry } from "./formula/formula-registry";
+import { countPlayerTurns } from "./turn-count";
 
 export class ActionRejectedError extends Error {
   constructor(
@@ -102,39 +103,8 @@ function mainActorOf(events: ProposedEvent[]): string {
   return best;
 }
 
-/**
- * 系统伪行动前缀：AI 提议落地批（`ai-prop-`）与玩家确认单条（`ai-confirm-`）。
- * 它们是独立 GameAction 但不是玩家回合，不得计入 turnCount 兜底统计。
- */
-const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm)-/;
-
-/**
- * 系统伪行动产生的事件类型：spawn_character（CHARACTER_SPAWNED）/ start_combat（COMBAT_STARTED）。
- * 这两类伪行动的 actionId 是随机 uuid（无法按前缀识别），只能按「整批事件类型」识别——
- * spawn_character 与 AI 提议批同属伪行动，只是标识方式不同。
- */
-const PSEUDO_ACTION_EVENT_TYPES = new Set(["CHARACTER_SPAWNED", "COMBAT_STARTED"]);
-
-/**
- * turnCount 兜底统计（状态头缺失时）：按来源行动去重计数，但剔除系统伪行动。
- * 旧实现按 `new Set(events.map(e => e.sourceActionId)).size` 直接计数，
- * spawn_character / start_combat / AI 提议落地批都会污染 turnCount（提议批会更严重）。
- */
-function countPlayerTurns(events: GameEvent[]): number {
-  const byAction = new Map<string, GameEvent[]>();
-  for (const event of events) {
-    const list = byAction.get(event.sourceActionId);
-    if (list) list.push(event);
-    else byAction.set(event.sourceActionId, [event]);
-  }
-  let turns = 0;
-  for (const [actionId, list] of byAction) {
-    if (PSEUDO_ACTION_PREFIX_RE.test(actionId)) continue;
-    if (list.every((e) => PSEUDO_ACTION_EVENT_TYPES.has(e.type))) continue;
-    turns += 1;
-  }
-  return turns;
-}
+/* 回合数兜底统计（countPlayerTurns）的**唯一实现**见 `./turn-count`（P2-3：
+ * 与存档侧的 deriveTurnCount 合并，避免回档 / 导入后 AI 提议批被当成玩家回合）。 */
 
 /** 派生不动点轮次上界（超出后不再应用新派生事件，避免派生风暴写进不可变日志） */
 const MAX_DERIVE_ITERATIONS = 5;
@@ -317,7 +287,7 @@ export class GameRuntime {
     this.transaction.swapState(draft);
     let result: CommitResult;
     try {
-      result = await this.transaction.commit(action, [event]);
+      result = await this.transaction.commit(action, [event], { since: previous });
     } catch (error) {
       // P1-3：与 submit 一样带回退，避免生成角色失败后内存状态领先于事件日志（留下 seq 空洞）
       throw this.rollbackDraft(draft, previous, error);
@@ -384,7 +354,7 @@ export class GameRuntime {
     this.transaction.swapState(draft);
     let result: CommitResult;
     try {
-      result = await this.transaction.commit(action, [event]);
+      result = await this.transaction.commit(action, [event], { since: previous });
     } catch (error) {
       // P1-3：写失败时连战斗会话与随机源一起回退（否则会话「已开始」而日志里没有 COMBAT_STARTED）
       this.combat = previousCombat;
@@ -557,7 +527,7 @@ export class GameRuntime {
     this.transaction.swapState(draft);
     let result: CommitResult;
     try {
-      result = await this.transaction.commit(action, gameEvents);
+      result = await this.transaction.commit(action, gameEvents, { since: previous });
     } catch (error) {
       throw this.rollbackDraft(draft, previous, error);
     }
@@ -629,7 +599,7 @@ export class GameRuntime {
     this.transaction.swapState(resolved.draft);
     let result: CommitResult;
     try {
-      result = await this.transaction.commit(action, resolved.gameEvents);
+      result = await this.transaction.commit(action, resolved.gameEvents, { since: previous });
     } catch (error) {
       // 写失败：事务回滚 + 条件回退（内存状态不落后于持久层）
       throw this.rollbackDraft(resolved.draft, previous, error);

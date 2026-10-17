@@ -27,20 +27,32 @@ export class TransactionEngine {
     this.state = state;
   }
 
-  /** 原子提交：events 追加 + 全量实体 + 状态头（同一事务） */
-  async commit(action: GameAction, events: GameEvent[]): Promise<CommitResult> {
+  /**
+   * 原子提交：events 追加 + 实体变更 + 状态头（同一事务）。
+   *
+   * P2-18：实体文档**只写发生变更的条目**（与 `since` 逐条比较），
+   * 消除「每回合全量重写全部角色/任务/物品/地点」的写放大；
+   * 未提供 `since` 时保持全量写入（重建/迁移场景）。
+   */
+  async commit(action: GameAction, events: GameEvent[], options: { since?: GameState } = {}): Promise<CommitResult> {
     const state = this.state;
+    const since = options.since;
     await runInTransaction(WRITE_STORES, "readwrite", (tx) => {
       const eventStore = tx.objectStore("events");
       for (const event of events) eventStore.put(deepClone(event));
       const characterStore = tx.objectStore("characters");
-      for (const c of state.characters.values()) characterStore.put(deepClone(c));
+      for (const c of changedEntities(state.characters, since?.characters)) characterStore.put(deepClone(c));
       const questStore = tx.objectStore("quests");
-      for (const q of state.quests.values()) questStore.put(deepClone(q));
+      for (const q of changedEntities(state.quests, since?.quests)) questStore.put(deepClone(q));
       const itemStore = tx.objectStore("items");
-      for (const i of state.itemInstances.values()) itemStore.put(deepClone(i));
+      for (const i of changedEntities(state.itemInstances, since?.itemInstances)) itemStore.put(deepClone(i));
       const locationStore = tx.objectStore("locations");
-      for (const l of state.locationRuntime.values()) locationStore.put(deepClone(l));
+      for (const l of changedEntities(state.locationRuntime, since?.locationRuntime)) locationStore.put(deepClone(l));
+      // 删除：上一状态有、当前状态没有的实体（未来引入删除路径时保持存储一致）
+      deleteMissing(characterStore, since?.characters, state.characters);
+      deleteMissing(questStore, since?.quests, state.quests);
+      deleteMissing(itemStore, since?.itemInstances, state.itemInstances);
+      deleteMissing(locationStore, since?.locationRuntime, state.locationRuntime);
       // 状态头合并写入：先读已有 head，再覆盖本次推进的字段。
       // 旧实现整行覆盖固定字段集，会抹掉其它写入者维护的字段（snapshot-manager 写的
       // lastSnapshotId、回合管道状态机 pendingTurn、memoryIndexVersion 等），下次 commit 即丢。
@@ -82,5 +94,28 @@ export class TransactionEngine {
   async findCommitted(actionId: ActionId): Promise<GameEvent[]> {
     const events = await eventsRepository.byIndex("sourceActionId", actionId);
     return events.filter((e) => e.timelineId === this.state.timelineId).sort((a, b) => a.seq - b.seq);
+  }
+}
+
+/** 与上一状态逐条比较，挑出新增或内容变化的实体（`since` 缺省 = 全部） */
+function changedEntities<T extends { id: string }>(next: Map<string, T>, previous?: Map<string, T>): T[] {
+  if (!previous) return [...next.values()];
+  const changed: T[] = [];
+  for (const [id, entity] of next) {
+    const before = previous.get(id);
+    if (!before || JSON.stringify(before) !== JSON.stringify(entity)) changed.push(entity);
+  }
+  return changed;
+}
+
+/** 删除上一状态存在、当前状态已消失的实体 */
+function deleteMissing<T extends { id: string }>(
+  store: IDBObjectStore,
+  previous: Map<string, T> | undefined,
+  next: Map<string, T>,
+): void {
+  if (!previous) return;
+  for (const id of previous.keys()) {
+    if (!next.has(id)) store.delete(id);
   }
 }

@@ -9,7 +9,7 @@ import type {
   AdapterStreamChunk,
   AiProviderAdapter,
 } from "@/types/ai";
-import { classifyHttpStatus, sanitizeErrorMessage, toAiError } from "../error-classifier";
+import { classifyHttpStatus, errorMessage, sanitizeErrorMessage, toAiError } from "../error-classifier";
 import { SseParser, extractDeltaFromChunk, extractFromCompletion, normalizeUsage } from "../sse-parser";
 import type { TokenUsage } from "@/types/ai";
 import { AiServiceError } from "@/types/ai";
@@ -58,7 +58,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     if (signal) {
       if (signal.aborted) {
         clearTimeout(timeout);
-        throw new AiServiceError("aborted", "请求已取消", undefined, false);
+        throw new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
@@ -82,7 +82,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
       }
       const json = (await response.json()) as unknown;
       const { content, usage } = extractFromCompletion(json);
-      if (!content) throw new AiServiceError("empty_response", "服务商返回了空内容", undefined, true);
+      if (!content) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
       return { content, usage: normalizeUsage(usage), raw: json };
     } catch (error) {
       throw toAiError(error, this.config.apiKey);
@@ -99,7 +99,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     if (signal) {
       if (signal.aborted) {
         clearTimeout(timeout);
-        throw new AiServiceError("aborted", "请求已取消", undefined, false);
+        throw new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
       }
       signal.addEventListener("abort", onAbort, { once: true });
     }
@@ -121,7 +121,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
           type === "http_429" || type === "http_5xx",
         );
       }
-      if (!response.body) throw new AiServiceError("network", "响应不包含数据流", undefined, true);
+      if (!response.body) throw new AiServiceError("network", errorMessage("network"), undefined, true);
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();

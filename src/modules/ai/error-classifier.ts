@@ -45,21 +45,37 @@ export function classifyHttpStatus(status: number): AiErrorType {
   return "unknown";
 }
 
-/** 脱敏：移除可能的密钥片段 */
+/**
+ * 错误摘要**白名单化**（P2-11）：不再回显供应商原文（原文可能包含密钥、内部地址、
+ * 回显的请求头），只暴露可安全披露的信息：是否含疑似密钥片段、HTTP 状态码。
+ *
+ * 旧实现是「黑名单式」正则替换（长度 <8 的 key 不替换、customHeaders 里的密钥、
+ * 成功响应正文都不在替换范围），存在边界缺口。
+ */
 export function sanitizeErrorMessage(message: string, apiKey?: string): string {
-  let safe = message;
-  if (apiKey && apiKey.length >= 8) {
-    safe = safe.split(apiKey).join("***");
-  }
-  // 常见密钥样式脱敏（sk-...、Bearer ...）
-  safe = safe.replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***");
-  safe = safe.replace(/Bearer\s+[A-Za-z0-9._-]{8,}/gi, "Bearer ***");
-  return safe.slice(0, 500);
+  const parts = ["供应商错误详情已省略（脱敏白名单，不回显原文）"];
+  const status = /\b([45]\d\d)\b/.exec(message)?.[1];
+  if (status) parts.push(`HTTP ${status}`);
+  const keyLikePattern = /sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|api[-_]?key["'\s:=]+[A-Za-z0-9._-]{8,}/i;
+  const containsApiKey = !!apiKey && apiKey.length >= 8 && message.includes(apiKey);
+  if (keyLikePattern.test(message) || containsApiKey) parts.push("原文含疑似密钥片段，已剔除");
+  return parts.join("；");
 }
 
-/** 统一错误构造 */
+/** 我们自己撰写的分类文案：可原样透出（不需要二次脱敏） */
+const CURATED_MESSAGES: ReadonlySet<string> = new Set(Object.values(ERROR_MESSAGES));
+
+/**
+ * 统一错误构造（所有对外错误都必须经过这里）。
+ * - 已是 `AiServiceError`：消息若出自我们的分类文案则原样返回，否则**二次脱敏**
+ *   （此前直通不脱敏，供应商原文可能带密钥/内部地址）；
+ * - 其余未知错误：只给分类文案 + 白名单摘要，绝不回显原文。
+ */
 export function toAiError(error: unknown, apiKey?: string): AiServiceError {
-  if (error instanceof AiServiceError) return error;
+  if (error instanceof AiServiceError) {
+    if (CURATED_MESSAGES.has(error.message)) return error;
+    return new AiServiceError(error.type, sanitizeErrorMessage(error.message, apiKey), error.status, error.retryable);
+  }
   if (error instanceof DOMException) {
     if (error.name === "AbortError") return new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
     if (error.name === "TimeoutError") return new AiServiceError("timeout", errorMessage("timeout"), undefined, true);
@@ -68,6 +84,8 @@ export function toAiError(error: unknown, apiKey?: string): AiServiceError {
     // fetch 网络层失败（含 CORS 预检失败）在浏览器中表现为 TypeError
     return new AiServiceError("network", errorMessage("network"), undefined, true);
   }
-  const message = sanitizeErrorMessage((error as Error)?.message ?? String(error), apiKey);
-  return new AiServiceError("unknown", message, undefined, false);
+  const raw = (error as Error)?.message ?? String(error);
+  const summary = sanitizeErrorMessage(raw, apiKey);
+  const status = /\b([45]\d\d)\b/.exec(raw)?.[1];
+  return new AiServiceError("unknown", `${errorMessage("unknown")}（${summary}）`, status ? Number(status) : undefined, false);
 }

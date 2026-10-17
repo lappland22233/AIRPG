@@ -170,6 +170,52 @@ describe("AiService 端到端（Mock API）", () => {
     expect(result.response.narration).toBe("雾散了一些。");
   });
 
+  it("P2-10 流式只跑首次尝试：质量重试不再回吐拼接文本，且日志记录 retryCount", async () => {
+    // 叙事固定且很短（触发质量重试），流式分支只应执行一次
+    const story = { narration: "短。", proposedEvents: [] };
+    let streamCalls = 0;
+    const stream = () => {
+      streamCalls += 1;
+      return new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          const payload = JSON.stringify(story);
+          controller.enqueue(encoder.encode(`data: {"choices":[{"delta":{"content":${JSON.stringify(payload)}}}]}\n\n`));
+          controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+    };
+    // 第一次（流式）返回 SSE；质量重试走非流式，返回普通 Chat Completions JSON
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        call += 1;
+        if (call === 1) return new Response(stream(), { status: 200 });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: JSON.stringify(story) } }] }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const deltas: string[] = [];
+    const result = await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-stream-retry", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config: { ...config, streaming: true },
+      onDelta: (d) => deltas.push(d),
+      retryPolicy: { maxRetries: 2, acceptThreshold: 0.99 },
+    });
+
+    // 流式仅一次；重试走非流式（网络请求会再发，但不会再次触发 onDelta）
+    expect(streamCalls).toBe(1);
+    expect(deltas.join("")).toBe(JSON.stringify(story));
+    expect(result.qualityRetries).toBeGreaterThan(0);
+    expect(result.log.retryCount).toBe(0);
+  });
+
   it("API 错误分类传递（401）", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "bad key" }), { status: 401 })));
     await expect(aiService.generate({

@@ -5,7 +5,7 @@
 
 import type { AdapterChatRequest, AdapterChatResult, AiProviderAdapter, TokenUsage } from "@/types/ai";
 import { AiServiceError } from "@/types/ai";
-import { errorMessage, isRetryable } from "./error-classifier";
+import { errorMessage, isRetryable, sanitizeErrorMessage } from "./error-classifier";
 
 export interface RequestOptions {
   maxRetries?: number;
@@ -68,7 +68,8 @@ export async function managedChat(
       const aiError =
         error instanceof AiServiceError
           ? error
-          : new AiServiceError("unknown", (error as Error).message, undefined, false);
+          : // P2-11：未知错误不回显原始 message（可能含密钥/内部地址），走白名单摘要
+            new AiServiceError("unknown", sanitizeErrorMessage((error as Error).message ?? String(error)), undefined, false);
       lastError = aiError;
       if (!isRetryable(aiError.type) || attempt === maxRetries || signal?.aborted) {
         throw aiError;

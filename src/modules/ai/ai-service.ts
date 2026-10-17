@@ -13,6 +13,7 @@ import { buildStablePrefixMessage, buildStateSceneText, PROMPT_VERSION } from ".
 import { assembleContext, type AssembledContext } from "./context-builder";
 import { parseStoryResponse, validateProposals, type ValidatedProposal } from "./output-validator";
 import { resolveApiKey } from "./secure-config";
+import { errorMessage } from "./error-classifier";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-checker";
@@ -130,7 +131,9 @@ export class AiService {
 
     const adapter = createAdapter(config);
     const startedAt = Date.now();
-    let raw = "";
+    /** 流式分支只用于首次尝试（P2-10）：旧实现用 `raw === ""` 判定，而 `raw` 只在循环结束后赋值，
+     *  导致质量重试再次进流式分支、onDelta 收到两次尝试的拼接文本 */
+    let streamedOnce = false;
     let usage: TokenUsage | undefined;
     let retryCount = 0;
     let qualityRetries = 0;
@@ -151,8 +154,11 @@ export class AiService {
         timeoutMs: config.requestTimeoutMs,
         customHeaders: config.customHeaders,
       };
-      if (config.streaming && adapter.chatStream && onDelta && raw === "") {
+      if (config.streaming && adapter.chatStream && onDelta && !streamedOnce) {
         // 流式（仅首次尝试）
+        streamedOnce = true;
+        // 流式分支不做网络重试：显式记录 retryCount = 0（日志口径统一，P2-10）
+        retryCount = 0;
         const controller = new AbortController();
         const onAbort = (): void => controller.abort(signal?.reason);
         signal?.addEventListener("abort", onAbort, { once: true });
@@ -166,7 +172,7 @@ export class AiService {
             if (chunk.usage) usage = chunk.usage;
             if (chunk.done) break;
           }
-          if (!text) throw new AiServiceError("empty_response", "流式响应为空", undefined, true);
+          if (!text) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
           return text;
         } finally {
           signal?.removeEventListener("abort", onAbort);
@@ -214,7 +220,6 @@ export class AiService {
       });
       return { response, quality: q, repetition: rep };
     });
-    raw = "";
     qualityRetries = finalAttempt.attempt - 1;
     repetition = finalAttempt.repetition;
     quality = finalAttempt.quality;

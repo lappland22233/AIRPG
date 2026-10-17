@@ -60,11 +60,15 @@ describe("错误分类", () => {
     expect(isRetryable("schema_violation")).toBe(false);
   });
 
-  it("错误信息脱敏（密钥不泄露）", () => {
+  it("错误信息脱敏（白名单化：不回显原文，密钥不泄露）", () => {
     const key = "sk-test1234567890abcdef";
     const sanitized = sanitizeErrorMessage(`请求失败：Authorization: Bearer ${key}`, key);
     expect(sanitized).not.toContain(key);
-    expect(sanitized).toContain("***");
+    expect(sanitized).not.toContain("请求失败");
+    expect(sanitized).toContain("脱敏白名单");
+    expect(sanitized).toContain("疑似密钥片段");
+    // 状态码属于可安全披露的信息
+    expect(sanitizeErrorMessage("HTTP 401 unauthorized", key)).toContain("HTTP 401");
   });
 
   it("CORS 有明确提示", () => {

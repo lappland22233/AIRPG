@@ -175,19 +175,54 @@ describe("GameRuntime.submitProposals AI 提议落地", () => {
     expect((await store.loadAll()).length).toBe(eventsBefore);
   });
 
-  it("归约失败：整批拒绝（草稿销毁、内存状态与事件日志不变）", async () => {
+  it("归约失败：逐条剔除失败项，同批合法事件照常落地（P2-6）", async () => {
     const store = new EventStore(world.id, runtime.timelineId);
-    const stateBefore = runtime.serialize();
     const seqBefore = runtime.getState().lastEventSeq;
     const eventsBefore = (await store.loadAll()).length;
 
-    // 玩家没有治疗药水 → applyEvents 抛「物品数量不足」→ 整批丢弃
+    // 玩家没有治疗药水 → ITEM_REMOVED 归约抛「物品数量不足」；CHARACTER_TALKED 仍应落地
+    const result = await runtime.submitProposals({
+      actionId: "ai-prop-reduce-fail",
+      turnId: "turn-1",
+      events: [
+        talkEvent(),
+        {
+          type: "ITEM_REMOVED",
+          actorId: playerId,
+          payload: { itemId: potionId, quantity: 1 },
+          reason: "AI 提议没收药水",
+          importance: "A",
+        },
+      ],
+    });
+
+    expect(result.committed).toBe(true);
+    expect(result.events.map((e) => e.type)).toContain("CHARACTER_TALKED");
+    expect(result.events.map((e) => e.type)).not.toContain("ITEM_REMOVED");
+    // 被剔除的提议对调用方可见（store 据此给出显式提示）
+    expect(result.stateDiff.droppedProposals).toEqual([
+      { type: "ITEM_REMOVED", reason: expect.stringMatching(/数量不足/) as unknown as string },
+    ]);
+    // 合法事件落地：日志前进（除该事件外还可能有派生事件）
+    expect(runtime.getState().lastEventSeq).toBeGreaterThan(seqBefore);
+    expect((await store.loadAll()).length).toBeGreaterThan(eventsBefore);
+    expect((await store.loadAll()).some((e) => e.type === "ITEM_REMOVED")).toBe(false);
+    // 幂等：重试同一 actionId = duplicate no-op（不会重复落地）
+    const retry = await runtime.submitProposals({
+      actionId: "ai-prop-reduce-fail",
+      turnId: "turn-1",
+      events: [talkEvent()],
+    });
+    expect(retry.duplicate).toBe(true);
+  });
+
+  it("归约失败且整批全灭：不写空批次，整批忽略（P2-6）", async () => {
+    const seqBefore = runtime.getState().lastEventSeq;
     await expect(
       runtime.submitProposals({
-        actionId: "ai-prop-reduce-fail",
+        actionId: "ai-prop-all-fail",
         turnId: "turn-1",
         events: [
-          talkEvent(),
           {
             type: "ITEM_REMOVED",
             actorId: playerId,
@@ -197,18 +232,8 @@ describe("GameRuntime.submitProposals AI 提议落地", () => {
           },
         ],
       }),
-    ).rejects.toThrow(ActionRejectedError);
-
+    ).rejects.toThrow(/归约阶段失败/);
     expect(runtime.getState().lastEventSeq).toBe(seqBefore);
-    expect(runtime.serialize()).toEqual(stateBefore);
-    expect((await store.loadAll()).length).toBe(eventsBefore);
-    // 批次未被记录为已提交：重试会重新尝试落地（而非 duplicate）
-    const retry = await runtime.submitProposals({
-      actionId: "ai-prop-reduce-fail",
-      turnId: "turn-1",
-      events: [talkEvent()],
-    });
-    expect(retry.duplicate).toBe(false);
   });
 
   it("transaction.commit 写失败：事务回滚 + swapState 回退到提交前引用", async () => {

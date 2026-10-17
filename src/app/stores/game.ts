@@ -10,6 +10,7 @@ import { GameRuntime, ActionRejectedError } from "@/modules/engine/turn-pipeline
 import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
+import { eventsRepository } from "@/db/repositories/events-repository";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
@@ -19,6 +20,8 @@ import { memoryService } from "@/modules/memory/memory-service";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
 import { buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
+import { fnv1a32Hex } from "@/utils/hash";
+import { stableStringify } from "@/utils/stable-stringify";
 import { aiService } from "@/modules/ai/ai-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
@@ -50,6 +53,8 @@ export const useGameStore = defineStore("game", () => {
   const revision = ref(0);
   const loading = ref(false);
   const generating = ref(false);
+  /** 行动结算中（P2-4）：UI 据此禁用行动按钮，重复提交被直接拒绝 */
+  const submitting = ref(false);
   const error = ref<string | null>(null);
   const aiEnabled = ref(false);
   const lastAction = ref<{ type: string; parameters: Record<string, unknown>; targetIds: string[] } | null>(null);
@@ -115,6 +120,15 @@ export const useGameStore = defineStore("game", () => {
     return `turn-${String(Date.now()).padStart(15, "0")}-${String(turnSeq).padStart(6, "0")}` as TurnId;
   }
 
+  /**
+   * 行动幂等键（P2-4）：`act-<turnId>-<内容哈希>`。
+   * 玩家路径此前不传 actionId，UI 连点即两个回合；现在同内容重复提交是 duplicate no-op。
+   */
+  function actionIdOf(turnId: TurnId, type: string, parameters: Record<string, unknown>, targetIds: string[]): GameAction["id"] {
+    const content = stableStringify({ type, parameters, targetIds });
+    return `act-${turnId}-${fnv1a32Hex(content)}` as GameAction["id"];
+  }
+
   /** 刷新待确认提议列表（confirm 级 pending） */
   async function refreshProposals(): Promise<void> {
     if (!timelineId.value) {
@@ -143,14 +157,38 @@ export const useGameStore = defineStore("game", () => {
       for (const r of check.rejected) {
         console.warn(`[lappland] AI 提议被复核剔除（${r.event.type}）：${r.reason}`);
       }
-      if (check.accepted.length > 0) {
+      // P2-6：复核剔除不再只写 console——显式提示玩家「哪些提议没落地、为什么」
+      if (check.rejected.length > 0) {
+        toast.show(
+          `AI 有 ${check.rejected.length} 条提议未通过规则复核，已剔除：${check.rejected[0].event.type}（${check.rejected[0].reason}）`,
+          "warning",
+        );
+      }
+      const reachable = await filterUnreachableKnowledge(check.accepted);
+      for (const dropped of reachable.dropped) {
+        console.warn(`[lappland] AI 提议被知识可达性检查剔除：${dropped}`);
+      }
+      if (reachable.dropped.length > 0) {
+        toast.show(`AI 有 ${reachable.dropped.length} 条知识注入缺少可靠来源，已剔除`, "warning");
+      }
+      if (reachable.accepted.length > 0) {
         try {
           const result = await runtime.submitProposals({
+            // 幂等键与内容无关（P2-5：同一回合以首次落地为准，重试不重复落地）
             actionId: `ai-prop-${turnId}` as GameAction["id"],
             turnId,
-            events: check.accepted,
+            events: reachable.accepted,
           });
           if (!result.duplicate) applySnapshot();
+          // P2-6：归约阶段被逐条剔除的提议也要让玩家看到（不再只写 console 后静默）
+          const droppedReduction =
+            (result.stateDiff.droppedProposals as Array<{ type: string; reason: string }> | undefined) ?? [];
+          if (droppedReduction.length > 0) {
+            toast.show(
+              `AI 有 ${droppedReduction.length} 条提议在规则归约阶段失败，已逐条剔除：${droppedReduction[0].type}（${droppedReduction[0].reason}）`,
+              "warning",
+            );
+          }
         } catch (e) {
           // schema / 归约抛错 → 整批丢弃（草稿销毁、内存状态与事件日志不变），保留本地叙事
           console.warn("[lappland] AI 提议落地失败，已忽略：", e);
@@ -198,6 +236,27 @@ export const useGameStore = defineStore("game", () => {
       if (staleIds.length > 0) await aiProposalsRepository.deleteMany(staleIds);
     }
     await refreshProposals();
+  }
+
+  /**
+   * 知识可达性检查（P2-7）：`NPC_LEARNED_FACT` 的 `sourceEventId` 必须指向**本时间线真实存在的事件**。
+   * 归约器只做 `String()` 转换，伪造来源即可给任意 NPC 凭空注入知识；这里以事件日志为准逐条剔除。
+   * 无此类事件时不做任何 IO。
+   */
+  async function filterUnreachableKnowledge(events: ProposedEvent[]): Promise<{ accepted: ProposedEvent[]; dropped: string[] }> {
+    const knowledgeEvents = events.filter((e) => e.type === "NPC_LEARNED_FACT");
+    if (knowledgeEvents.length === 0 || !timelineId.value) return { accepted: events, dropped: [] };
+    const existing = new Set((await eventsRepository.byTimeline(timelineId.value)).map((e) => e.id));
+    const dropped: string[] = [];
+    const accepted = events.filter((event) => {
+      if (event.type !== "NPC_LEARNED_FACT") return true;
+      const sourceEventId = String(event.payload.sourceEventId ?? "");
+      const factId = String(event.payload.factId ?? "");
+      if (sourceEventId && existing.has(sourceEventId)) return true;
+      dropped.push(`${factId}（sourceEventId=${sourceEventId || "(空)"} 在事件日志中不存在）`);
+      return false;
+    });
+    return { accepted, dropped };
   }
 
   /**
@@ -371,9 +430,21 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
-  async function generateNarration(events: GameEvent[], turnId: string): Promise<NarrativeEntry> {
+  /**
+   * 生成叙事（本地草稿 → 可选 AI 覆盖）。
+   * `landProposals: false`（重试叙事）时**不重新落地提议与好感度**：同一回合以首次落地为准
+   * （P2-5：修前 auto/conditional 被幂等键吞掉、confirm 卡片却按内容哈希重建 → 文本/状态/卡片三者不一致）。
+   */
+  async function generateNarration(
+    events: GameEvent[],
+    turnId: string,
+    options: { landProposals?: boolean } = {},
+  ): Promise<NarrativeEntry> {
     const state = runtime!.getState();
     const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, events, state);
+    /** 本地叙述器草稿：AI 叙事被冲突判为拒绝时回退到它（叙事不得与权威事实矛盾） */
+    const localDraft = entry.narration;
+    const landProposalsEnabled = options.landProposals !== false;
     // AI 提议（AI 叙事成功后才落地；网络/解析失败 = 保留本地叙事、无提议可落地）
     let validated: ValidatedProposal | null = null;
     // favorDelta（AI 对话好感度变化；轻校验后转译成 FAVORABILITY_CHANGED 落地，见 landFavorDelta）
@@ -417,6 +488,26 @@ export const useGameStore = defineStore("game", () => {
         if (result.response?.dialogue) entry.dialogue = result.response.dialogue;
         favorDelta = result.response?.favorDelta;
         if (result.quality) entry.qualityScore = result.quality;
+
+        // P2-8：冲突检查结果真正被消费——判为 reject 的冲突回退到本地叙事并丢弃本次 AI 提议；
+        // 仅需修正（revise）的冲突给出显式提示，但仍采用 AI 文本。
+        const conflictReport = result.conflicts;
+        if (conflictReport && !conflictReport.ok) {
+          const blocking = conflictReport.conflicts.filter((c) => c.action === "reject");
+          if (blocking.length > 0) {
+            entry.narration = localDraft;
+            entry.dialogue = [];
+            if (entry.suggestedChoices) delete entry.suggestedChoices;
+            validated = null;
+            favorDelta = undefined;
+            useToast().show(`AI 叙事与权威事实冲突，已改用本地叙事：${blocking[0].detail}`, "warning");
+          } else {
+            useToast().show(
+              `AI 叙事有 ${conflictReport.conflicts.length} 处需要修正：${conflictReport.conflicts[0].detail}`,
+              "warning",
+            );
+          }
+        }
         // 生成后钩子：仅修订未提交草稿（钩子异常已由注册表隔离，不影响主流程）
         const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: entry.narration });
         if (afterHook.narration) entry.narration = afterHook.narration;
@@ -455,7 +546,7 @@ export const useGameStore = defineStore("game", () => {
     await narrativeHistoryRepository.put(entry);
     entries.value = [...entries.value, entry];
     // favorDelta 落地在叙事条目落库之后：落地失败只丢好感度批次，玩家回合与叙事绝不回滚
-    if (favorDelta && favorDelta.length > 0) {
+    if (landProposalsEnabled && favorDelta && favorDelta.length > 0) {
       try {
         await landFavorDelta(turnId as TurnId, favorDelta);
       } catch (e) {
@@ -464,7 +555,7 @@ export const useGameStore = defineStore("game", () => {
       }
     }
     // AI 提议落地在叙事条目落库之后：落地失败只丢提议批次，玩家叙事绝不回滚
-    if (validated) {
+    if (landProposalsEnabled && validated) {
       try {
         await landProposals(turnId as TurnId, validated);
       } catch (e) {
@@ -477,12 +568,17 @@ export const useGameStore = defineStore("game", () => {
 
   async function submitAction(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<ActionResult> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    // P2-4 防连点：结算未完成前的重复点击直接拒绝（否则两次提交 = 两个回合）
+    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    submitting.value = true;
     lastError.value = null;
     lastAction.value = { type, parameters, targetIds };
     // 新玩家回合：turnId 单调递增（回合失效判定依赖字典序，见 nextTurnId）
     const turnId = nextTurnId();
     try {
-      const result = await runtime.submit({ type, actorId: player.value.id, targetIds, parameters, turnId });
+      // P2-4 幂等键：同一 turnId + 同一行动内容 ⇒ 同一 actionId（网络/UI 重试不会产生第二个回合）
+      const actionId = actionIdOf(turnId, type, parameters, targetIds);
+      const result = await runtime.submit({ type, actorId: player.value.id, targetIds, parameters, turnId, actionId });
       lastEvents = result.events;
       applySnapshot();
       // 教程自动推进：完整 GameEvent[] 是模块内私有的 lastEvents，只能在 store 内部挂钩；
@@ -498,16 +594,27 @@ export const useGameStore = defineStore("game", () => {
       const message = e instanceof ActionRejectedError ? e.message : (e as Error).message;
       lastError.value = message;
       return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
     }
   }
 
+  /**
+   * 重试叙事：只重写叙事文本，**不重新落地提议与好感度**（P2-5）。
+   * 同一回合的状态变化以首次落地为准——否则重试产生的不同提议会让文本与状态、确认卡片三者不一致。
+   */
   async function retryNarration(): Promise<void> {
     if (!entries.value.length || !lastAction.value || !runtime) return;
+    if (submitting.value) {
+      useToast().show("上一行动仍在结算中，请稍候", "warning");
+      return;
+    }
     const last = entries.value[entries.value.length - 1];
     entries.value = entries.value.slice(0, -1);
     await narrativeHistoryRepository.delete(last.id);
-    await generateNarration(lastEvents, last.turnId);
+    await generateNarration(lastEvents, last.turnId, { landProposals: false });
     applySnapshot();
+    useToast().show("已重写叙事文本；本回合的状态变化以首次落地为准（不会重复落地）", "info");
   }
 
   function stopGeneration(): void {
@@ -546,6 +653,7 @@ export const useGameStore = defineStore("game", () => {
     revision,
     loading,
     generating,
+    submitting,
     error,
     lastError,
     aiEnabled,

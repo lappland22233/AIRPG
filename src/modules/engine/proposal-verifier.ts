@@ -231,6 +231,15 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (quantity > maxStack) return fail(`物品数量超过堆叠上限（${quantity} > ${maxStack}）：${itemId}`);
       return OK;
     }
+    case "NPC_LEARNED_FACT": {
+      // P2-7 防御纵深：知识必须有来源事件（可达性在落地前由 store 以事件日志逐条校验）
+      const holderId = String(p.npcId ?? event.actorId ?? "");
+      const holder = state.characters.get(holderId);
+      if (!holder) return fail(`知识注入的目标角色不存在：${holderId}`);
+      if (!holder.alive) return fail(`已死亡角色不可能获得新知识：${holder.name}`);
+      if (!String(p.sourceEventId ?? "")) return fail("知识事实缺少来源事件（sourceEventId），拒绝凭空注入");
+      return OK;
+    }
     case "ITEM_CONSUMED": {
       const c = state.characters.get(String(event.actorId ?? ""));
       if (!c) return fail("消耗提议缺少有效的行动角色");

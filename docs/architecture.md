@@ -97,7 +97,8 @@ AIService
   ├── prompt-builder        三段式组装（稳定前缀 → 动态上下文 → 输出约束）
   ├── context-builder       上下文预算分配与裁剪（超限按既定顺序降级）
   ├── cache-manager         本地上下文缓存键（worldId+timelineId+seq/状态版本+地点+任务+角色+规则版本+记忆索引版本+Prompt 版本）；供应商缓存参数透传；命中统计口径
-  ├── output-validator      AIStoryResponse Schema 校验 → 引用存在性 → NPC 知识可达性 → 事件四级权限
+  ├── output-validator      AIStoryResponse Schema 校验 → 引用存在性（角色/地点/任务/物品/实例/货币/结局）→ 事件四级权限；
+  │                          落地时另有「NPC 知识可达性」检查：NPC_LEARNED_FACT 的 sourceEventId 必须指向本时间线真实存在的事件
   └── retry-manager         网络重试与"质量重试"分离：质量重试只重跑叙事草稿，不重复提交状态
 ```
 

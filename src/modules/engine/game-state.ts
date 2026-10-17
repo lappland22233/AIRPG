@@ -375,6 +375,12 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     case "NPC_LEARNED_FACT": {
       const c = requireCharacter(state, String(p.npcId));
       const factId = String(p.factId);
+      const sourceEventId = String(p.sourceEventId ?? "");
+      // 防御纵深（P2-7）：无来源的知识不得入库（知识必须可追溯到事件）
+      if (!sourceEventId) {
+        console.warn(`[lappland] 忽略无来源事件的知识注入：${c.name} ← ${factId}`);
+        break;
+      }
       if (!c.knowledge.some((k) => k.factId === factId)) {
         c.knowledge.push({
           factId,

@@ -94,7 +94,9 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
     }
   }
 
-  // 4. NPC 知识检查：秘密只能告知有机会得知的 NPC
+  // 4. NPC 知识检查（P2-8 实化）：秘密只能告知「有机会得知」的 NPC ——
+  //    ① 知识持有者必须存在且存活；② sourceEventId 不得为空（伪造来源 = 凭空注入知识）；
+  //    ③ 重复注入同一事实不算冲突（归约是幂等的）。
   const knownFacts = new Set(
     [...state.characters.values()].flatMap((c) => (c.knowledge ?? []).map((k) => `${c.id}:${k.factId}`)),
   );
@@ -106,27 +108,63 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
       }
     }
   }
-  void knownFacts;
-
-  // 6. 时间检查：定时事件触发时间未到不得发生
-  const now = state.worldTime;
-  for (const scheduled of state.world.ruleset.time.scheduledEvents) {
-    if (scheduled.worldTimeTrigger > now) {
-      // 世界存在未到期的定时事件：若叙述明确提及则冲突（粗粒度关键词）
-      if (response.narration.includes(scheduled.id)) {
-        conflicts.push({
-          kind: "time_not_allowed",
-          detail: `定时事件 ${scheduled.id} 尚未到触发时间`,
-          action: "revise",
-        });
-      }
+  for (const proposed of response.proposedEvents) {
+    if (proposed.type !== "NPC_LEARNED_FACT") continue;
+    const holderId = String(proposed.payload.npcId ?? proposed.actorId ?? "");
+    const factId = String(proposed.payload.factId ?? "");
+    const holder = state.characters.get(holderId);
+    const sourceEventId = String(proposed.payload.sourceEventId ?? "");
+    if (!holder) {
+      conflicts.push({ kind: "npc_knows_secret", detail: `知识注入的目标角色不存在：${holderId}`, action: "reject" });
+      continue;
+    }
+    if (!holder.alive) {
+      conflicts.push({ kind: "character_dead", detail: `已死亡角色 ${holder.name} 不可能获得新知识`, action: "reject" });
+      continue;
+    }
+    if (!sourceEventId) {
+      conflicts.push({
+        kind: "npc_knows_secret",
+        detail: `知识事实 ${factId} 缺少来源事件（sourceEventId），拒绝凭空注入`,
+        action: "reject",
+      });
+      continue;
+    }
+    if (knownFacts.has(`${holderId}:${factId}`)) {
+      // 已知：无需冲突（归约幂等，重复注入不改变状态）
     }
   }
 
-  // 7. 承诺检查：叙述不得声明未兑现承诺已兑现
+  // 6. 时间检查（P2-8 实化）：未到期的定时事件不得被 AI 提前触发
+  const now = state.worldTime;
+  for (const scheduled of state.world.ruleset.time.scheduledEvents) {
+    if (scheduled.worldTimeTrigger <= now) continue; // 已到期：允许
+    const premature = response.proposedEvents.some((p) => p.type === scheduled.eventType);
+    if (premature) {
+      conflicts.push({
+        kind: "time_not_allowed",
+        detail: `定时事件 ${scheduled.id}（${scheduled.eventType}）在世界时间 ${scheduled.worldTimeTrigger} 才到期，当前 ${now}`,
+        action: "reject",
+      });
+    }
+  }
+
+  // 7. 承诺检查（P2-8 实化）：不得声明未兑现承诺已兑现；单纯提及不算冲突
+  const completedClaim = /(已完成|已兑现|已经完成|已经兑现|履行了|兑现了)/;
   for (const promise of state.promises) {
-    if (promise.status === "pending" && response.narration.includes(promise.description.slice(0, 10))) {
-      // 仅提示，不拒绝（叙述可以提及承诺）
+    if (promise.status !== "pending") continue;
+    const keyword = promise.description.slice(0, 10);
+    if (!keyword || !response.narration.includes(keyword)) continue; // 未提及：无冲突
+    const nearby = response.narration.split(keyword).some((_, index) => {
+      const window = response.narration.slice(Math.max(0, index - 20), index + keyword.length + 20);
+      return completedClaim.test(window);
+    });
+    if (nearby) {
+      conflicts.push({
+        kind: "promise_unfulfilled",
+        detail: `承诺「${promise.description.slice(0, 30)}」仍待履行，叙述却声称已完成`,
+        action: "revise",
+      });
     }
   }
 

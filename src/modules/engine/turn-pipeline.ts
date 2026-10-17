@@ -121,6 +121,8 @@ interface ResolvedDraft {
   gameEvents: GameEvent[];
   /** 提交成功后写回战斗会话的结束状态（未判定为 null） */
   combatOutcome: CombatState["status"] | null;
+  /** 逐条剔除的提议（仅 AI 路径；用于向玩家/日志说明「哪些提议没落地」） */
+  droppedProposals: Array<{ type: string; reason: string }>;
 }
 
 /**
@@ -587,11 +589,20 @@ export class GameRuntime {
     let resolved: ResolvedDraft;
     try {
       this.assertEventSchemas(input.events, "proposed");
-      resolved = this.resolveDraft(action, input.events, { strictDerive: true });
+      resolved = this.resolveDraft(action, input.events, { strictDerive: true, tolerantReduction: true });
     } catch (error) {
       // 整批丢弃：草稿销毁（未 swapState、未 commit），内存权威状态与事件日志均不变
       if (error instanceof ActionRejectedError) throw error;
       throw new ActionRejectedError("precondition_failed", `AI 提议落地失败：${(error as Error).message}`);
+    }
+
+    // 全部提议都在归约阶段失败 → 什么都不落地（避免写入「空批次」却把提议标记为已落地的假象）
+    if (resolved.droppedProposals.length > 0 && resolved.droppedProposals.length === input.events.length) {
+      const detail = resolved.droppedProposals.map((d) => `${d.type}（${d.reason}）`).join("；");
+      throw new ActionRejectedError(
+        "precondition_failed",
+        `AI 提议全部在归约阶段失败，已整批忽略${detail ? `：${detail}` : ""}`,
+      );
     }
 
     const previous = this.state;
@@ -607,7 +618,10 @@ export class GameRuntime {
     this.committedResults.set(actionId, result);
     this.applyCombatOutcome(resolved.combatOutcome);
     await this.runAfterCommitHooks(resolved.gameEvents);
-    return result;
+    return {
+      ...result,
+      stateDiff: { ...result.stateDiff, droppedProposals: resolved.droppedProposals },
+    };
   }
 
   /** 幂等段：内存（committedResults）+ 持久层（transaction.findCommitted，跨会话）双查 */
@@ -660,19 +674,41 @@ export class GameRuntime {
    * `false`（玩家路径）停止派生并告警——**超限轮次的派生事件既不应用也不入日志**，
    * 草稿与事件日志保持同一截断点（修前是把该轮改动留在草稿里、事件被丢弃）。
    */
-  private resolveDraft(
+  private   resolveDraft(
     action: GameAction,
     proposed: ProposedEvent[],
-    opts: { strictDerive: boolean },
+    opts: { strictDerive: boolean; tolerantReduction?: boolean },
   ): ResolvedDraft {
     const draft = cloneGameState(this.state);
     const occurredAt = this.state.worldTime;
-    applyEvents(draft, proposed.map((e) => this.toGameEvent(e, action, occurredAt)));
+    // 归约（P2-6）：AI 提议路径逐条归约——单条归约失败只剔除该条，不连坐同批合法事件；
+    // 玩家路径仍整批归约（行动由引擎自己生成，失败的整批拒绝更安全）
+    const accepted: ProposedEvent[] = [];
+    const droppedProposals: Array<{ type: string; reason: string }> = [];
+    if (opts.tolerantReduction) {
+      for (const event of proposed) {
+        try {
+          applyEvents(draft, [this.toGameEvent(event, action, occurredAt)]);
+          accepted.push(event);
+        } catch (error) {
+          droppedProposals.push({ type: event.type, reason: (error as Error).message });
+        }
+      }
+      if (droppedProposals.length > 0) {
+        console.warn(
+          `[lappland] AI 提议中有 ${droppedProposals.length} 条归约失败，已逐条剔除：` +
+            droppedProposals.map((d) => `${d.type}（${d.reason}）`).join("；"),
+        );
+      }
+    } else {
+      applyEvents(draft, proposed.map((e) => this.toGameEvent(e, action, occurredAt)));
+      accepted.push(...proposed);
+    }
 
     // 派生：任务目标/阶段/完成 + 定时事件（同事务，fixpoint 有界）
-    const allProposed = [...proposed];
+    const allProposed = [...accepted];
     const ctx: DeriveContext = { combatOutcome: null };
-    let derived = this.deriveAll(draft, proposed, ctx);
+    let derived = this.deriveAll(draft, accepted, ctx);
     let iterations = 0;
     while (derived.length > 0) {
       if (iterations >= MAX_DERIVE_ITERATIONS) {
@@ -699,7 +735,7 @@ export class GameRuntime {
     const baseSeq = draft.lastEventSeq;
     const gameEvents = allProposed.map((e, index) => this.toGameEvent(e, action, occurredAt, baseSeq + index + 1));
     draft.lastEventSeq = baseSeq + allProposed.length;
-    return { draft, gameEvents, combatOutcome: ctx.combatOutcome };
+    return { draft, gameEvents, combatOutcome: ctx.combatOutcome, droppedProposals };
   }
 
   /** 注册提交后钩子 */

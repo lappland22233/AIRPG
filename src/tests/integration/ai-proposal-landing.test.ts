@@ -152,6 +152,34 @@ describe("AI 提议事件落地（集成）", () => {
     expect(withoutHead!.getState().turnCount).toBe(N);
   });
 
+  it("P2-4：并发连点只结算一次（第二次被拒），回合数不翻倍", async () => {
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const turnBefore = gameRuntime.getState().turnCount;
+
+    const [first, second] = await Promise.all([game.submitAction("rest", { hours: 1 }), game.submitAction("rest", { hours: 1 })]);
+    const results = [first, second];
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(results.filter((r) => !r.ok)[0].error).toMatch(/结算中/);
+    expect(gameRuntime.getState().turnCount).toBe(turnBefore + 1);
+  });
+
+  it("P2-5：重试叙事只重写文本，不重复落地（状态不变 + 明确提示）", async () => {
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    expect((await game.submitAction("rest", { hours: 1 })).ok).toBe(true);
+
+    const stateBefore = normalizeForCompare(gameRuntime.serialize());
+    const entriesBefore = (await narrativeHistoryRepository.byTimeline(timelineId)).length;
+    await game.retryNarration();
+
+    expect(normalizeForCompare(gameRuntime.serialize())).toEqual(stateBefore);
+    expect((await narrativeHistoryRepository.byTimeline(timelineId)).length).toBe(entriesBefore);
+    expect(useToast().toast.value?.message).toMatch(/首次落地为准/);
+  });
+
   it("失败隔离：submitProposals 抛错时事件日志无新事件、叙事条目仍在、玩家状态不变", async () => {
     const game = useGameStore();
     await game.ensureGame(world.id);

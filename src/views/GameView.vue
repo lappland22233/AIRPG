@@ -58,6 +58,8 @@ const consumables = computed(() =>
 );
 
 async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<void> {
+  // P2-4 防连点：结算未完成时的重复点击直接忽略（不产生第二个回合）
+  if (game.submitting) return;
   const result = await game.submitAction(type, parameters, targetIds);
   if (!result.ok) showError(result.error ?? "行动失败");
 }
@@ -200,7 +202,8 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       <main class="col col-center panel" :class="{ 'tut-hl': hlStream }">
         <header class="stream-head">
           <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
-          <span v-if="game.generating" class="chip chip-info"><Sparkles :size="12" /> AI 生成中…</span>
+          <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
+          <span v-else-if="game.generating" class="chip chip-info"><Sparkles :size="12" /> AI 生成中…</span>
         </header>
         <div v-if="game.currentEnding" class="ending-banner">
           <Sparkles :size="14" />
@@ -248,7 +251,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         <template v-else>
           <section class="action-group" :class="{ 'tut-hl': hlRecommend }">
             <h3><Compass :size="14" /> 推荐行动</h3>
-            <RecommendedActions :items="displayedRecommendations" :busy="game.generating"
+            <RecommendedActions :items="displayedRecommendations" :busy="game.generating || game.submitting"
               @run="onRun" @run-step="onRunStep" />
           </section>
 
@@ -259,7 +262,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
               <p class="proposal-prompt">{{ p.confirmPrompt }}</p>
               <p class="hint">{{ p.event.type }} · {{ p.event.reason }}</p>
               <div class="chips">
-                <button class="btn btn-primary btn-sm" :disabled="game.generating" @click="void game.confirmProposal(p.id)">确认执行</button>
+                <button class="btn btn-primary btn-sm" :disabled="game.generating || game.submitting" @click="void game.confirmProposal(p.id)">确认执行</button>
                 <button class="btn btn-ghost btn-sm" @click="void game.rejectProposal(p.id)">拒绝</button>
               </div>
             </div>

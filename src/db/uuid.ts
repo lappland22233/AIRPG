@@ -1,21 +1,6 @@
 /**
- * UUID 生成：优先 Web Crypto API，降级到随机实现。
+ * UUID 生成（兼容转发）：实现已上移到 `@/utils/uuid`（P2-15 分层收口）。
+ * 新代码请直接从 `@/utils/uuid` 引用。
  */
 
-export function uuid(): string {
-  const c = globalThis.crypto;
-  if (c && typeof c.randomUUID === "function") {
-    return c.randomUUID();
-  }
-  // 降级：v4 风格
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
-    const r = (Math.random() * 16) | 0;
-    const v = ch === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
-}
-
-/** 前缀化 ID（便于调试识别实体类型） */
-export function prefixedId(prefix: string): string {
-  return `${prefix}_${uuid()}`;
-}
+export { uuid, prefixedId } from "@/utils/uuid";

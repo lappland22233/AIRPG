@@ -16,6 +16,7 @@ import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
 import { weekIndexAt } from "./weekly-quest-engine";
 import { favorabilityOf, rewardMultiplierOf, TRUST_PER_QUEST } from "@/modules/relations/favorability";
+import { findPlayer } from "./state-utils";
 
 /**
  * 任务定义查找：世界定义优先（静态任务），查不到时回退周任务的内联定义快照。
@@ -151,7 +152,7 @@ function withProjectedProgress(state: GameState, questId: string, projected: Map
  */
 export function deriveQuestEvents(state: GameState, triggerEvents: GameEvent[]): ProposedEvent[] {
   const derived: ProposedEvent[] = [];
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const player = findPlayer(state);
 
   for (const quest of state.quests.values()) {
     if (quest.status !== "active") continue;

@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText, ListOrdered } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
-import { eventsRepository } from "@/db/repositories/events-repository";
+import { loadTimelineEvents } from "@/modules/save/save-query";
 import type { GameEvent } from "@/types";
 
 const route = useRoute();
@@ -15,14 +15,14 @@ const tab = ref<"narrative" | "events">("narrative");
 async function loadEvents(): Promise<void> {
   await game.ensureGame(worldId.value);
   if (game.timelineId) {
-    events.value = (await eventsRepository.byTimeline(game.timelineId)).sort((a, b) => b.seq - a.seq);
+    events.value = (await loadTimelineEvents(game.timelineId)).sort((a, b) => b.seq - a.seq);
   }
 }
 
 onMounted(loadEvents);
 watch(worldId, loadEvents);
 watch(() => game.revision, () => {
-  if (game.timelineId) void eventsRepository.byTimeline(game.timelineId).then((e) => (events.value = e.sort((a, b) => b.seq - a.seq)));
+  if (game.timelineId) void loadTimelineEvents(game.timelineId).then((e) => (events.value = e.sort((a, b) => b.seq - a.seq)));
 });
 </script>
 

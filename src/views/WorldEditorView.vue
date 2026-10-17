@@ -4,7 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
-import { deepClone } from "@/db/clone";
+import { deepClone } from "@/utils/clone";
 import { validateWorld, checkWorldLaunchable } from "@/modules/world";
 import type { WorldDefinition } from "@/types";
 import WorldBasicSection from "@/components/world/WorldBasicSection.vue";

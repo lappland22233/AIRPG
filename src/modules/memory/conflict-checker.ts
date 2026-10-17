@@ -5,6 +5,7 @@
 
 import type { AIStoryResponse } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
+import { findPlayer } from "@/modules/engine/state-utils";
 
 export type ConflictKind =
   | "character_dead"
@@ -41,7 +42,7 @@ export interface ConflictReport {
  */
 export function checkConflicts(response: AIStoryResponse, state: GameState): ConflictReport {
   const conflicts: Conflict[] = [];
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const player = findPlayer(state);
   const location = state.world.locations.find((l) => l.id === player?.locationId);
 
   // 1. 对话出场角色存活检查

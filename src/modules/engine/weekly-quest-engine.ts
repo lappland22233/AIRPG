@@ -27,15 +27,12 @@ import { createDefaultWeeklyQuestRules } from "@/modules/world/world-schema";
 import type { GameState } from "./game-state";
 import { MINUTES_PER_DAY } from "./time-engine";
 
-/** FNV-1a 32 位哈希（纯整数位运算；imul 保证 32 位乘法无浮点精度损失） */
-export function fnv1a32(s: string): number {
-  let h = 0x811c9dc5; // FNV-1a 32 位偏置基值
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i) & 0xff; // 按码元低字节异或（输入为 ID/序号/固定盐，ASCII 下与标准字节序一致）
-    h = Math.imul(h, 0x01000193); // FNV 质数 16777619
-  }
-  return h >>> 0; // 无符号 32 位，保证 % M 非负
-}
+/* FNV-1a 32 位哈希：统一由 @/utils/hash 提供（P3 重复实现合并，语义等价）。
+   此处再导出以保持既有调用方（含测试向量）可用。 */
+
+import { fnv1a32 } from "@/utils/hash";
+
+export { fnv1a32 };
 
 /** 抽取种子：同 world + 同 week + 同 slot + 同 salt 恒定 */
 export function weekSeed(worldId: string, weekIndex: number, slot: number, salt: string): number {

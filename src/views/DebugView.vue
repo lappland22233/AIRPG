@@ -4,9 +4,8 @@ import { Bug, Search, RefreshCw } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
-import { eventsRepository } from "@/db/repositories/events-repository";
-import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
-import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { loadTimelineEvents, loadSnapshots, recentRequestLogs } from "@/modules/save/save-query";
+import { estimateStorageUsage } from "@/modules/save/maintenance-service";
 import { memoryService } from "@/modules/memory/memory-service";
 import { contextCache, providerCacheTracker } from "@/modules/ai/cache-manager";
 import { pluginManager } from "@/modules/plugin/plugin-manager";
@@ -53,13 +52,13 @@ async function loadAll(): Promise<void> {
   await game.ensureGame(worldId.value);
   const tl = game.timelineId;
   if (tl) {
-    events.value = (await eventsRepository.byTimeline(tl)).sort((a, b) => b.seq - a.seq);
-    snapshots.value = (await snapshotsRepository.byTimeline(tl)).sort((a, b) => b.seq - a.seq);
-    requests.value = await requestLogsRepository.recent(worldId.value);
+    events.value = (await loadTimelineEvents(tl)).sort((a, b) => b.seq - a.seq);
+    snapshots.value = (await loadSnapshots(tl)).sort((a, b) => b.seq - a.seq);
+    requests.value = await recentRequestLogs(worldId.value);
   }
   memories.value = memoryService.allMemories();
   plugins.value = pluginManager.list();
-  storage.value = await estimateStorage();
+  storage.value = await estimateStorageUsage();
 }
 
 onMounted(async () => {

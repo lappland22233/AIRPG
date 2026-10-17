@@ -13,6 +13,7 @@
 import type { EntityId, ProposedEvent, QuestType } from "@/types";
 import type { GameState } from "./game-state";
 import { evaluateCondition, questDefinitionOf } from "./quest-engine";
+import { findPlayer } from "./state-utils";
 
 /** 各类任务的结局影响权重（已完成任务的 endingInfluences 命中时累加） */
 export const ENDING_INFLUENCE_WEIGHTS: Record<QuestType, number> = { main: 3, side: 2, hidden: 2, weekly: 1 };
@@ -40,7 +41,7 @@ export function endingInfluenceScore(state: GameState, endingId: EntityId): numb
  */
 export function deriveEndingEvents(state: GameState): ProposedEvent[] {
   if (state.currentEndingId) return [];
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const player = findPlayer(state);
 
   // 收集全部候选（保持声明顺序，供 tie-break 使用）
   const candidates: Array<{ endingId: EntityId; name: string }> = [];

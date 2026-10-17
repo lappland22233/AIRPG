@@ -12,13 +12,12 @@
 import type { QuestDefinition, RuleCondition, WorldDefinition } from "@/types";
 import type { GameState } from "./game-state";
 import { hasCustomCondition, registerCustomCondition } from "./quest-engine";
+import { findPlayer } from "./state-utils";
 
 type ConditionSlot = "successConditions" | "failureConditions";
 type Evaluator = (params: Record<string, unknown>, state: GameState) => boolean;
 
-function findPlayer(state: GameState) {
-  return [...state.characters.values()].find((c) => c.kind === "player");
-}
+/* findPlayer 统一由 ./state-utils 提供（P3 重复实现合并） */
 
 /** 在指定槽位声明了该条件的世界任务定义 */
 function declaringQuest(state: GameState, conditionId: string, slot: ConditionSlot): QuestDefinition | undefined {

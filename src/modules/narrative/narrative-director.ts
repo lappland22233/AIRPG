@@ -5,6 +5,7 @@
 
 import type { NarrativeSample } from "./repetition-detector";
 import type { GameState } from "@/modules/engine/game-state";
+import { findPlayer } from "@/modules/engine/state-utils";
 
 export type NarrativeMode =
   | "dialogue"      // 对话驱动
@@ -59,7 +60,7 @@ export function computeNarrativeState(
   recentSamples: NarrativeSample[],
   action: { type: string; parameters: Record<string, unknown> },
 ): NarrativeState {
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const player = findPlayer(state);
   const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.locationId === player?.locationId && c.alive);
   const activeQuests = [...state.quests.values()].filter((q) => q.status === "active");
   const inCombat = action.type === "attack" || action.type === "flee_combat";

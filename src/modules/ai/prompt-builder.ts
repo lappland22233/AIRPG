@@ -10,6 +10,8 @@ import { AI_STORY_RESPONSE_SCHEMA } from "./output-schema";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
 import { formulaRegistry } from "@/modules/engine/formula/formula-registry";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
+import { findPlayer } from "@/modules/engine/state-utils";
+import { fnv1a32Hex } from "@/utils/hash";
 
 /**
  * Prompt 版本：稳定前缀任何变化都必须递增（缓存失效依据）。
@@ -119,7 +121,7 @@ function related(a: CharacterState, b: CharacterState): boolean {
 
 /** 动态上下文：当前角色/场景/NPC/任务 */
 export function buildStateSceneText(state: GameState): string {
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const player = findPlayer(state);
   const location = state.world.locations.find((l) => l.id === player?.locationId);
   const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.locationId === player?.locationId);
   const activeQuests = [...state.quests.values()].filter((q) => q.status === "active");
@@ -196,22 +198,9 @@ export function buildPrompt(state: GameState, action: GameAction, config: AiConf
   ];
   return {
     messages,
-    stablePrefixHash: hashString(messages[0].content),
+    stablePrefixHash: fnv1a32Hex(messages[0].content),
     promptVersion: PROMPT_VERSION,
   };
 }
 
-/** 轻量稳定哈希（FNV-1a；仅作缓存键，不用于安全场景） */
-export function hashString(text: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193) >>> 0;
-  }
-  return h.toString(16).padStart(8, "0");
-}
-
-/** 公式注册表引用计数（避免未使用告警，阶段 5 缓存键会使用） */
-export function formulaFingerprint(): string {
-  return hashString(formulaRegistry.getFormulas().maxHp + formulaRegistry.getVersion());
-}
+/* 稳定前缀哈希用 @/utils/hash 的 FNV-1a（仅作缓存键，不用于安全场景；P3 已删除无调用方的 formulaFingerprint） */

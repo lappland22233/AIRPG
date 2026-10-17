@@ -19,7 +19,7 @@ import { memoryService } from "@/modules/memory/memory-service";
 import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-checker";
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
-import { providerCacheTracker, contextCache, contextCacheKey } from "./cache-manager";
+import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
 import {
   computeNarrativeState,
   decideDirection,
@@ -33,6 +33,7 @@ import { scoreNarrative } from "@/modules/narrative/quality-scorer";
 import { QualityRetryManager, applyDegrade, type DegradeDecision } from "@/modules/narrative/retry-manager";
 import { styleDirectives } from "@/modules/narrative/style-controller";
 import type { PromptMessage } from "./prompt-builder";
+import { findPlayer } from "@/modules/engine/state-utils";
 
 export interface GenerateRequest {
   state: GameState;
@@ -76,7 +77,7 @@ export class AiService {
     const direction = decideDirection(narrativeState, action, history);
 
     // ---- 记忆检索（L3）----
-    const player = [...state.characters.values()].find((c) => c.kind === "player");
+    const player = findPlayer(state);
     const query: RetrievalQuery = {
       worldId: state.worldId,
       timelineId: state.timelineId,
@@ -148,7 +149,8 @@ export class AiService {
         jsonMode: config.jsonMode,
         stream: false,
         extraParams: config.extraParams,
-        cacheParams: config.cacheConfig.cacheParams,
+        // P3：统一走 cacheParamsFor（支持前缀缓存才透传；此前直接读 cacheParams，绕过 supportsCaching 门禁）
+        cacheParams: cacheParamsFor(config.cacheConfig),
         apiKey: resolveApiKey(config),
         baseUrl: config.apiBaseUrl,
         timeoutMs: config.requestTimeoutMs,

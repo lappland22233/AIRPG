@@ -17,6 +17,7 @@
 import type { ProposedEvent, TurnId } from "@/types";
 import { sha256Hex } from "@/db/checksum";
 import { checkReferences } from "@/modules/ai/output-validator";
+import { stableStringify } from "@/utils/stable-stringify";
 import { computeDerivedStats, countItem } from "./attribute-calculator";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import type { GameState } from "./game-state";
@@ -78,24 +79,10 @@ function fail(reason: string): VerifyResult {
 }
 
 /**
- * 键排序的稳定 JSON 序列化（提议去重键用；与 db/checksum 的 stableStringify 同语义，
- * 数组顺序保留、对象键按字典序递归排序，保证同一提议在任何机器上得到同一字符串）。
+ * 键排序的稳定 JSON 序列化（提议去重键用）：转发到 `@/utils/stable-stringify`
+ * （P3 重复实现合并；数组顺序保留、对象键按字典序递归排序）。
  */
-export function canonicalJson(value: unknown): string {
-  return JSON.stringify(sortKeysDeep(value));
-}
-
-function sortKeysDeep(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sortKeysDeep);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      out[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
-    }
-    return out;
-  }
-  return value;
-}
+export const canonicalJson = stableStringify;
 
 /** SHA-256（db/checksum，Web Crypto）后截断 8 位 hex */
 export async function hash8(text: string): Promise<string> {

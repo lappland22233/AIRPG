@@ -15,9 +15,7 @@ import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { saveService } from "@/modules/save/save-service";
 import type { RepairPlan } from "@/modules/save/integrity-service";
-import { mainTimelineId } from "@/db/repositories/timelines-repository";
-import { gameStatesRepository } from "@/db/repositories/game-states-repository";
-import { eventsRepository } from "@/db/repositories/events-repository";
+import { listTimelineRows, loadHead } from "@/modules/save/save-query";
 import type { GameStateHead, ImportValidation, SaveDiagnostics, Snapshot, TimelineMeta } from "@/types";
 
 interface TimelineRow {
@@ -83,14 +81,8 @@ async function loadTimelines(): Promise<void> {
   }
   loading.value = true;
   try {
-    const metas = await saveService.listTimelines(selectedWorldId.value);
-    const rows: TimelineRow[] = [];
-    for (const meta of metas) {
-      const head = await gameStatesRepository.getHead(meta.worldId, meta.id);
-      const eventCount = await eventsRepository.countByTimeline(meta.id);
-      rows.push({ meta, turnCount: head?.turnCount ?? 0, eventCount, isMain: meta.id === mainTimelineId(meta.worldId) });
-    }
-    rows.sort((a, b) => Number(b.isMain) - Number(a.isMain) || a.meta.createdAt - b.meta.createdAt);
+    // P2-15：时间线列表（含回合数/事件数/主时间线标记）由查询服务汇总，视图不直连仓库
+    const rows = await listTimelineRows(selectedWorldId.value);
     timelines.value = rows;
     if (!selectedTimelineId.value || !rows.some((r) => r.meta.id === selectedTimelineId.value)) {
       selectedTimelineId.value = rows[0]?.meta.id ?? null;
@@ -111,7 +103,7 @@ async function loadDetail(): Promise<void> {
     return;
   }
   snapshots.value = (await saveService.listSnapshots(selectedTimelineId.value)).sort((a, b) => b.seq - a.seq);
-  selectedHead.value = (await gameStatesRepository.getHead(selectedWorldId.value, selectedTimelineId.value)) ?? null;
+  selectedHead.value = (await loadHead(selectedWorldId.value, selectedTimelineId.value)) ?? null;
   seqInput.value = selectedHead.value?.lastEventSeq ?? 0;
 }
 

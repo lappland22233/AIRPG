@@ -11,6 +11,7 @@ import type { GameAction, MemoryRecord, RetrievalResult } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import type { PromptMessage } from "./prompt-builder";
 import { PROMPT_VERSION } from "./prompt-builder";
+import { findPlayer } from "@/modules/engine/state-utils";
 
 export interface ContextBudgetReport {
   maxTokens: number;
@@ -80,7 +81,7 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   let stateScene = stateSceneText;
   report.used.stateScene = estimateTokens(stateScene);
   if (report.used.stateScene > report.limits.stateScene) {
-    const location = state.world.locations.find((l) => l.id === [...state.characters.values()].find((c) => c.kind === "player")?.locationId);
+    const location = state.world.locations.find((l) => l.id === findPlayer(state)?.locationId);
     if (location) {
       stateScene = stateScene.replace(location.description, location.description.slice(0, 40) + "…");
       report.degradations.push("删除冗余环境描写（截断地点长描述）");

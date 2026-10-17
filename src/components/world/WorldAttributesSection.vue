@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Plus, Trash2 } from "@lucide/vue";
-import { uuid } from "@/db/uuid";
+import { uuid } from "@/utils/uuid";
 import type { AttributeDefinition, WorldDefinition } from "@/types";
 
 const model = defineModel<WorldDefinition>({ required: true });

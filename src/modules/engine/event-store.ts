@@ -58,13 +58,8 @@ export class EventStore {
     return events.sort((a, b) => a.seq - b.seq);
   }
 
-  /** 分配 seq（基于已持久化的最大 seq） */
-  async allocateSeq(count: number): Promise<number[]> {
-    const last = await eventsRepository.maxSeq(this.timelineId);
-    const seqs: number[] = [];
-    for (let i = 1; i <= count; i++) seqs.push(last + i);
-    return seqs;
-  }
+  /* seq 由回合管道基于草稿的 lastEventSeq 连续分配后随事务写入；
+     P3 已删除无人调用的 allocateSeq（它按持久层最大 seq 独立分配，是第二个事实来源）。 */
 
   /** 按来源行动查询（幂等校验用） */
   async findByActionId(actionId: string): Promise<GameEvent[]> {

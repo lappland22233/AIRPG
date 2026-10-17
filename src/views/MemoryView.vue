@@ -5,7 +5,7 @@ import { memoryService } from "@/modules/memory/memory-service";
 import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
 import { useWorldStore } from "@/app/stores/world";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
-import { mainTimelineId } from "@/db/repositories/timelines-repository";
+import { mainTimelineId } from "@/modules/save/save-query";
 import type { MemoryRecord, RetrievalHit } from "@/types";
 
 const worldStore = useWorldStore();

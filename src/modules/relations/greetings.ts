@@ -11,7 +11,9 @@
 import type { CharacterState } from "@/types/character";
 import type { EntityId } from "@/types/common";
 import { readWorldClock } from "@/modules/engine/time-engine";
+import { fnv1a32 } from "@/utils/hash";
 import { favorabilityOf, favorabilityTier, type FavorabilityTier } from "./favorability";
+import { findPlayerIn } from "@/modules/engine/state-utils";
 
 export interface GreetingLine {
   characterId: EntityId;
@@ -48,23 +50,11 @@ const GREETINGS: Record<FavorabilityTier, { emotion: string; lines: string[] }> 
   },
 };
 
-/** 32 位 FNV-1a：纯整数位运算，保证同输入同结果（叙事层确定性取模用） */
-function hash32(s: string): number {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i += 1) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
-}
+/* FNV-1a 统一由 @/utils/hash 提供（P3 重复实现合并：此前本地版本不做 & 0xff 掩码，
+   非 ASCII 输入与其他模块结果不一致） */
 
 /** 找出玩家角色（kind === "player"）；找不到则不做招呼（无法判定好感度方向） */
-function playerOf(characters: Map<string, CharacterState>): CharacterState | undefined {
-  for (const c of characters.values()) {
-    if (c.kind === "player") return c;
-  }
-  return undefined;
-}
+/* 找玩家统一由 @/modules/engine/state-utils 提供（P3 重复实现合并） */
 
 /**
  * 生成进入地点时的主动招呼。
@@ -78,7 +68,7 @@ export function buildGreetings(
   locationId: EntityId,
   limit = 3,
 ): GreetingLine[] {
-  const player = playerOf(state.characters);
+  const player = findPlayerIn(state.characters.values());
   if (!player || limit <= 0) return [];
 
   const day = readWorldClock(state.worldTime).day;
@@ -90,7 +80,7 @@ export function buildGreetings(
     const favor = favorabilityOf(state, npc.id, player.id);
     const tier = favorabilityTier(favor);
     const pool = GREETINGS[tier.key];
-    const idx = hash32(`${npc.id}#${day}`) % pool.lines.length;
+    const idx = fnv1a32(`${npc.id}#${day}`) % pool.lines.length;
     return { characterId: npc.id, text: pool.lines[idx], emotion: pool.emotion };
   });
 }

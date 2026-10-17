@@ -114,7 +114,26 @@ export function validateProposals(response: AIStoryResponse, state: GameState): 
 }
 
 /**
- * 引用存在性检查：actorId / targetIds / 载荷角色键 / 任务引用 必须存在于权威状态。
+ * 载荷领域引用键（按事件类型选取，避免同名字段在无关事件里被误判）：
+ * - item：物品定义；instance：物品实例（装备/消耗必须指向真实实例，防「凭空造物」）；
+ * - currency：货币定义；ending：结局定义。
+ */
+const DOMAIN_REFERENCE_KEYS: Record<
+  string,
+  { item?: boolean; instance?: boolean; currency?: boolean; ending?: boolean }
+> = {
+  ITEM_ACQUIRED: { item: true },
+  ITEM_REMOVED: { item: true },
+  ITEM_CONSUMED: { item: true, instance: true },
+  ITEM_EQUIPPED: { item: true, instance: true },
+  ITEM_UNEQUIPPED: { item: true, instance: true },
+  GOLD_CHANGED: { currency: true },
+  ENDING_TRIGGERED: { ending: true },
+};
+
+/**
+ * 引用存在性检查：actorId / targetIds / 载荷角色键 / 任务引用 / 领域引用（物品/实例/货币/结局）
+ * 必须存在于权威状态。
  * 导出复用：proposal-verifier 在落地前以最新状态「再校验」时调用（AI 响应时的引用可能已失效）。
  */
 export function checkReferences(event: ProposedEvent, state: GameState): string | null {
@@ -137,6 +156,34 @@ export function checkReferences(event: ProposedEvent, state: GameState): string 
   const questId = event.payload.questId;
   if (typeof questId === "string" && questId && !state.quests.has(questId)) {
     return `载荷引用了不存在的任务：${questId}`;
+  }
+  // 领域引用（按事件类型）
+  const keys = DOMAIN_REFERENCE_KEYS[event.type];
+  if (keys) {
+    if (keys.item) {
+      const itemId = String(event.payload.itemId ?? "");
+      if (itemId && !state.world.items.some((i) => i.id === itemId)) {
+        return `载荷引用了不存在的物品：${itemId}`;
+      }
+    }
+    if (keys.instance) {
+      const instanceId = String(event.payload.instanceId ?? "");
+      if (instanceId && !state.itemInstances.has(instanceId)) {
+        return `载荷引用了不存在的物品实例：${instanceId}`;
+      }
+    }
+    if (keys.currency) {
+      const currencyId = String(event.payload.currencyId ?? "");
+      if (currencyId && !state.world.currencies.some((c) => c.id === currencyId)) {
+        return `载荷引用了不存在的货币：${currencyId}`;
+      }
+    }
+    if (keys.ending) {
+      const endingId = String(event.payload.endingId ?? "");
+      if (endingId && !state.world.endings.some((e) => e.id === endingId)) {
+        return `载荷引用了不存在的结局：${endingId}`;
+      }
+    }
   }
   return null;
 }

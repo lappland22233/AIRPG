@@ -306,6 +306,90 @@ describe("proposal-verifier 引用与前置复核", () => {
     expect(verifyProposalEvent(ok, stateNow).ok).toBe(true);
   });
 
+  it("P1-1：装/卸装备的实例引用与归属守卫（防凭空造物）", () => {
+    const stateNow = state();
+    const charm = world.items.find((i) => i.equipSlot)!;
+    const slot = charm.equipSlot!;
+    // 唯一合法来源：走归约层发一件真装备
+    applyEvent(
+      stateNow,
+      reducerEvent("ITEM_ACQUIRED", { itemId: charm.id, quantity: 1, instanceId: "inst-charm" }, playerId),
+    );
+    expect(stateNow.itemInstances.get("inst-charm")?.ownerId).toBe(playerId);
+
+    // ① 凭空造物：实例不存在 → 引用层剔除
+    const ghost: ProposedEvent = {
+      type: "ITEM_UNEQUIPPED",
+      actorId: playerId,
+      payload: { instanceId: "ghost-1", itemId: charm.id, slot },
+      reason: "AI 凭空塞背包",
+      importance: "B",
+    };
+    const ghostResult = verifyProposalEvent(ghost, stateNow);
+    expect(ghostResult.ok).toBe(false);
+
+    // ② 实例存在但该槽位并未装备 → 类型守卫剔除（不能借「卸下」复制物品）
+    const fakeUnequip: ProposedEvent = {
+      type: "ITEM_UNEQUIPPED",
+      actorId: playerId,
+      payload: { instanceId: "inst-charm", itemId: charm.id, slot },
+      reason: "AI 未装备就卸下",
+      importance: "B",
+    };
+    const unequipFail = verifyProposalEvent(fakeUnequip, stateNow);
+    expect(unequipFail.ok).toBe(false);
+    expect(!unequipFail.ok && unequipFail.reason).toMatch(/该槽位未装备此物品/);
+
+    // ③ 槽位与物品定义不符 → 剔除
+    const wrongSlot: ProposedEvent = {
+      type: "ITEM_EQUIPPED",
+      actorId: playerId,
+      payload: { instanceId: "inst-charm", itemId: charm.id, slot: "weapon" },
+      reason: "AI 装错槽位",
+      importance: "B",
+    };
+    const slotFail = verifyProposalEvent(wrongSlot, stateNow);
+    expect(slotFail.ok).toBe(false);
+    expect(!slotFail.ok && slotFail.reason).toMatch(/装备槽位与物品定义不符/);
+
+    // ④ 合法装备 → 通过；落地后合法卸下 → 通过
+    const equip: ProposedEvent = {
+      type: "ITEM_EQUIPPED",
+      actorId: playerId,
+      payload: { instanceId: "inst-charm", itemId: charm.id, slot },
+      reason: "AI 提议装备",
+      importance: "B",
+    };
+    expect(verifyProposalEvent(equip, stateNow).ok).toBe(true);
+    applyEvent(stateNow, reducerEvent("ITEM_EQUIPPED", { instanceId: "inst-charm", itemId: charm.id, slot }, playerId));
+    expect(stateNow.characters.get(playerId)!.equipment[slot]).toBe("inst-charm");
+    const unequip: ProposedEvent = {
+      type: "ITEM_UNEQUIPPED",
+      actorId: playerId,
+      payload: { instanceId: "inst-charm", itemId: charm.id, slot },
+      reason: "AI 提议卸下",
+      importance: "B",
+    };
+    expect(verifyProposalEvent(unequip, stateNow).ok).toBe(true);
+  });
+
+  it("P1-1：消耗物品超过背包数量被拒（不再等到归约层抛错整批丢弃）", () => {
+    const stateNow = state();
+    const owned = (stateNow.characters.get(playerId)!.inventory ?? [])
+      .filter((s) => s.itemId === potionId)
+      .reduce((sum, s) => sum + s.quantity, 0);
+    const over: ProposedEvent = {
+      type: "ITEM_CONSUMED",
+      actorId: playerId,
+      payload: { itemId: potionId, quantity: owned + 5 },
+      reason: "AI 无中生有",
+      importance: "B",
+    };
+    const result = verifyProposalEvent(over, stateNow);
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toMatch(/数量不足/);
+  });
+
   it("P0 回归：归约层钳制——世界时间不回退、等级不超上限", () => {
     const stateNow = state();
     const before = stateNow.worldTime;

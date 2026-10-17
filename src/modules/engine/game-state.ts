@@ -290,8 +290,14 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const c = requireCharacter(state, String(event.actorId));
       const instanceId = String(p.instanceId);
       const slot = String(p.slot);
-      if (c.equipment[slot] === instanceId) c.equipment[slot] = null;
-      c.inventory.push({ itemId: String(p.itemId), instanceId, quantity: 1 });
+      // 防御纵深（P1-1）：只有「该槽位确实装备着这个实例」才回收进背包，
+      // 否则一次伪造的卸装事件就能凭空造物（AI 路径另有类型守卫，这里是最后一道闸）
+      if (c.equipment[slot] === instanceId) {
+        c.equipment[slot] = null;
+        c.inventory.push({ itemId: String(p.itemId), instanceId, quantity: 1 });
+      } else {
+        console.warn(`[lappland] 忽略无效的卸装事件：槽位 ${slot} 未装备实例 ${instanceId}`);
+      }
       recalc(state, c);
       break;
     }

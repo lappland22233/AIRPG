@@ -17,7 +17,7 @@
 import type { ProposedEvent, TurnId } from "@/types";
 import { sha256Hex } from "@/db/checksum";
 import { checkReferences } from "@/modules/ai/output-validator";
-import { computeDerivedStats } from "./attribute-calculator";
+import { computeDerivedStats, countItem } from "./attribute-calculator";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
@@ -228,6 +228,70 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!Number.isFinite(quantity) || quantity <= 0) return fail(`物品数量非法：${String(p.quantity)}`);
       const maxStack = def.maxStack ?? 99;
       if (quantity > maxStack) return fail(`物品数量超过堆叠上限（${quantity} > ${maxStack}）：${itemId}`);
+      return OK;
+    }
+    case "ITEM_CONSUMED": {
+      const c = state.characters.get(String(event.actorId ?? ""));
+      if (!c) return fail("消耗提议缺少有效的行动角色");
+      const itemId = String(p.itemId ?? "");
+      const instance = state.itemInstances.get(String(p.instanceId ?? ""));
+      if (instance) {
+        if (instance.ownerId !== c.id) return fail(`物品实例不属于该角色：${instance.id}`);
+        if (instance.itemId !== itemId) {
+          return fail(`物品实例与 itemId 不一致（${instance.itemId} ≠ ${itemId}）`);
+        }
+      }
+      const quantity = Number(p.quantity ?? 1);
+      if (!Number.isFinite(quantity) || quantity <= 0) return fail(`消耗数量非法：${String(p.quantity)}`);
+      const owned = countItem(c.inventory, itemId);
+      if (owned < quantity) return fail(`背包中 ${itemId} 数量不足（${owned} < ${quantity}）`);
+      return OK;
+    }
+    case "ITEM_EQUIPPED": {
+      const c = state.characters.get(String(event.actorId ?? ""));
+      if (!c) return fail("装备提议缺少有效的行动角色");
+      const itemId = String(p.itemId ?? "");
+      const instanceId = String(p.instanceId ?? "");
+      const slot = String(p.slot ?? "");
+      const def = state.world.items.find((i) => i.id === itemId);
+      if (!def) return fail(`物品不存在：${itemId}`);
+      if (!def.equipSlot) return fail(`${def.name} 不是装备，不能装备`);
+      if (slot !== def.equipSlot) {
+        return fail(`装备槽位与物品定义不符（${slot} ≠ ${def.equipSlot}）：${def.name}`);
+      }
+      // 实例必须存在且属于行动角色：防 AI 凭空造物（P1-1）
+      const instance = state.itemInstances.get(instanceId);
+      if (!instance) return fail(`物品实例不存在：${instanceId}`);
+      if (instance.ownerId !== c.id) return fail(`物品实例不属于该角色：${instanceId}`);
+      if (instance.itemId !== itemId) {
+        return fail(`物品实例与 itemId 不一致（${instance.itemId} ≠ ${itemId}）`);
+      }
+      const inInventory = c.inventory.some(
+        (s) => s.itemId === itemId && (s.instanceId === instanceId || !s.instanceId),
+      );
+      if (!inInventory) return fail(`物品不在背包中，无法装备：${def.name}`);
+      if (Object.entries(c.equipment).some(([otherSlot, id]) => id === instanceId && otherSlot !== slot)) {
+        return fail(`物品实例已装备在其他槽位：${instanceId}`);
+      }
+      return OK;
+    }
+    case "ITEM_UNEQUIPPED": {
+      const c = state.characters.get(String(event.actorId ?? ""));
+      if (!c) return fail("卸装提议缺少有效的行动角色");
+      const instanceId = String(p.instanceId ?? "");
+      const slot = String(p.slot ?? "");
+      if (!slot) return fail("卸装提议缺少槽位");
+      // 只有「该槽位当前确实装备着这个实例」才允许卸下：防 AI 凭空把任意物品塞进背包（P1-1）
+      if (c.equipment[slot] !== instanceId) {
+        return fail(`该槽位未装备此物品（${slot}）：${instanceId}`);
+      }
+      const instance = state.itemInstances.get(instanceId);
+      if (instance) {
+        if (instance.ownerId !== c.id) return fail(`物品实例不属于该角色：${instanceId}`);
+        if (instance.itemId !== String(p.itemId ?? "")) {
+          return fail(`物品实例与 itemId 不一致（${instance.itemId} ≠ ${String(p.itemId)}）`);
+        }
+      }
       return OK;
     }
     case "GOLD_CHANGED": {

@@ -36,7 +36,7 @@ import { computeSaveChecksum, validateSaveFile } from "./save-validator";
 import { ENGINE_VERSION, SAVE_FORMAT_VERSION } from "./save-format";
 import { createSnapshot } from "./snapshot-manager";
 import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from "./timeline-manager";
-import { checkTimelineIntegrity, repairTimeline } from "./integrity-service";
+import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
 
 /** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded·redacted 丢弃） */
 async function collectPluginData(): Promise<Record<string, Record<string, unknown>>> {
@@ -277,6 +277,8 @@ export const saveService = {
     createBranch(worldId, sourceTimelineId, fromSeq, options),
   checkIntegrity: (worldId: WorldId, timelineId: TimelineId): Promise<SaveDiagnostics> =>
     checkTimelineIntegrity(worldId, timelineId),
+  /** 只读修复计划：供 UI 二次确认与备份（修复会不可逆删除尾部历史） */
+  planRepair: (worldId: WorldId, timelineId: TimelineId): Promise<RepairPlan> => planRepair(worldId, timelineId),
   repair: (worldId: WorldId, timelineId: TimelineId): Promise<SaveDiagnostics> => repairTimeline(worldId, timelineId),
   listTimelines: (worldId: WorldId) => timelinesRepository.byWorld(worldId),
   listSnapshots: (timelineId: TimelineId) => snapshotsRepository.byTimeline(timelineId),

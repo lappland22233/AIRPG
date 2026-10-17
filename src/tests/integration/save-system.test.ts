@@ -264,4 +264,29 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     const after = await eventsRepository.byTimeline(timelineId);
     expect(after.map((e) => e.seq).sort((a, b) => a - b)).toEqual([1]);
   });
+
+  it("P1-3 修复计划：只读、区分跳号与内容损坏、说明将删除的数据", async () => {
+    await setup(3);
+    const events = await eventsRepository.byTimeline(timelineId);
+    const victim = events.find((e) => e.seq === 2)!;
+    await eventsRepository.delete(victim.id);
+    const beforePlanning = (await eventsRepository.byTimeline(timelineId)).length;
+
+    const plan = await saveService.planRepair(worldId, timelineId);
+    // 只读：计划生成不删任何事件
+    expect((await eventsRepository.byTimeline(timelineId)).length).toBe(beforePlanning);
+    expect(plan.needed).toBe(true);
+    expect(plan.lastValidSeq).toBe(1);
+    expect(plan.removedEventCount).toBeGreaterThan(0);
+    // 跳号被单独归类（结构性），不与内容损坏混在一起
+    expect(plan.chainProblems.some((p) => /seq 不连续/.test(p))).toBe(true);
+    expect(plan.contentProblems.every((p) => p.code !== "seq_gap")).toBe(true);
+
+    // 正常时间线：无需修复
+    await setup(3);
+    const clean = await saveService.planRepair(worldId, timelineId);
+    expect(clean.needed).toBe(false);
+    expect(clean.chainProblems).toHaveLength(0);
+    expect(clean.removedEventCount).toBe(0);
+  });
 });

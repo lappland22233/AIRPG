@@ -266,6 +266,89 @@ describe("GameRuntime 回合管道", () => {
     expect(result.committed).toBe(true);
   });
 
+  it("P1-4 串行化：并发 submit 全部成功且 seq 连续、无冲突", async () => {
+    const { EventStore } = await import("@/modules/engine/event-store");
+    const store = new EventStore(world.id, runtime.timelineId);
+    const before = (await store.loadAll()).length;
+
+    const results = await Promise.all([
+      runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }),
+      runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }),
+      runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }),
+    ]);
+    expect(results.every((r) => r.committed)).toBe(true);
+
+    const events = await store.loadAll();
+    expect(events.map((e) => e.seq)).toEqual(Array.from({ length: events.length }, (_, i) => i + 1));
+    expect(runtime.getState().lastEventSeq).toBe(events.length);
+    expect(events.length).toBeGreaterThan(before);
+    // 三次提交都在（没有因并发而丢失状态推进）
+    expect(runtime.getState().turnCount).toBe(3);
+    expect(store.verifyChain(events).ok).toBe(true);
+  });
+
+  it("P1-3 verifyEventChain：连续前缀只统计到首次断裂为止", async () => {
+    const { verifyEventChain } = await import("@/modules/engine/event-store");
+    const make = (seqs: number[]) =>
+      seqs.map((seq) => ({ id: `evt-${seq}`, seq }) as unknown as Parameters<typeof verifyEventChain>[0][number]);
+    const report = verifyEventChain(make([1, 3, 4, 5]));
+    expect(report.ok).toBe(false);
+    expect(report.lastValidSeq).toBe(1);
+    expect(report.firstGapAt).toBe(2);
+    const clean = verifyEventChain(make([1, 2, 3]));
+    expect(clean.ok).toBe(true);
+    expect(clean.lastValidSeq).toBe(3);
+    expect(clean.firstGapAt).toBe(0);
+  });
+
+  it("P1-3 spawnCharacter 写失败：内存状态与战斗会话一并回退，日志无新事件", async () => {
+    const { EventStore } = await import("@/modules/engine/event-store");
+    const { TransactionEngine } = await import("@/modules/engine/transaction-engine");
+    const { vi } = await import("vitest");
+    const store = new EventStore(world.id, runtime.timelineId);
+    const eventsBefore = (await store.loadAll()).length;
+    const seqBefore = runtime.getState().lastEventSeq;
+    const charactersBefore = runtime.getState().characters.size;
+
+    const npc = createNpcCharacter(world, runtime.timelineId, { name: "回退测试 NPC", locationId: world.locations[0].id });
+    const spy = vi.spyOn(TransactionEngine.prototype, "commit").mockRejectedValueOnce(new Error("模拟写入失败"));
+    try {
+      await expect(runtime.spawnCharacter(npc)).rejects.toThrow(/模拟写入失败/);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(runtime.getState().characters.has(npc.id)).toBe(false);
+    expect(runtime.getState().characters.size).toBe(charactersBefore);
+    expect(runtime.getState().lastEventSeq).toBe(seqBefore);
+    expect((await store.loadAll()).length).toBe(eventsBefore);
+    // 回退后仍可继续正常生成角色（seq 无空洞）
+    const ok = await runtime.spawnCharacter(npc);
+    expect(ok.committed).toBe(true);
+    expect(store.verifyChain(await store.loadAll()).ok).toBe(true);
+  });
+
+  it("P1-4 唯一索引冲突：映射为可读文案（提示刷新重建运行时）", async () => {
+    const { TransactionEngine } = await import("@/modules/engine/transaction-engine");
+    const { vi } = await import("vitest");
+    const conflict = Object.assign(new Error("Key already exists in the object store."), { name: "ConstraintError" });
+    const spy = vi.spyOn(TransactionEngine.prototype, "commit").mockRejectedValueOnce(conflict);
+    try {
+      const failure = await runtime
+        .submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } })
+        .then(() => null)
+        .catch((e: unknown) => e as Error);
+      expect(failure).not.toBeNull();
+      expect(failure!.message).toMatch(/写入冲突/);
+      expect(failure!.message).toMatch(/刷新页面/);
+    } finally {
+      spy.mockRestore();
+    }
+    // 回退后状态未变，可继续提交
+    const after = await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+    expect(after.committed).toBe(true);
+  });
+
   it("跨会话幂等：新 runtime 提交同一 actionId 返回持久记录", async () => {
     const actionId = "action-cross-session";
     await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 }, actionId });

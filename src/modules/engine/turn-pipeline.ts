@@ -136,6 +136,37 @@ function countPlayerTurns(events: GameEvent[]): number {
   return turns;
 }
 
+/** 派生不动点轮次上界（超出后不再应用新派生事件，避免派生风暴写进不可变日志） */
+const MAX_DERIVE_ITERATIONS = 5;
+
+/** 不动点内的局部上下文（不进入事件日志：仅用于本轮去重判定） */
+interface DeriveContext {
+  /** 本轮已判定出的战斗结束状态（null = 未判定/战斗继续） */
+  combatOutcome: CombatState["status"] | null;
+}
+
+/** 草稿结算产物 */
+interface ResolvedDraft {
+  draft: GameState;
+  gameEvents: GameEvent[];
+  /** 提交成功后写回战斗会话的结束状态（未判定为 null） */
+  combatOutcome: CombatState["status"] | null;
+}
+
+/**
+ * 提交失败的可读文案：IndexedDB 唯一索引冲突（seq 竞争/多标签并发）给出可执行建议，
+ * 其余错误保持原样（调用方负责展示）。
+ */
+function describeCommitError(error: unknown): Error {
+  const err = error as { name?: string; message?: string };
+  if (err?.name === "ConstraintError") {
+    return new Error(
+      `本地数据库写入冲突（事件序号唯一索引）：通常由多标签页同时提交同一时间线导致。请刷新页面重建运行时后重试。${err.message ? `（${err.message}）` : ""}`,
+    );
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 export class GameRuntime {
   private state: GameState;
   private readonly eventStore: EventStore;
@@ -147,6 +178,41 @@ export class GameRuntime {
   private initialized = false;
   /** 提交后钩子（记忆抽取等外围关注点；失败不影响已提交状态） */
   private readonly afterCommitHooks: Array<(events: GameEvent[]) => void | Promise<void>> = [];
+  /**
+   * 写入串行化闸门（P1-4）：submit / submitProposals / spawnCharacter / startCombat
+   * 全部排队执行。这些方法内部都有「读状态 → 改草稿 → swapState → await 提交」的写序列，
+   * 并发调用会在 await 处交错，导致 seq 冲突与内存/日志分叉。
+   */
+  private queueTail: Promise<unknown> = Promise.resolve();
+
+  /** 排队执行：前一个任务无论成败都继续下一个 */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queueTail.then(task, task);
+    this.queueTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
+   * 写失败回退（P1-4）：仅当内存状态仍是本次草稿时才回退——
+   * 无条件回退会覆盖其它已 swap 的提交，使内存状态落后于已落库日志（此后每次提交都撞唯一索引）。
+   */
+  private rollbackDraft(draft: GameState, previous: GameState, error: unknown): Error {
+    if (this.state === draft) {
+      this.state = previous;
+      this.transaction.swapState(previous);
+    } else {
+      console.error("[lappland] 提交失败，但内存状态已被后续提交推进：跳过回退以免覆盖新状态", error);
+    }
+    return describeCommitError(error);
+  }
+
+  /** 提交成功后的战斗会话收口（P1-5：结束状态不领先于事件日志） */
+  private applyCombatOutcome(outcome: CombatState["status"] | null): void {
+    if (outcome && this.combat && this.combat.status === "active") this.combat.status = outcome;
+  }
 
   private constructor(state: GameState) {
     this.state = state;
@@ -213,6 +279,10 @@ export class GameRuntime {
    * NPC 生成也必须走事件——否则事件溯源重建后会丢失。
    */
   async spawnCharacter(character: CharacterState): Promise<CommitResult> {
+    return this.enqueue(() => this.spawnCharacterLocked(character));
+  }
+
+  private async spawnCharacterLocked(character: CharacterState): Promise<CommitResult> {
     character.timelineId = this.state.timelineId;
     const action: GameAction = {
       id: uuid(),
@@ -242,9 +312,16 @@ export class GameRuntime {
     };
     applyEvents(draft, [event]);
     draft.lastEventSeq += 1;
+    const previous = this.state;
     this.state = draft;
     this.transaction.swapState(draft);
-    const result = await this.transaction.commit(action, [event]);
+    let result: CommitResult;
+    try {
+      result = await this.transaction.commit(action, [event]);
+    } catch (error) {
+      // P1-3：与 submit 一样带回退，避免生成角色失败后内存状态领先于事件日志（留下 seq 空洞）
+      throw this.rollbackDraft(draft, previous, error);
+    }
     this.committedResults.set(action.id, result);
     await this.runAfterCommitHooks([event]);
     return result;
@@ -262,10 +339,16 @@ export class GameRuntime {
 
   /** 开始战斗会话（回合制；行动顺序按速度，种子可复现） */
   async startCombat(enemyIds: string[]): Promise<CommitResult> {
+    return this.enqueue(() => this.startCombatLocked(enemyIds));
+  }
+
+  private async startCombatLocked(enemyIds: string[]): Promise<CommitResult> {
     const player = this.getPlayer();
     if (!player) throw new Error("没有玩家角色");
     const seed = (Date.now() ^ (this.state.turnCount * 7919)) >>> 0;
     const { combat, events } = startCombat(this.state, [player.id], enemyIds, seed);
+    const previousCombat = this.combat;
+    const previousRandom = this.random;
     this.combat = combat;
     this.random = new SeedableRandom(seed);
     const action: GameAction = {
@@ -296,9 +379,18 @@ export class GameRuntime {
     };
     applyEvents(draft, [event]);
     draft.lastEventSeq += 1;
+    const previous = this.state;
     this.state = draft;
     this.transaction.swapState(draft);
-    const result = await this.transaction.commit(action, [event]);
+    let result: CommitResult;
+    try {
+      result = await this.transaction.commit(action, [event]);
+    } catch (error) {
+      // P1-3：写失败时连战斗会话与随机源一起回退（否则会话「已开始」而日志里没有 COMBAT_STARTED）
+      this.combat = previousCombat;
+      this.random = previousRandom;
+      throw this.rollbackDraft(draft, previous, error);
+    }
     this.committedResults.set(action.id, result);
     return result;
   }
@@ -315,7 +407,16 @@ export class GameRuntime {
    * 持久化实体文档仅用于交叉校验与查询，不参与状态重建（避免双重记账）。
    */
   static async load(worldId: WorldId, timelineId: TimelineId = mainTimelineId(worldId)): Promise<GameRuntime | null> {
-    const events = await new EventStore(worldId, timelineId).loadAll();
+    const store = new EventStore(worldId, timelineId);
+    const events = await store.loadAll();
+    // 事件链校验接线（P1-3）：加载即校验，问题显式告警（存档页的「完整性」提供可交互的修复流程）
+    const chain = store.verifyChain(events);
+    if (!chain.ok) {
+      const preview = chain.problems.slice(0, 3).join("；");
+      console.warn(
+        `[lappland] 事件链完整性校验未通过（${chain.problems.length} 项）：${preview}${chain.problems.length > 3 ? "；…" : ""}`,
+      );
+    }
     const head = await gameStatesRepository.getHead(worldId, timelineId);
     if (events.length === 0 && !head) return null;
     const world = await worldsRepository.get(worldId);
@@ -394,8 +495,12 @@ export class GameRuntime {
     return [...this.lastRolls];
   }
 
-  /** 提交行动（幂等：同一 actionId 重复提交返回既有结果） */
+  /** 提交行动（幂等：同一 actionId 重复提交返回既有结果；调用经串行化闸门） */
   async submit(input: SubmitActionInput): Promise<CommitResult> {
+    return this.enqueue(() => this.submitLocked(input));
+  }
+
+  private async submitLocked(input: SubmitActionInput): Promise<CommitResult> {
     const actionId = input.actionId ?? uuid();
     const duplicate = await this.findDuplicate(actionId);
     if (duplicate) return duplicate;
@@ -443,10 +548,10 @@ export class GameRuntime {
     this.assertEventSchemas(proposed, "proposed");
 
     // 在草稿上归约 + 派生不动点 + 分配 seq（失败则整体丢弃，内存状态不变）
-    const { draft, gameEvents } = this.resolveDraft(action, proposed, { strictDerive: false });
+    const { draft, gameEvents, combatOutcome } = this.resolveDraft(action, proposed, { strictDerive: false });
     draft.turnCount += 1;
 
-    // 7-8 步：原子提交（写失败：事务回滚 + swapState 回退到提交前引用，内存状态不落后于持久层）
+    // 7-8 步：原子提交（写失败：事务回滚 + 条件回退，内存状态不落后于持久层）
     const previous = this.state;
     this.state = draft;
     this.transaction.swapState(draft);
@@ -454,11 +559,10 @@ export class GameRuntime {
     try {
       result = await this.transaction.commit(action, gameEvents);
     } catch (error) {
-      this.state = previous;
-      this.transaction.swapState(previous);
-      throw error;
+      throw this.rollbackDraft(draft, previous, error);
     }
     this.committedResults.set(actionId, result);
+    this.applyCombatOutcome(combatOutcome);
 
     // 9-10 步：提交后钩子（记忆索引更新等；异常隔离，不影响已提交状态）
     await this.runAfterCommitHooks(gameEvents);
@@ -487,6 +591,10 @@ export class GameRuntime {
    * - afterCommit 钩子失败 → 现有 try/catch 隔离。
    */
   async submitProposals(input: SubmitProposalsInput): Promise<CommitResult> {
+    return this.enqueue(() => this.submitProposalsLocked(input));
+  }
+
+  private async submitProposalsLocked(input: SubmitProposalsInput): Promise<CommitResult> {
     const actionId = input.actionId;
     const duplicate = await this.findDuplicate(actionId);
     if (duplicate) return duplicate;
@@ -506,7 +614,7 @@ export class GameRuntime {
       rulesetVersion: this.state.rulesetVersion,
     };
 
-    let resolved: { draft: GameState; gameEvents: GameEvent[] };
+    let resolved: ResolvedDraft;
     try {
       this.assertEventSchemas(input.events, "proposed");
       resolved = this.resolveDraft(action, input.events, { strictDerive: true });
@@ -523,12 +631,11 @@ export class GameRuntime {
     try {
       result = await this.transaction.commit(action, resolved.gameEvents);
     } catch (error) {
-      // 写失败：事务回滚 + swapState 回退到提交前引用（内存状态不落后于持久层）
-      this.state = previous;
-      this.transaction.swapState(previous);
-      throw error;
+      // 写失败：事务回滚 + 条件回退（内存状态不落后于持久层）
+      throw this.rollbackDraft(resolved.draft, previous, error);
     }
     this.committedResults.set(actionId, result);
+    this.applyCombatOutcome(resolved.combatOutcome);
     await this.runAfterCommitHooks(resolved.gameEvents);
     return result;
   }
@@ -578,42 +685,51 @@ export class GameRuntime {
 
   /**
    * 归约 + 派生不动点 + seq 分配（submit / submitProposals 共用；任何抛错都只影响草稿）。
-   * strictDerive：true 时派生在 5 轮后仍不收敛 → 整批拒绝（AI 提议路径）；
-   * false 维持玩家路径现状（静默截断，不写入未应用的派生事件）。
+   *
+   * 不定点收敛（P1-5）：`strictDerive: true`（AI 提议路径）整批拒绝；
+   * `false`（玩家路径）停止派生并告警——**超限轮次的派生事件既不应用也不入日志**，
+   * 草稿与事件日志保持同一截断点（修前是把该轮改动留在草稿里、事件被丢弃）。
    */
   private resolveDraft(
     action: GameAction,
     proposed: ProposedEvent[],
     opts: { strictDerive: boolean },
-  ): { draft: GameState; gameEvents: GameEvent[] } {
+  ): ResolvedDraft {
     const draft = cloneGameState(this.state);
     const occurredAt = this.state.worldTime;
     applyEvents(draft, proposed.map((e) => this.toGameEvent(e, action, occurredAt)));
 
     // 派生：任务目标/阶段/完成 + 定时事件（同事务，fixpoint 有界）
     const allProposed = [...proposed];
-    let derived = this.deriveAll(draft, proposed);
+    const ctx: DeriveContext = { combatOutcome: null };
+    let derived = this.deriveAll(draft, proposed, ctx);
     let iterations = 0;
-    while (derived.length > 0 && iterations < 5) {
+    while (derived.length > 0) {
+      if (iterations >= MAX_DERIVE_ITERATIONS) {
+        if (opts.strictDerive) {
+          throw new ActionRejectedError(
+            "ruleset_conflict",
+            `AI 提议引发的派生事件在 ${iterations} 轮后仍不收敛，整批拒绝（派生风暴不得写入不可变日志）`,
+          );
+        }
+        console.warn(
+          `[lappland] 派生事件在 ${iterations} 轮后仍不收敛：已停止派生，本轮及之后的派生事件未写入（状态与事件日志保持同一截断点）`,
+        );
+        break;
+      }
       const derivedEvents = derived.map((e) => this.toGameEvent(e, action, occurredAt));
       this.assertEventSchemas(derived, "derived");
       applyEvents(draft, derivedEvents);
       allProposed.push(...derived);
-      derived = this.deriveAll(draft, derived);
+      derived = this.deriveAll(draft, derived, ctx);
       iterations += 1;
-    }
-    if (opts.strictDerive && derived.length > 0) {
-      throw new ActionRejectedError(
-        "ruleset_conflict",
-        `AI 提议引发的派生事件在 ${iterations} 轮后仍不收敛，整批拒绝（派生风暴不得写入不可变日志）`,
-      );
     }
 
     // 分配 seq 并构造最终事件
     const baseSeq = draft.lastEventSeq;
     const gameEvents = allProposed.map((e, index) => this.toGameEvent(e, action, occurredAt, baseSeq + index + 1));
     draft.lastEventSeq = baseSeq + allProposed.length;
-    return { draft, gameEvents };
+    return { draft, gameEvents, combatOutcome: ctx.combatOutcome };
   }
 
   /** 注册提交后钩子 */
@@ -621,7 +737,7 @@ export class GameRuntime {
     this.afterCommitHooks.push(hook);
   }
 
-  private deriveAll(draft: GameState, trigger: ProposedEvent[]): ProposedEvent[] {
+  private deriveAll(draft: GameState, trigger: ProposedEvent[], ctx: DeriveContext): ProposedEvent[] {
     const asEvents = trigger.map((e) => this.toGameEvent(e, {
       id: uuid(),
       turnId: uuid(),
@@ -641,9 +757,11 @@ export class GameRuntime {
     if (timeAdvanced) {
       derived.push(...deriveTimeEvents(draft, Number(timeAdvanced.payload.from ?? draft.worldTime)));
     }
-    // 战斗结束判定（阵营全灭/玩家倒地）
-    if (this.combat && this.combat.status === "active") {
-      derived.push(...checkCombatEnd(draft, this.combat));
+    // 战斗结束判定（阵营全灭/玩家倒地）：纯函数判定 + 本轮只判一次（ctx 去重，掉落不会重复）
+    if (this.combat && this.combat.status === "active" && !ctx.combatOutcome) {
+      const end = checkCombatEnd(draft, this.combat);
+      if (end.outcome) ctx.combatOutcome = end.outcome;
+      derived.push(...end.events);
     }
     return derived;
   }

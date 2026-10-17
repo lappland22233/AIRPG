@@ -22,5 +22,6 @@ export {
 } from "./snapshot-manager";
 export type { SnapshotPolicyOptions } from "./snapshot-manager";
 export { deriveTurnCount, persistState, rollbackTimeline, createBranch } from "./timeline-manager";
-export { checkTimelineIntegrity, repairTimeline } from "./integrity-service";
+export { checkTimelineIntegrity, planRepair, repairTimeline } from "./integrity-service";
+export type { RepairPlan } from "./integrity-service";
 export { collectSaveFile, exportSaveJson, importSaveFile, saveService } from "./save-service";

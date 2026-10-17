@@ -241,7 +241,7 @@ describe("GameRuntime.submitProposals AI 提议落地", () => {
     expect(ok.committed).toBe(true);
   });
 
-  it("deriveAll 不收敛：提议路径整批拒绝（ruleset_conflict），玩家路径维持静默截断", async () => {
+  it("deriveAll 不收敛：提议路径整批拒绝（ruleset_conflict），玩家路径显式告警并同点截断", async () => {
     const store = new EventStore(world.id, runtime.timelineId);
     const stateBefore = runtime.serialize();
     const eventsBefore = (await store.loadAll()).length;
@@ -257,6 +257,33 @@ describe("GameRuntime.submitProposals AI 提议落地", () => {
       expect((failure as ActionRejectedError).message).toMatch(/不收敛/);
       expect(runtime.serialize()).toEqual(stateBefore);
       expect((await store.loadAll()).length).toBe(eventsBefore);
+
+      // 玩家路径（P1-5）：提交成功但派生在轮次上界停止，并显式告警
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let committed: Awaited<ReturnType<typeof runtime.submit>>;
+      try {
+        committed = await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+      } finally {
+        warn.mockRestore();
+      }
+      expect(committed.committed).toBe(true);
+      // 上界内每轮各落一条派生事件（5 轮），其后的派生被丢弃而非留在内存里
+      const stormEvents = committed.events.filter((e) => e.type === "CHARACTER_TALKED" && e.payload.topic === "派生风暴");
+      expect(stormEvents.length).toBe(5);
+      // 内存状态与「从事件日志重建的状态」一致：截断点两侧没有分叉
+      // （位置运行时状态的 id 每次实例化随机，不参与比对；比较权威字段）
+      const reloaded = await GameRuntime.load(world.id, runtime.timelineId);
+      expect(reloaded).not.toBeNull();
+      const memory = runtime.getState();
+      const replayed = reloaded!.getState();
+      expect(replayed.turnCount).toBe(memory.turnCount);
+      expect(replayed.lastEventSeq).toBe(memory.lastEventSeq);
+      expect(replayed.worldTime).toBe(memory.worldTime);
+      expect(replayed.characters.size).toBe(memory.characters.size);
+      expect(replayed.itemInstances.size).toBe(memory.itemInstances.size);
+      expect([...replayed.quests.values()].map((q) => q.status)).toEqual(
+        [...memory.quests.values()].map((q) => q.status),
+      );
     } finally {
       weeklyControl.bomb = false;
     }

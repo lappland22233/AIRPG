@@ -164,6 +164,13 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "conditional",
   },
   {
+    type: "QUEST_UNLOCKED",
+    description: "任务解锁（前置任务完成，locked → available）",
+    payloadSchema: object({ questId: idStr }, ["questId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
     type: "WEEKLY_QUESTS_ROLLED",
     description: "周任务刷新完成（weeklyWeekIndex 幂等标记）",
     payloadSchema: object(

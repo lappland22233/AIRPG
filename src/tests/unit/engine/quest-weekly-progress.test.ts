@@ -127,6 +127,9 @@ describe("周任务目标推进与完成", () => {
     expect(types).toContain("QUEST_OBJECTIVE_PROGRESS");
     expect(types).toContain("QUEST_COMPLETED");
     expect(derived.find((e) => e.type === "EXPERIENCE_GAINED")!.payload.amount).toBe(50);
+    // 纯函数契约（P1-5）：派生不改权威状态，进度/完成一律由事件归约写入
+    expect(state.quests.get(questId)!.objectives[0].completed).toBe(false);
+    applyEvents(state, derived.map((p) => gameEvent(state, p.type, p.payload)));
     expect(state.quests.get(questId)!.objectives[0].completed).toBe(true);
   });
 

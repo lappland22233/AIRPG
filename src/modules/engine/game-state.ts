@@ -442,6 +442,23 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       }
       break;
     }
+    case "QUEST_UNLOCKED": {
+      // 前置任务完成 → locked 解锁为 available（由任务派生发出，不再依赖推导期直接改状态）
+      const quest = state.quests.get(String(p.questId));
+      if (quest && canTransition(quest.status, "available")) {
+        const from = quest.status;
+        quest.status = "available";
+        quest.updatedAt = state.worldTime;
+        quest.history.push({
+          from,
+          to: "available",
+          at: state.worldTime,
+          eventId: event.id,
+          note: "前置任务完成，任务解锁",
+        });
+      }
+      break;
+    }
     case "QUEST_STAGE_CHANGED": {
       const quest = state.quests.get(String(p.questId));
       if (quest) {

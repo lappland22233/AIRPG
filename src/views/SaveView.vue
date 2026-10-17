@@ -14,6 +14,7 @@ import {
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { saveService } from "@/modules/save/save-service";
+import type { RepairPlan } from "@/modules/save/integrity-service";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { gameStatesRepository } from "@/db/repositories/game-states-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
@@ -43,6 +44,9 @@ const seqInput = ref<number>(0);
 const pendingRollbackSeq = ref<number | null>(null);
 const importPreview = ref<{ validation: ImportValidation; json: string } | null>(null);
 const importing = ref(false);
+/** 待确认的修复计划（P1-3：修复会不可逆删除尾部历史，必须先备份 + 二次确认） */
+const pendingRepair = ref<RepairPlan | null>(null);
+const repairing = ref(false);
 
 const selectedTimeline = computed(() => timelines.value.find((t) => t.meta.id === selectedTimelineId.value) ?? null);
 const triggerLabels: Record<string, string> = {
@@ -166,13 +170,51 @@ async function doCheckIntegrity(): Promise<void> {
   }
 }
 
+/**
+ * 修复入口（两步）：
+ * 1) 先取只读修复计划 → 展示「会删除什么」并等待玩家确认；
+ * 2) 确认后先导出备份 JSON（导出失败即中止），再执行修复。
+ */
 async function doRepair(): Promise<void> {
   if (!selectedWorldId.value || !selectedTimelineId.value) return;
-  await run(async () => {
-    const report = await saveService.repair(selectedWorldId.value!, selectedTimelineId.value!);
+  busy.value = true;
+  try {
+    const plan = await saveService.planRepair(selectedWorldId.value, selectedTimelineId.value);
+    if (!plan.needed) {
+      showSuccess("无需修复：未发现跳号或摘要不符的快照");
+      return;
+    }
+    pendingRepair.value = plan;
+  } catch (e) {
+    showError((e as Error).message);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function confirmRepair(): Promise<void> {
+  const plan = pendingRepair.value;
+  if (!plan || !selectedWorldId.value || !selectedTimelineId.value) return;
+  repairing.value = true;
+  try {
+    // 备份失败必须中止：修复会不可逆删除事件与快照
+    const json = await saveService.exportSaveJson(selectedWorldId.value, selectedTimelineId.value);
+    const worldName = worlds.value.find((w) => w.id === selectedWorldId.value)?.name ?? "world";
+    downloadJson(`${worldName}-${selectedTimelineId.value}-repair-backup.json`, json);
+    const report = await saveService.repair(selectedWorldId.value, selectedTimelineId.value);
     diagnostics.value = report;
-    return report.repaired ? "已修复：截断损坏尾部" : "无需修复";
-  });
+    pendingRepair.value = null;
+    showSuccess(
+      report.repaired
+        ? `已修复：删除事件 ${report.repaired.removedEvents} · 记忆 ${report.repaired.removedMemories} · 快照 ${report.repaired.removedSnapshots}（备份已下载）`
+        : "已清理摘要不符的快照（备份已下载）",
+    );
+    await loadTimelines();
+  } catch (e) {
+    showError(`修复已中止：${(e as Error).message}`);
+  } finally {
+    repairing.value = false;
+  }
 }
 
 async function doBranch(seq: number): Promise<void> {
@@ -401,6 +443,40 @@ async function confirmImport(): Promise<void> {
           <div class="modal-actions">
             <button class="btn" @click="pendingRollbackSeq = null">取消</button>
             <button class="btn btn-danger" @click="confirmRollback">确认回档</button>
+          </div>
+        </div>
+      </div>
+    </transition>
+
+    <transition name="fade">
+      <div v-if="pendingRepair" class="modal-mask" @click.self="pendingRepair = null">
+        <div class="modal panel" role="dialog" aria-modal="true">
+          <h3>修复确认</h3>
+          <p>
+            修复会<strong>不可逆删除</strong>断裂点之后的历史：事件
+            <strong>{{ pendingRepair.removedEventCount }}</strong> 个、快照
+            <strong>{{ pendingRepair.staleSnapshotIds.length }}</strong> 个（含摘要不符的快照）。
+            确认后将先自动下载一份完整存档备份，再执行修复。
+          </p>
+          <div v-if="pendingRepair.chainProblems.length > 0" class="diag-list">
+            <p class="hint">事件链跳号（截断可修）：</p>
+            <ul>
+              <li v-for="(problem, index) in pendingRepair.chainProblems.slice(0, 5)" :key="`chain-${index}`">{{ problem }}</li>
+            </ul>
+          </div>
+          <div v-if="pendingRepair.contentProblems.length > 0" class="diag-list">
+            <p class="hint">内容损坏（引用/状态机/知识，截断不一定能修好）：</p>
+            <ul>
+              <li v-for="(problem, index) in pendingRepair.contentProblems.slice(0, 5)" :key="`content-${index}`">
+                {{ problem.code }}：{{ problem.detail }}
+              </li>
+            </ul>
+          </div>
+          <div class="modal-actions">
+            <button class="btn" :disabled="repairing" @click="pendingRepair = null">取消</button>
+            <button class="btn btn-danger" :disabled="repairing" @click="confirmRepair">
+              {{ repairing ? "修复中…" : "备份并修复" }}
+            </button>
           </div>
         </div>
       </div>

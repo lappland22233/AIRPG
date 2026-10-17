@@ -6,6 +6,46 @@ import type { EventId, GameEvent, TimelineId, WorldId } from "@/types";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { deepClone } from "@/db/clone";
 
+export interface EventChainReport {
+  ok: boolean;
+  problems: string[];
+  /** 首次断裂处期望的 seq（无断裂为 0） */
+  firstGapAt: number;
+  /** 最后一个连续前缀的 seq（从 1 连续到该值） */
+  lastValidSeq: number;
+  duplicateEventIds: EventId[];
+}
+
+/**
+ * 事件链校验（纯函数）：事件 ID 唯一 + seq 从 1 连续。
+ * 复用方：EventStore 实例方法、GameRuntime.load 的加载校验、存档完整性诊断与修复计划。
+ */
+export function verifyEventChain(events: GameEvent[]): EventChainReport {
+  const problems: string[] = [];
+  const duplicateEventIds: EventId[] = [];
+  const seen = new Set<EventId>();
+  let expected = 1;
+  let firstGapAt = 0;
+  let lastValidSeq = 0;
+  for (const event of events) {
+    if (seen.has(event.id)) {
+      problems.push(`重复事件 ID：${event.id}`);
+      duplicateEventIds.push(event.id);
+    }
+    seen.add(event.id);
+    if (event.seq !== expected) {
+      problems.push(`seq 不连续：期望 ${expected}，得到 ${event.seq}（事件 ${event.id}）`);
+      if (firstGapAt === 0) firstGapAt = expected;
+      expected = event.seq;
+    } else if (firstGapAt === 0) {
+      // 连续前缀只统计到首次断裂为止（断裂之后的「重新对齐」不算连续）
+      lastValidSeq = event.seq;
+    }
+    expected += 1;
+  }
+  return { ok: problems.length === 0, problems, firstGapAt, lastValidSeq, duplicateEventIds };
+}
+
 export class EventStore {
   constructor(
     private readonly worldId: WorldId,
@@ -42,20 +82,8 @@ export class EventStore {
     await eventsRepository.putMany(events.map((e) => deepClone(e)));
   }
 
-  /** 引用完整性校验：事件 ID 唯一、seq 连续 */
-  verifyChain(events: GameEvent[]): { ok: boolean; problems: string[] } {
-    const problems: string[] = [];
-    const seen = new Set<EventId>();
-    let expected = 1;
-    for (const event of events) {
-      if (seen.has(event.id)) problems.push(`重复事件 ID：${event.id}`);
-      seen.add(event.id);
-      if (event.seq !== expected) {
-        problems.push(`seq 不连续：期望 ${expected}，得到 ${event.seq}（事件 ${event.id}）`);
-        expected = event.seq;
-      }
-      expected += 1;
-    }
-    return { ok: problems.length === 0, problems };
+  /** 引用完整性校验：事件 ID 唯一、seq 连续（见 verifyEventChain，纯函数共用实现） */
+  verifyChain(events: GameEvent[]): EventChainReport {
+    return verifyEventChain(events);
   }
 }

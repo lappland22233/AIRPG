@@ -5,6 +5,9 @@
 ## 引擎与状态
 
 - **权威状态为事件溯源**：`GameRuntime.load` 只读事件日志（快照 + 增量）重建状态。实体文档（characters/quests/items）仅作查询缓存。因此父时间线与分支共存时，同一领域 ID 的实体查询缓存可能相互覆盖——权威状态不受影响。
+- **派生不动点有界（≤5 轮）**：一次提交引发的派生（任务目标/阶段/完成/解锁、定时事件、战斗结束）在同一事务内迭代求解；达到轮次上界仍不收敛时停止派生并 `console.warn`，超限轮次的派生事件**既不写入日志也不留在内存**（玩家路径不阻断本次提交；AI 提议路径整批拒绝，派生风暴不入不可变日志）。
+- **派生函数是纯函数**：只读状态、只返回事件，状态迁移一律经归约器（`applyEvent`）写入；任务的 `locked → available` 有独立系统事件 `QUEST_UNLOCKED`（**不可由 AI 提议**），全量回放后解锁状态与事件日志一致。
+- **提交流水线串行化**：`submit` / `submitProposals` / `spawnCharacter` / `startCombat` 排队执行；写失败时仅当内存状态仍是本次草稿才回退。IndexedDB 唯一索引冲突（多标签页同时提交）会给出可读提示，此时需刷新页面重建运行时。
 - **回合数推导**：`turnCount` 不编码在事件中，回档/导入时按去重行动数推导；`load()` 的兜底路径已剔除系统伪行动（`spawn_character` / `start_combat`）与 AI 提议批次（`ai-prop-*` / `ai-confirm-*`），但**正常路径以状态头为准**，兜底仅在状态头缺失时生效。
 - **插件事件归约**：仅支持 `PLUGIN:` 前缀且由插件提供 `reduce` 的事件；未安装插件时这类事件被忽略（降级加载）。
 - **结局**：结局由 `ruleset.endingConditions` 派生触发并记录 `currentEndingId`，但触发后**不关闭回合、不锁定行动**（可继续游玩）。`endingInfluences` 已参与结局选择（按 `endingSelection` 加权），但**加权权重是全局常量**（main 3 / side 2 / hidden 2 / weekly 1），世界作者暂不可配置。

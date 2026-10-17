@@ -86,7 +86,11 @@ export function instantiateQuests(state: GameState): void {
   }
 }
 
-/** 可用性刷新：locked → available（前置任务完成时） */
+/**
+ * 可用性刷新：locked → available（前置任务完成时）。
+ * 纯函数：只读状态、只产事件——状态迁移一律由 `QUEST_UNLOCKED` 事件经归约器写入
+ * （修前直接改 `quest.status` 并借 QUEST_STAGE_CHANGED 记录，导致回放后解锁丢失，见 P2-2）。
+ */
 export function refreshAvailability(state: GameState): ProposedEvent[] {
   const events: ProposedEvent[] = [];
   for (const quest of state.quests.values()) {
@@ -95,10 +99,9 @@ export function refreshAvailability(state: GameState): ProposedEvent[] {
     if (!def || def.type === "hidden") continue;
     const prereqsMet = def.prerequisites.every((pre) => state.quests.get(pre)?.status === "completed");
     if (prereqsMet) {
-      quest.status = "available";
       events.push({
-        type: "QUEST_STAGE_CHANGED",
-        payload: { questId: quest.id, fromStage: -1, toStage: 0 },
+        type: "QUEST_UNLOCKED",
+        payload: { questId: quest.id },
         reason: "前置任务完成，任务解锁",
         importance: "B",
       });
@@ -117,8 +120,34 @@ function objectiveProgressEvent(questId: string, objectiveId: string, current: n
 }
 
 /**
+ * 条件求值用的**投影视图**：把本轮推算出的目标进度以浅拷贝叠加到 quests 上，
+ * 供成功/失败条件判定使用——权威状态本身不被修改（P1-5 纯函数约束），
+ * 但条件求值能看到「本轮派生事件落地后」的样子，避免把收敛压力推给不动点轮次。
+ */
+function withProjectedProgress(state: GameState, questId: string, projected: Map<string, number>): GameState {
+  if (projected.size === 0) return state;
+  const quest = state.quests.get(questId);
+  if (!quest) return state;
+  const projectedQuest: QuestState = {
+    ...quest,
+    objectives: quest.objectives.map((objective) => {
+      const current = projected.get(objective.objectiveId);
+      if (current === undefined) return objective;
+      return { ...objective, current, completed: current >= objective.required };
+    }),
+  };
+  const quests = new Map(state.quests);
+  quests.set(questId, projectedQuest);
+  return { ...state, quests };
+}
+
+/**
  * 从新提交的事件推导任务目标/阶段/完成事件（同一事务内随核心事件提交）。
  * 只处理结构化目标（kill/collect/reach/talk）；custom 目标由行动显式产生进度事件。
+ *
+ * **纯函数约束（P1-5）**：只读 state、只返回事件——推导期不得改权威状态。
+ * 目标进度先写进局部投影表用于本轮判定，最终一律由派生的 QUEST_OBJECTIVE_PROGRESS 事件
+ * 经归约器写入；阶段/完成判定依赖本轮投影，跨轮依赖交给 resolveDraft 的不动点循环。
  */
 export function deriveQuestEvents(state: GameState, triggerEvents: GameEvent[]): ProposedEvent[] {
   const derived: ProposedEvent[] = [];
@@ -131,6 +160,7 @@ export function deriveQuestEvents(state: GameState, triggerEvents: GameEvent[]):
 
     // 目标进度：状态型目标（reach/collect）按权威状态求值，
     // 事件型目标（kill/talk）按本次触发事件累计。
+    const projected = new Map<string, number>();
     for (const objective of quest.objectives) {
       if (objective.completed) continue;
       let current = objective.current;
@@ -162,17 +192,19 @@ export function deriveQuestEvents(state: GameState, triggerEvents: GameEvent[]):
       }
       if (current !== objective.current) {
         derived.push(objectiveProgressEvent(quest.id, objective.objectiveId, current, objective.required));
-        objective.current = Math.min(current, objective.required);
-        objective.completed = objective.current >= objective.required;
+        projected.set(objective.objectiveId, Math.min(current, objective.required));
       }
     }
+    /** 目标在本轮推算后的完成情况（投影优先，未投影则取权威状态） */
+    const isDone = (objective: (typeof quest.objectives)[number]): boolean =>
+      objective.completed || (projected.get(objective.objectiveId) ?? objective.current) >= objective.required;
 
     // 阶段推进：当前阶段目标全部完成 → 下一阶段
     const stageDef = def.stages[quest.stage];
     if (stageDef) {
       const stageObjectiveIds = new Set(stageDef.objectives.map((o) => o.objectiveId));
       const stageObjectives = quest.objectives.filter((o) => stageObjectiveIds.has(o.objectiveId));
-      const stageDone = stageObjectives.length > 0 && stageObjectives.every((o) => o.completed);
+      const stageDone = stageObjectives.length > 0 && stageObjectives.every(isDone);
       if (stageDone && quest.stage < def.stages.length - 1) {
         derived.push({
           type: "QUEST_STAGE_CHANGED",
@@ -183,9 +215,10 @@ export function deriveQuestEvents(state: GameState, triggerEvents: GameEvent[]):
       }
     }
 
-    // 成功/失败判定
-    const success = def.successConditions.every((c) => evaluateCondition(c, state, player?.id));
-    const failed = def.failureConditions.some((c) => evaluateCondition(c, state, player?.id));
+    // 成功/失败判定（用投影视图：本轮推算的进度视为已落地，判定不改权威状态）
+    const evalState = withProjectedProgress(state, quest.id, projected);
+    const success = def.successConditions.every((c) => evaluateCondition(c, evalState, player?.id));
+    const failed = def.failureConditions.some((c) => evaluateCondition(c, evalState, player?.id));
     if (success && canTransition(quest.status, "completed")) {
       derived.push({ type: "QUEST_COMPLETED", payload: { questId: quest.id }, reason: "成功条件满足", importance: "S" });
       derived.push(...rewardEvents(def, state, player?.id));

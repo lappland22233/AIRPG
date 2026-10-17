@@ -141,12 +141,20 @@ export function resolveAttack(
   ];
 }
 
+export interface CombatEndResult {
+  /** 判定出的结束状态（null = 战斗继续）；由调用方在提交成功后写回会话 */
+  outcome: CombatState["status"] | null;
+  events: ProposedEvent[];
+}
+
 /**
  * 战斗结束判定 + 结束事件；胜利分支追加战利品掉落（loot-engine）。
- * 掉落事件与 COMBAT_ENDED 同批派生落地；deriveAll 只在 combat.status === "active" 时
- * 调用本函数，而本函数一旦判定结束就置 status，因此掉落天然不会重复产生。
+ *
+ * **纯函数（P1-5）**：只读 state / combat，不改 `combat.status`——结束状态由回合管道在提交成功后
+ * 写回会话（否则提交失败时会话会「已结束」而事件日志里没有 COMBAT_ENDED）。
+ * 同一轮不动点内 deriveAll 用局部标记保证只判定一次，掉落不会重复产生。
  */
-export function checkCombatEnd(state: GameState, combat: CombatState): ProposedEvent[] {
+export function checkCombatEnd(state: GameState, combat: CombatState): CombatEndResult {
   const events: ProposedEvent[] = [];
   const party = combat.participants.filter((p) => p.side === "party");
   const enemies = combat.participants.filter((p) => p.side === "enemy");
@@ -155,8 +163,8 @@ export function checkCombatEnd(state: GameState, combat: CombatState): ProposedE
   let outcome: CombatState["status"] | null = null;
   if (!partyAlive) outcome = "lost";
   else if (!enemiesAlive) outcome = "won";
-  if (outcome) {
-    combat.status = outcome;
+  if (!outcome) return { outcome: null, events };
+  {
     events.push({
       type: "COMBAT_ENDED",
       payload: { combatId: combat.id, outcome, round: combat.round, survivors: combat.participants.filter((p) => state.characters.get(p.characterId)?.alive).map((p) => p.characterId) },
@@ -175,7 +183,7 @@ export function checkCombatEnd(state: GameState, combat: CombatState): ProposedE
       }
     }
   }
-  return events;
+  return { outcome, events };
 }
 
 /** 推进到下一个行动者（跳过死亡者） */

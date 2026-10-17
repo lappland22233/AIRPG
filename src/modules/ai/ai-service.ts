@@ -44,6 +44,8 @@ export interface GenerateRequest {
   narrativeHistory?: NarrativeSample[];
   /** 质量重试策略（默认最多 2 次） */
   retryPolicy?: { maxRetries: number; acceptThreshold: number };
+  /** 插件叙事钩子（before_generate）追加的提示词文本；参与上下文缓存键 */
+  promptAddendum?: string;
 }
 
 export interface GenerateResult {
@@ -94,7 +96,9 @@ export class AiService {
       state,
       action,
       fixedPrefixMessage: buildStablePrefixMessage(state),
-      stateSceneText: `${buildStateSceneText(state)}\n\n${styleDirectives(state.world.narrativeConfig)}\n\n${direction.directive}`,
+      stateSceneText: [buildStateSceneText(state), styleDirectives(state.world.narrativeConfig), direction.directive, request.promptAddendum]
+        .filter((part): part is string => !!part && part.trim().length > 0)
+        .join("\n\n"),
       recentText: "",
       retrieval,
       maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
@@ -112,6 +116,10 @@ export class AiService {
       rulesetVersion: state.rulesetVersion,
       memoryIndexVersion: memoryService.index.Version,
       promptVersion: PROMPT_VERSION,
+      // 导演指令与插件补充提示词都会进入 messages：不进键会在同 seq 下复用错误上下文（P2-9）
+      directorDirective: direction.directive,
+      promptAddendum: request.promptAddendum ?? "",
+      actionType: action.type,
     });
     const cachedMessages = contextCache.get(cacheKey);
     if (cachedMessages) {

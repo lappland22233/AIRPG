@@ -19,6 +19,7 @@ import type {
   WorldTemplateDefinition,
   DebugTabDefinition,
   SaveMigratorDefinition,
+  PluginExtensionPointKind,
 } from "@/types";
 import type { EventTypeDefinition as CatalogEventTypeDefinition } from "@/modules/engine/event-catalog";
 import { actionTypeRegistry } from "@/modules/engine/action-type-registry";
@@ -33,6 +34,7 @@ import { registerAdapter, unregisterAdapter } from "@/modules/ai/providers/adapt
 import { registerWorldTemplate, unregisterWorldTemplate } from "@/modules/world/world-templates";
 import { registerSaveMigration, unregisterSaveMigration } from "@/modules/save/save-format";
 import { registerUiPanel, registerDebugTab, registerPluginComponent } from "./ui-registry";
+import { claimExtension } from "./extension-registry";
 import { createPluginStorage } from "./plugin-storage";
 import type { ActionExecuteContext, ActionExecuteInput, ProposedEvent } from "@/types";
 
@@ -80,6 +82,25 @@ export function createPluginApi(
     track(disposable);
     return disposable;
   };
+  /**
+   * 登记扩展点占用 + 绑定领域注册：同一 kind+target 只能有一个插件占用（P2-14 冲突检测）。
+   * 占用在 dispose 时一并释放。
+   */
+  const acceptWithClaim = (kind: PluginExtensionPointKind, target: string, dispose: () => void): Disposable => {
+    const claim = claimExtension(pluginId, kind, target);
+    if (!claim.ok) {
+      throw new Error(`扩展点 ${kind}:${target} 已被插件 ${claim.owner} 占用，无法重复注册`);
+    }
+    return accept({
+      dispose() {
+        try {
+          dispose();
+        } finally {
+          claim.release();
+        }
+      },
+    });
+  };
   /** 隔离包装：捕获插件运行时异常，记录失败，不影响主流程 */
   const isolate = <T>(fn: () => T, context: string, fallback: (error: unknown) => T): T => {
     try {
@@ -110,7 +131,7 @@ export function createPluginApi(
         },
       };
       actionTypeRegistry.register(wrapped, { override: false });
-      return accept({ dispose: () => actionTypeRegistry.unregister(def.type) });
+      return acceptWithClaim("actionType", def.type, () => actionTypeRegistry.unregister(def.type));
     },
 
     registerEventType(def: PluginEventTypeDefinition): Disposable {
@@ -135,73 +156,76 @@ export function createPluginApi(
           }),
         );
       }
-      return accept({
-        dispose() {
-          for (const d of disposables) d.dispose();
-        },
+      return acceptWithClaim("eventType", def.type, () => {
+        for (const d of disposables) d.dispose();
       });
     },
 
     registerFormula(def: FormulaDefinition): Disposable {
       require(EXTENSION_PERMISSION.formula);
       const { previous } = formulaRegistry.overrideByName(def.name, def.expression);
-      return accept({ dispose: () => void formulaRegistry.overrideByName(def.name, previous) });
+      return acceptWithClaim("formula", def.name, () => void formulaRegistry.overrideByName(def.name, previous));
     },
 
     registerQuestCondition(def: QuestConditionDefinition): Disposable {
       require(EXTENSION_PERMISSION.questCondition);
       registerCustomCondition(def.id, (params, state) => def.evaluate(params, createStateReader(state)));
-      return accept({ dispose: () => unregisterCustomCondition(def.id) });
+      return acceptWithClaim("questCondition", def.id, () => unregisterCustomCondition(def.id));
     },
 
     registerNarrativeHook(def: NarrativeHookDefinition): Disposable {
       require(EXTENSION_PERMISSION.narrativeHook);
-      return accept(registerNarrativeHook(def));
+      const disposable = registerNarrativeHook(def);
+      return acceptWithClaim("narrativeHook", def.id, () => disposable.dispose());
     },
 
     registerMemoryExtractor(def: MemoryExtractorDefinition): Disposable {
       require(EXTENSION_PERMISSION.memoryExtractor);
-      return accept(registerMemoryExtractor(def));
+      const disposable = registerMemoryExtractor(def);
+      return acceptWithClaim("memoryExtractor", def.id, () => disposable.dispose());
     },
 
     registerAiProvider(def: AiProviderDefinition): Disposable {
       require(EXTENSION_PERMISSION.aiProvider);
       registerAdapter(def.id, def.createAdapter);
-      return accept({ dispose: () => unregisterAdapter(def.id) });
+      return acceptWithClaim("aiProvider", def.id, () => unregisterAdapter(def.id));
     },
 
     registerUiPanel(def: UiPanelDefinition): Disposable {
       require(EXTENSION_PERMISSION.uiPanel);
-      return accept(registerUiPanel(def));
+      const disposable = registerUiPanel(def);
+      return acceptWithClaim("uiPanel", def.id, () => disposable.dispose());
     },
 
     registerUiComponent(key: string, component: unknown): Disposable {
       require(EXTENSION_PERMISSION.uiPanel);
-      return accept(registerPluginComponent(key, component as never));
+      const disposable = registerPluginComponent(key, component as never);
+      return acceptWithClaim("uiPanel", `component:${key}`, () => disposable.dispose());
     },
 
     registerWorldTemplate(def: WorldTemplateDefinition): Disposable {
       require(EXTENSION_PERMISSION.worldTemplate);
       registerWorldTemplate(def.template);
-      return accept({ dispose: () => unregisterWorldTemplate(def.id) });
+      return acceptWithClaim("worldTemplate", def.id, () => unregisterWorldTemplate(def.id));
     },
 
     registerDebugTab(def: DebugTabDefinition): Disposable {
       require(EXTENSION_PERMISSION.debugTab);
-      return accept(registerDebugTab(def));
+      const disposable = registerDebugTab(def);
+      return acceptWithClaim("debugTab", def.id, () => disposable.dispose());
     },
 
     registerSaveMigrator(def: SaveMigratorDefinition): Disposable {
       require(EXTENSION_PERMISSION.saveMigrator);
+      const key = `plugin:${pluginId}:${def.id}`;
       registerSaveMigration({
-        id: `plugin:${pluginId}:${def.id}`,
+        id: key,
         fromVersion: def.fromVersion,
         toVersion: def.toVersion,
         description: `插件 ${pluginId} 迁移器 ${def.id}`,
         migrate: (s) => def.migrate(s) as Record<string, unknown>,
       });
-      const key = `plugin:${pluginId}:${def.id}`;
-      return accept({ dispose: () => unregisterSaveMigration(key) });
+      return acceptWithClaim("saveMigrator", def.id, () => unregisterSaveMigration(key));
     },
 
     get storage() {

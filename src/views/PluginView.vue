@@ -4,6 +4,8 @@ import { Puzzle, Power, PowerOff, Trash2, RefreshCw, ShieldCheck, ShieldAlert, D
 import { useToast } from "@/app/composables/useToast";
 import { BUILTIN_PLUGIN_MODULES } from "@/modules/plugin/builtin";
 import { pluginManager } from "@/modules/plugin/plugin-manager";
+import { addAllowedHost, listAllowedHosts, removeAllowedHost } from "@/modules/plugin/host-whitelist";
+import { validateEntry } from "@/modules/plugin/manifest";
 import { SENSITIVE_PERMISSIONS } from "@/types";
 import type { PluginInstance, PluginPermission } from "@/types";
 
@@ -11,6 +13,14 @@ const { showError, showSuccess } = useToast();
 const instances = ref<PluginInstance[]>([]);
 const busy = ref(false);
 const expanded = ref<string | null>(null);
+/** 外链插件主机白名单（默认空 → 无法安装外链插件） */
+const hosts = ref<string[]>(listAllowedHosts());
+const hostInput = ref("");
+/** 外链插件 manifest 来源：粘贴 JSON 或从白名单主机拉取 */
+const manifestJson = ref("");
+const manifestUrl = ref("");
+/** 待确认的外链插件安装（完全信任） */
+const pendingTrust = ref<{ manifest: Record<string, unknown>; name: string; entry: string } | null>(null);
 
 const installedIds = computed(() => new Set(instances.value.map((i) => i.id)));
 const installableBuiltins = computed(() =>
@@ -71,7 +81,69 @@ function togglePermission(instance: PluginInstance, permission: PluginPermission
 
 function diagnosticsFor(id: string): string {
   const diag = pluginManager.diagnostics(id);
-  return diag ? `扩展点 ${diag.extensionCount} · 最近日志 ${diag.logs.length}` : "";
+  if (!diag) return "";
+  const where = diag.sandboxed ? "沙箱内运行" : "内置（同 realm）";
+  return `${where} · 扩展点 ${diag.extensionCount} · 最近日志 ${diag.logs.length}`;
+}
+
+/** 白名单管理：只有列在这里的 https 主机才能加载外链插件 */
+function addHost(): void {
+  try {
+    hosts.value = addAllowedHost(hostInput.value);
+    hostInput.value = "";
+    showSuccess("已加入插件主机白名单");
+  } catch (e) {
+    showError((e as Error).message);
+  }
+}
+
+function removeHost(host: string): void {
+  hosts.value = removeAllowedHost(host);
+  showSuccess(`已移除 ${host}`);
+}
+
+/** 解析 manifest（粘贴或从白名单主机拉取）→ 进入「完全信任」确认 */
+async function prepareExternalInstall(source: "json" | "url"): Promise<void> {
+  const allowedHosts = listAllowedHosts();
+  try {
+    let manifest: Record<string, unknown>;
+    if (source === "url") {
+      const url = manifestUrl.value.trim();
+      if (!url) throw new Error("请填写 manifest 地址");
+      const check = validateEntry(url, allowedHosts);
+      if (!check.ok) throw new Error(`manifest 地址不可用：${check.error}`);
+      const response = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
+      if (!response.ok) throw new Error(`拉取 manifest 失败：HTTP ${response.status}`);
+      manifest = (await response.json()) as Record<string, unknown>;
+    } else {
+      const parsed: unknown = JSON.parse(manifestJson.value);
+      if (!parsed || typeof parsed !== "object") throw new Error("manifest 必须是 JSON 对象");
+      manifest = parsed as Record<string, unknown>;
+    }
+    const entryCheck = validateEntry(manifest.entry, allowedHosts);
+    if (!entryCheck.ok) throw new Error(`入口不可用：${entryCheck.error}`);
+    if (entryCheck.kind !== "external") {
+      throw new Error("该入口是内置模块：请在「可安装的内置插件」区域安装");
+    }
+    pendingTrust.value = {
+      manifest,
+      name: String(manifest.name ?? manifest.id ?? "(未命名插件)"),
+      entry: String(manifest.entry),
+    };
+  } catch (e) {
+    showError((e as Error).message);
+  }
+}
+
+/** 完全信任确认后安装（沙箱隔离宿主存储与 DOM，但不限制插件的网络出口） */
+async function confirmTrustInstall(): Promise<void> {
+  const pending = pendingTrust.value;
+  if (!pending) return;
+  await run(
+    () => pluginManager.install(pending.manifest, { trusted: true }).then(() => undefined),
+    `已安装外链插件 ${pending.name}（运行在沙箱中）`,
+  );
+  pendingTrust.value = null;
 }
 </script>
 
@@ -100,6 +172,41 @@ function diagnosticsFor(id: string): string {
         </div>
       </div>
       <p class="hint">提示：上方按钮按内置模块键安装（entry 为 builtin:example-alchemy-pack）。</p>
+    </section>
+
+    <section class="panel install-block">
+      <h2><ShieldAlert :size="16" /> 外链插件（沙箱）</h2>
+      <p class="hint">
+        外链插件运行在 <code>sandbox="allow-scripts"</code> 的 iframe 中（不透明源）：读不到本应用的
+        localStorage / IndexedDB / DOM；能力经消息协议回到宿主并按权限逐调用检查。
+        沙箱**不限制插件的网络出口**，安装前请确认来源可信。
+      </p>
+      <div class="field">
+        <label class="label" for="plugin-host">插件主机白名单（默认空：无法安装任何外链插件）</label>
+        <div class="key-row">
+          <input id="plugin-host" v-model="hostInput" class="input" type="text" placeholder="plugins.example.com" />
+          <button class="btn btn-sm" :disabled="busy" @click="addHost">加入白名单</button>
+        </div>
+        <ul v-if="hosts.length > 0" class="perm-list">
+          <li v-for="host in hosts" :key="host" class="perm-item">
+            <code>{{ host }}</code>
+            <button class="btn btn-sm" @click="removeHost(host)">移除</button>
+          </li>
+        </ul>
+        <p v-else class="hint">白名单为空：外链插件入口一律拒绝（fail-closed）。</p>
+      </div>
+      <div class="field">
+        <label class="label" for="plugin-manifest-url">从白名单主机拉取 manifest（需该主机允许 CORS）</label>
+        <div class="key-row">
+          <input id="plugin-manifest-url" v-model="manifestUrl" class="input" type="url" placeholder="https://plugins.example.com/foo/plugin.json" />
+          <button class="btn btn-sm" :disabled="busy" @click="prepareExternalInstall('url')">拉取并校验</button>
+        </div>
+      </div>
+      <div class="field">
+        <label class="label" for="plugin-manifest-json">或直接粘贴 manifest JSON</label>
+        <textarea id="plugin-manifest-json" v-model="manifestJson" class="input" rows="5" placeholder='{ "id": "...", "entry": "https://..." }' />
+        <button class="btn btn-sm" :disabled="busy" @click="prepareExternalInstall('json')">校验并准备安装</button>
+      </div>
     </section>
 
     <section class="installed">
@@ -173,6 +280,27 @@ function diagnosticsFor(id: string): string {
         </details>
       </article>
     </section>
+
+    <transition name="fade">
+      <div v-if="pendingTrust" class="modal-mask" @click.self="pendingTrust = null">
+        <div class="modal panel" role="dialog" aria-modal="true">
+          <h3>完全信任确认</h3>
+          <p>
+            即将安装外链插件 <strong>{{ pendingTrust.name }}</strong>，入口：
+            <code>{{ pendingTrust.entry }}</code>
+          </p>
+          <ul class="perm-list">
+            <li>插件代码运行在 sandbox iframe（不透明源）中：<strong>读不到</strong>本应用的存储、DOM 与 Cookie。</li>
+            <li>插件仍可自行访问网络：<strong>沙箱不限制网络出口</strong>，其可接触到的事件与配置数据可能被外发。</li>
+            <li>只能使用沙箱支持的扩展点（公式 / 世界模板 / 叙事钩子 + 命名空间存储）；aiProvider、UI 面板等能力对沙箱插件一律不可用。</li>
+          </ul>
+          <div class="modal-actions">
+            <button class="btn" @click="pendingTrust = null">取消</button>
+            <button class="btn btn-danger" :disabled="busy" @click="confirmTrustInstall">完全信任并安装</button>
+          </div>
+        </div>
+      </div>
+    </transition>
   </div>
 </template>
 

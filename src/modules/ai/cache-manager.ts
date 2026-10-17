@@ -20,6 +20,13 @@ export interface ContextCacheKeyInput {
   rulesetVersion: number;
   memoryIndexVersion: number;
   promptVersion: string;
+  /**
+   * 以下三项会进入 messages 正文，必须进键（P2-9）：
+   * 同 seq 下不同玩家行动 / 不同导演指令 / 插件补充提示词都不能复用同一份上下文。
+   */
+  actionType?: string;
+  directorDirective?: string;
+  promptAddendum?: string;
 }
 
 export function contextCacheKey(input: ContextCacheKeyInput): string {
@@ -33,6 +40,9 @@ export function contextCacheKey(input: ContextCacheKeyInput): string {
     `r${input.rulesetVersion}`,
     `m${input.memoryIndexVersion}`,
     input.promptVersion,
+    `a${input.actionType ?? ""}`,
+    `d${input.directorDirective ?? ""}`,
+    `p${input.promptAddendum ?? ""}`,
   ].join("|");
 }
 

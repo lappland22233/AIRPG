@@ -15,10 +15,28 @@ import type {
 import { SENSITIVE_PERMISSIONS } from "@/types";
 import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
 import { pluginDataRepository } from "@/db/repositories/plugin-data-repository";
-import { parseManifest } from "./manifest";
+import { parseManifest, satisfies } from "./manifest";
 import { createPluginApi } from "./plugin-api";
 import { BUILTIN_PLUGIN_MODULES } from "./builtin";
 import { ENGINE_VERSION } from "@/modules/save/save-format";
+import { findExtensionConflicts, extensionsOf, releaseExtensions, type ExtensionClaim } from "./extension-registry";
+import { listAllowedHosts } from "./host-whitelist";
+import { SandboxPluginModule } from "./sandbox-module";
+
+export interface InstallOptions {
+  /**
+   * 外链插件的「完全信任」确认（P1-6）：沙箱隔离宿主存储与 DOM，
+   * 但不限制插件的网络出口 —— 安装外链插件必须由用户显式确认后才能进行。
+   */
+  trusted?: boolean;
+}
+
+export interface PluginDiagnosticsExtra {
+  /** 该插件占用的扩展点（kind:target） */
+  extensions: ExtensionClaim[];
+  /** 是否运行在沙箱中（外链插件） */
+  sandboxed: boolean;
+}
 
 export const FAILURE_THRESHOLD = 3;
 const LOG_LIMIT = 100;
@@ -34,6 +52,8 @@ export class PluginManager {
   private readonly disposables = new Map<string, Disposable[]>();
   private readonly failures = new Map<string, number>();
   private readonly logs = new Map<string, string[]>();
+  /** 外链插件的沙箱模块（每个插件一个 iframe 会话） */
+  private readonly sandboxModules = new Map<string, SandboxPluginModule>();
   private loaded = false;
 
   /** 从仓库加载已安装插件（应用启动时调用） */
@@ -73,13 +93,15 @@ export class PluginManager {
     return this.instances.get(id)?.status === "enabled";
   }
 
-  diagnostics(id: string): PluginDiagnostics | undefined {
+  diagnostics(id: string): PluginDiagnostics & PluginDiagnosticsExtra | undefined {
     const instance = this.instances.get(id);
     if (!instance) return undefined;
     return {
       instance,
       extensionCount: this.disposables.get(id)?.length ?? 0,
       logs: [...(this.logs.get(id) ?? [])],
+      extensions: extensionsOf(id),
+      sandboxed: this.sandboxModules.has(id),
     };
   }
 
@@ -99,30 +121,48 @@ export class PluginManager {
     };
   }
 
-  private resolveModule(entry: string): PluginModule | undefined {
+  /**
+   * 解析插件入口：内置模块直接返回；外链入口返回沙箱适配器（模块级缓存，便于 teardown 精确收口）。
+   */
+  private resolveModule(instance: PluginInstance): PluginModule | undefined {
+    const entry = instance.manifest.entry;
     if (entry.startsWith("builtin:")) {
       return BUILTIN_PLUGIN_MODULES[entry.slice("builtin:".length)];
     }
-    return undefined;
+    const existing = this.sandboxModules.get(instance.id);
+    if (existing) return existing;
+    const module = new SandboxPluginModule(instance, this.logFor(instance.id), (error, context) =>
+      this.recordFailure(instance.id, error, context),
+    );
+    this.sandboxModules.set(instance.id, module);
+    return module;
   }
 
-  /** 安装（内置或显式 manifest）。返回实例。 */
-  async install(input: PluginManifest | unknown): Promise<PluginInstance> {
+  /** 安装（内置或显式 manifest）。外链插件必须显式 `trusted: true`。 */
+  async install(input: PluginManifest | unknown, options: InstallOptions = {}): Promise<PluginInstance> {
     await this.init();
-    const parsed = parseManifest(input as unknown, ENGINE_VERSION);
+    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts() });
     if (!parsed.ok || !parsed.manifest) {
       throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
     }
     const manifest = parsed.manifest;
+    const isExternal = manifest.entry.startsWith("https://");
+    if (isExternal && !options.trusted) {
+      throw new Error(
+        `外链插件 ${manifest.id} 需要显式的「完全信任」确认后才能安装（沙箱隔离宿主存储与 DOM，但不限制插件的网络出口）`,
+      );
+    }
     const existing = this.instances.get(manifest.id);
     if (existing && existing.manifest.version === manifest.version) {
       throw new Error(`插件已安装：${manifest.id}@${manifest.version}`);
     }
-    // 依赖与冲突检查
+    // 依赖 semver 校验与冲突检查
     for (const [dep, range] of Object.entries(manifest.dependencies ?? {})) {
       const depInstance = this.instances.get(dep);
-      if (!depInstance) throw new Error(`缺少依赖插件：${dep}`);
-      void range;
+      if (!depInstance) throw new Error(`缺少依赖插件：${dep}（要求 ${range}）`);
+      if (!satisfies(range, depInstance.manifest.version)) {
+        throw new Error(`依赖版本不满足：${dep} 已安装 ${depInstance.manifest.version}，要求 ${range}`);
+      }
     }
     for (const conflict of manifest.conflicts ?? []) {
       if (this.instances.has(conflict)) throw new Error(`与已安装插件冲突：${conflict}`);
@@ -153,8 +193,14 @@ export class PluginManager {
       await this.setStatus(instance, "isolated");
       throw new Error(`插件 ${id} 连续失败达阈值，已隔离`);
     }
-    const module = this.resolveModule(instance.manifest.entry);
-    if (!module) throw new Error(`无法解析插件入口：${instance.manifest.entry}（外链插件需浏览器环境）`);
+    // 扩展点冲突预检（P2-14）：与已启用插件占用同一 kind+target 时直接拒绝，避免 setup 到一半失败
+    const conflicts = findExtensionConflicts(id, instance.manifest.extensionPoints);
+    if (conflicts.length > 0) {
+      const detail = conflicts.map((c) => `${c.kind}:${c.target}（已被 ${c.owner} 占用）`).join("；");
+      throw new Error(`扩展点冲突，无法启用插件 ${id}：${detail}`);
+    }
+    const module = this.resolveModule(instance);
+    if (!module) throw new Error(`无法解析插件入口：${instance.manifest.entry}`);
 
     const disposables: Disposable[] = [];
     const api = createPluginApi(
@@ -168,6 +214,8 @@ export class PluginManager {
       await module.setup(api);
     } catch (error) {
       this.disposeAll(id, disposables);
+      releaseExtensions(id);
+      this.sandboxModules.get(id)?.dispose();
       this.recordFailure(id, error, "setup");
       await this.setStatus(instance, (this.failures.get(id) ?? 0) >= FAILURE_THRESHOLD ? "isolated" : "error");
       throw error;
@@ -182,13 +230,15 @@ export class PluginManager {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
-    const module = this.resolveModule(instance.manifest.entry);
+    const module = this.sandboxModules.get(id);
     this.disposeAll(id, this.disposables.get(id) ?? []);
     try {
       await module?.teardown?.();
     } catch (error) {
       this.recordFailure(id, error, "teardown");
     }
+    releaseExtensions(id);
+    this.sandboxModules.delete(id);
     await this.setStatus(instance, "disabled");
   }
 
@@ -198,6 +248,9 @@ export class PluginManager {
     const instance = this.instances.get(id);
     if (!instance) return;
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    releaseExtensions(id);
+    this.sandboxModules.get(id)?.dispose();
+    this.sandboxModules.delete(id);
     const data = await pluginDataRepository.byPlugin(id);
     if (data.length > 0) await pluginDataRepository.deleteMany(data.map((d) => d.id));
     this.instances.delete(id);
@@ -207,11 +260,14 @@ export class PluginManager {
   }
 
   /** 升级：同 id 替换 manifest；若原为启用则重新 setup */
-  async upgrade(input: PluginManifest | unknown): Promise<PluginInstance> {
+  async upgrade(input: PluginManifest | unknown, options: InstallOptions = {}): Promise<PluginInstance> {
     await this.init();
-    const parsed = parseManifest(input as unknown, ENGINE_VERSION);
+    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts() });
     if (!parsed.ok || !parsed.manifest) throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
     const manifest = parsed.manifest;
+    if (manifest.entry.startsWith("https://") && !options.trusted) {
+      throw new Error(`外链插件 ${manifest.id} 升级同样需要「完全信任」确认`);
+    }
     const existing = this.instances.get(manifest.id);
     if (!existing) throw new Error(`插件未安装，无法升级：${manifest.id}`);
     const wasEnabled = existing.status === "enabled";
@@ -292,6 +348,9 @@ export class PluginManager {
     const instance = this.instances.get(id);
     if (!instance || instance.status === "isolated") return;
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    releaseExtensions(id);
+    this.sandboxModules.get(id)?.dispose();
+    this.sandboxModules.delete(id);
     await this.setStatus(instance, "isolated");
   }
 }

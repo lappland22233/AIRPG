@@ -2,8 +2,10 @@
 
 > 版本：v0.2（阶段 7 已落地；接口实现见 `src/modules/plugin/`，类型契约以 `src/types/plugin.ts` 为准）
 
-## 实现状态（阶段 7）
+## 实现状态（阶段 7 + 沙箱加固）
 
+- **外链插件真沙箱**：`sandbox-host.ts`（iframe 生命周期 / 协议校验 / 权限拦截 / 超时）、`sandbox-bridge.ts`（版本化信封与纯函数校验）、`sandbox-module.ts`（把沙箱插件包装成同构 `PluginModule`）、`host-whitelist.ts`（https 主机白名单，默认空）、`extension-registry.ts`（扩展点占用与冲突检测）。
+- **安装门禁**：外链插件必须 `trusted: true`（插件管理页的「完全信任」二次确认）；`saveData` 枚举、依赖 semver、扩展点重复与占用冲突都在安装/启用前拦截。
 - manifest 解析与校验：`src/modules/plugin/manifest.ts`（含 semver 范围与引擎兼容性检查）。
 - PluginApi 门面与权限强制：`src/modules/plugin/plugin-api.ts`（未声明权限抛 `PluginPermissionError`；注册返回 Disposable）。
 - 生命周期：`src/modules/plugin/plugin-manager.ts`（install / enable / disable / uninstall / upgrade / setPermission / restore / 失败阈值隔离）。
@@ -25,10 +27,55 @@
 铁律：
 
 - 插件注册的行动/事件**仍然完整经过统一管道**（结构校验 → 权限校验 → 前置校验 → 规则结算 → 事务提交 → 事件日志）。插件不能绕过规则引擎直接写状态。
-- 插件**不能**直接访问 IndexedDB、Pinia、fetch 之外的核心内部对象；一切能力经 `PluginApi` 门面。
+- 一切能力经 `PluginApi` 门面；**能力边界按来源区分**（见 §2.1）：
+  - **内置插件**（`builtin:`）：与宿主同 realm 的 ESM，属首方代码，可注册全部扩展点（含 Vue 组件与同步归约），门面之外的宿主对象**不做隔离**；
+  - **外链插件**（https）：运行在 `sandbox="allow-scripts"`（无 `allow-same-origin`）的 iframe 中，属**不透明源** —— 读不到宿主的 localStorage / IndexedDB / DOM / Cookie，能力仅剩可序列化扩展点 + 消息协议 RPC（宿主逐调用检查权限与载荷上限）。
 - 插件异常被隔离；连续失败达到阈值自动进入 `isolated` 状态并记录诊断，不会破坏游戏状态与存档。
 
 ## 2. Manifest
+
+### 2.1 能力矩阵（内置 vs 外链沙箱）
+
+| 扩展点 / 权限 | 内置插件 | 外链插件（沙箱） | 说明 |
+| --- | --- | --- | --- |
+| `formula` / `formula:override` | ✅ | ✅ | 表达式字符串，纯声明式 |
+| `worldTemplate` / `worldTemplate:register` | ✅ | ✅ | JSON 模板 |
+| `narrativeHook` / `narrativeHook:register` | ✅ | ✅ | 异步回调，经 RPC 往返（生成前加提示词 / 生成后改草稿 / 重复时提示） |
+| `storage:namespaced` / `log` | ✅ | ✅ | 宿主侧检查权限后代理 |
+| `actionType`、`eventType.reduce`、`saveMigrator` | ✅ | ❌ | 需要**同步**回调（行动结算、事件归约、存档迁移都在同步路径上），跨 realm 无法表达 |
+| `questCondition`、`memoryExtractor` | ✅ | ❌ | 回调需要宿主 `StateReader`（活对象） |
+| `uiPanel`、`debugTab`、`registerUiComponent` | ✅ | ❌ | 需要传递活 Vue 组件 |
+| `aiProvider`（`aiProvider:register`） | ✅（敏感权限） | ❌ | 适配器工厂会收到含明文 `apiKey` 的 `AiConfig` —— 等同于密钥外泄通道 |
+| `entry` 形式 | `builtin:<moduleId>` | `https://` 且主机在白名单内 | 白名单默认**为空**，需在插件管理页显式加入 |
+
+外链插件声明了 ❌ 的能力时，**安装期直接报错**（fail-closed），不存在「声明了但不生效」的静默降级。
+
+沙箱的诚实边界：它隔离宿主存储与 DOM，**不限制插件的网络出口**。插件仍可自行 `fetch()`，把它通过叙事钩子收到的文本外发；因此安装外链插件必须经过「完全信任」二次确认，且入口主机必须先进白名单。
+
+### 2.2 Manifest 字段
+
+```json
+{
+  "id": "lappland.example.rule-pack",
+  "name": "示例规则扩展包",
+  "version": "1.0.0",
+  "engineRange": ">=0.1.0 <1.0.0",
+  "schemaVersion": 1,
+  "entry": "builtin:example-rule-pack",
+  "permissions": ["actionType:register", "formula:override"],
+  "extensionPoints": [
+    { "kind": "actionType", "target": "meditate" },
+    { "kind": "formula", "target": "maxHp" }
+  ],
+  "saveData": "included",
+  "dependencies": {},
+  "conflicts": [],
+  "description": "演示如何注册行动类型与公式覆写",
+  "author": "lappland"
+}
+```
+
+> 上例是**内置**插件；外链插件需把 `entry` 换成白名单主机上的 https URL，并只声明 §2.1 中标 ✅ 的扩展点。
 
 ```json
 {
@@ -57,11 +104,12 @@
 | `version` | semver；升级走同一 id 的版本替换 |
 | `engineRange` | 兼容的引擎版本范围（semver range），不兼容则拒绝加载 |
 | `schemaVersion` | 依赖的世界数据 Schema 版本 |
-| `entry` | `builtin:<moduleId>`（内置模块）或外链 `.js` URL（动态 import） |
-| `permissions` | 声明式权限清单；未声明的能力调用会被拒绝 |
-| `extensionPoints` | 声明式扩展点清单，安装时做冲突检测（同 target 重复注册由管理器裁决） |
-| `saveData` | 导出存档时插件数据处理策略：`included` / `excluded` / `redacted` |
-| `dependencies` / `conflicts` | 依赖与冲突的其他插件 |
+| `id` | 反向域名风格，`^[a-z][a-z0-9._-]{0,63}$`（禁止冒号：命名空间主键以冒号分隔） |
+| `entry` | `builtin:<module-id>` 或白名单主机上的 `https://*.js`（外链在沙箱 iframe 内动态 import） |
+| `permissions` | 声明式权限清单；未声明的能力调用会被拒绝；重复声明去重并告警 |
+| `extensionPoints` | 声明式扩展点清单；同 kind+target 重复声明直接报错，启用前与其它插件做占用冲突检测 |
+| `saveData` | 导出存档时插件数据处理策略：`included` / `excluded` / `redacted`（非法值直接报错，不静默按 included 处理） |
+| `dependencies` / `conflicts` | 依赖与冲突的其他插件；依赖必须是**可解析的 semver 范围**，安装时校验已安装依赖的实际版本 |
 
 ## 3. 权限模型
 
@@ -173,7 +221,7 @@ export function setup(api: PluginApi): void { /* 注册扩展点 */ }
 export function teardown(): void { /* 可选清理 */ }
 ```
 
-外链 `.js` 入口以 ESM 动态导入，导出同名 `manifest` 与 `setup`。
+外链 `.js` 入口在**沙箱 iframe** 内以 ESM 动态导入（入口主机需允许 CORS，且已加入主机白名单），同样导出 `manifest` 与 `setup(api)`；沙箱侧可用的 `api` 子集见 §2.1。
 
 ## 6. 生命周期
 
@@ -189,7 +237,7 @@ install（写入 manifest + 依赖/冲突检查 + engineRange 校验）
 ## 7. 存档集成
 
 - 插件数据存于 `pluginData` 仓库（`pluginId:key` 命名空间）。
-- 导出 SaveFile 时按各插件 `saveData` 策略处理：`included` 原样导出；`excluded` 不导出；`redacted` 导出前脱敏（由插件提供的脱敏函数处理，缺失则整块丢弃并记录）。
+- 导出 SaveFile 时按各插件 `saveData` 策略处理：`included` 原样导出；`excluded` 不导出；`redacted` **整块丢弃**（当前实现没有「插件提供的脱敏函数」这一机制：脱敏语义由更保守的丢弃代替，缺失任何细粒度脱敏能力）。
 - 导入缺插件的存档：孤儿数据保留在 `pluginData`，UI 标记"缺少插件 X 的数据"，用户安装插件后可恢复，不静默丢弃。
 
 ## 8. 测试与调试

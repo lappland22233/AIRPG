@@ -18,6 +18,7 @@ import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
 import { buildNarrativeEntry } from "@/modules/narrative/local-narrator";
+import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
 import { aiService } from "@/modules/ai/ai-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
@@ -393,11 +394,20 @@ export const useGameStore = defineStore("game", () => {
           createdAt: Date.now(),
           rulesetVersion: state.rulesetVersion,
         };
+        // 插件叙事钩子（扩展点 narrativeHook）：生成前补充提示词 → 生成后修订草稿 → 重复时提示
+        const hookPayload = {
+          worldId: worldId.value!,
+          timelineId: timelineId.value!,
+          turnId,
+          action: { type: action.type, actorId: action.actorId, parameters: action.parameters },
+        };
+        const beforeHook = await runNarrativeHooks("before_generate", hookPayload);
         const result = await aiService.generate({
           state,
           action,
           config: aiConfig,
           signal: abortController.signal,
+          promptAddendum: beforeHook.promptAddendum,
           onDelta: (delta) => {
             entry.narration += delta;
             revision.value += 1;
@@ -407,6 +417,15 @@ export const useGameStore = defineStore("game", () => {
         if (result.response?.dialogue) entry.dialogue = result.response.dialogue;
         favorDelta = result.response?.favorDelta;
         if (result.quality) entry.qualityScore = result.quality;
+        // 生成后钩子：仅修订未提交草稿（钩子异常已由注册表隔离，不影响主流程）
+        const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: entry.narration });
+        if (afterHook.narration) entry.narration = afterHook.narration;
+        if (result.qualityRetries > 0) {
+          await runNarrativeHooks("on_repetition", {
+            ...hookPayload,
+            repetitionReport: { qualityRetries: result.qualityRetries },
+          });
+        }
         // AI 建议的下一步选项：随条目持久化（最多 4 条），供 GameView「推荐行动」合并展示；
         // 仅 UI 建议、不是已发生事实，不产生任何事件。经 suggestionToAction 规范化为可执行三元组。
         if (result.response?.suggestedChoices?.length) {

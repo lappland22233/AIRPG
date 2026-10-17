@@ -43,7 +43,10 @@
 
 ## 插件
 
-- 外链 `.js` 插件入口需浏览器 `import()`；当前内置模块（`builtin:<key>`）为唯一在测试环境可加载的来源。
+- 外链插件运行在 `sandbox="allow-scripts"`（无 `allow-same-origin`）的 iframe 中：**读不到宿主 localStorage / IndexedDB / DOM**，一切能力经 postMessage 协议回到宿主并按权限逐调用检查。沙箱能力边界（fail-closed，安装期即拒绝不支持项）见 `docs/plugins.md` §2.1：沙箱插件只能用 `formula` / `worldTemplate` / `narrativeHook` / `storage` / `log`；`actionType`、`eventType.reduce`、`saveMigrator`（需同步回调）、`questCondition`、`memoryExtractor`（需活状态读取器）、`uiPanel`、`debugTab`（需活 Vue 组件）、`aiProvider`（会拿到明文 API Key）只对内置插件开放。
+- **沙箱不限制插件的网络出口**：插件仍可自行 `fetch()` 并把收到的叙事/配置外发，因此外链插件必须先进主机白名单（默认**空**）并经过「完全信任」二次确认。
+- 沙箱路径的端到端加载未在自动化测试中覆盖（单元测试覆盖入口校验、信任门禁、协议信封、冲突检测、能力边界；`npm run e2e` 覆盖管理页交互），真实外链插件仍需在浏览器中实机验证。
+- 内置插件（`builtin:`）与宿主同 realm，属首方代码：门面之外的宿主对象不做隔离。
 - 插件的敏感权限默认不授予，需在插件管理页显式授权。
 
 ## 性能

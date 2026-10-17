@@ -1,0 +1,160 @@
+/**
+ * AI 配置 Store：供应商配置 CRUD + 密钥安全管理 + 连接测试。
+ * 密钥策略：默认仅会话内存；用户显式选择"本地保存"才写入 localStorage。
+ */
+
+import { defineStore } from "pinia";
+import { ref } from "vue";
+import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { uuid } from "@/db/uuid";
+import {
+  clearKeyEverywhere,
+  clearKeyLocally,
+  getMemoryKey,
+  loadKeyLocally,
+  maskKey,
+  resolveApiKey,
+  saveKeyLocally,
+  setMemoryKey,
+  stripSecrets,
+} from "@/modules/ai/secure-config";
+import { createAdapter } from "@/modules/ai/providers/adapter-registry";
+import type { AiConfig } from "@/types";
+
+export interface ConnectionTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs: number;
+}
+
+export const useAiConfigStore = defineStore("ai-config", () => {
+  const configs = ref<AiConfig[]>([]);
+  const loading = ref(false);
+  const error = ref<string | null>(null);
+  /** 会话内正在编辑的密钥输入（不落库） */
+  const draftKeys = ref<Record<string, string>>({});
+
+  async function loadConfigs(): Promise<void> {
+    loading.value = true;
+    error.value = null;
+    try {
+      configs.value = await aiConfigsRepository.getAll();
+    } catch (e) {
+      error.value = (e as Error).message;
+    } finally {
+      loading.value = false;
+    }
+  }
+
+  function getConfig(id: string): AiConfig | undefined {
+    return configs.value.find((c) => c.id === id);
+  }
+
+  /** 新建默认配置 */
+  function createDraft(worldId?: string): AiConfig {
+    const now = Date.now();
+    return {
+      id: uuid(),
+      worldId,
+      providerName: "openai-compatible",
+      apiBaseUrl: "https://api.openai.com/v1",
+      apiKeyStorage: "memory",
+      modelName: "gpt-4o-mini",
+      requestTimeoutMs: 60000,
+      maxOutputTokens: 2000,
+      temperature: 0.8,
+      topP: 0.95,
+      streaming: true,
+      jsonMode: true,
+      customHeaders: {},
+      extraParams: {},
+      modelProfile: {
+        id: uuid(),
+        providerId: "openai-compatible",
+        modelName: "gpt-4o-mini",
+        supportsJsonMode: true,
+        supportsPromptCaching: "unknown",
+        supportsStreaming: true,
+        currency: "USD",
+      },
+      cacheConfig: { supportsCaching: "unknown" },
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  /** 保存配置（密钥按策略处理；配置本体不含本地保存的密钥） */
+  async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
+    const toSave = stripSecrets(config);
+    if (storeLocally && keyInput) {
+      toSave.apiKeyStorage = "local";
+      toSave.apiKey = keyInput;
+      saveKeyLocally(config.id, keyInput);
+    } else {
+      toSave.apiKeyStorage = "memory";
+      delete toSave.apiKey;
+      if (keyInput) setMemoryKey(config.id, keyInput);
+      clearKeyLocally(config.id);
+    }
+    await aiConfigsRepository.put(toSave);
+    const index = configs.value.findIndex((c) => c.id === config.id);
+    if (index >= 0) configs.value[index] = toSave;
+    else configs.value.push(toSave);
+  }
+
+  async function deleteConfig(id: string): Promise<void> {
+    await aiConfigsRepository.delete(id);
+    clearKeyEverywhere(id);
+    configs.value = configs.value.filter((c) => c.id !== id);
+  }
+
+  /** 生效密钥（本地保存 > 会话内存） */
+  function effectiveKey(config: AiConfig): string {
+    return resolveApiKey(config);
+  }
+
+  function keyDisplay(config: AiConfig): string {
+    const key = effectiveKey(config);
+    return maskKey(key);
+  }
+
+  /** 连接测试：发送最小请求验证配置 */
+  async function testConnection(config: AiConfig, keyInput?: string): Promise<ConnectionTestResult> {
+    const started = Date.now();
+    try {
+      const key = keyInput || effectiveKey(config);
+      if (!key) return { ok: false, message: "尚未设置 API Key", latencyMs: 0 };
+      const adapter = createAdapter({ ...config, apiKey: key });
+      const result = await adapter.chat({
+        model: config.modelName,
+        messages: [{ role: "user", content: "ping" }],
+        maxTokens: 16,
+        jsonMode: false,
+        stream: false,
+        apiKey: key,
+        baseUrl: config.apiBaseUrl,
+        timeoutMs: Math.min(config.requestTimeoutMs, 20000),
+      });
+      const latency = Date.now() - started;
+      if (result.content) return { ok: true, message: "连接成功", latencyMs: latency };
+      return { ok: false, message: "服务商返回空内容", latencyMs: latency };
+    } catch (e) {
+      return { ok: false, message: (e as Error).message, latencyMs: Date.now() - started };
+    }
+  }
+
+  return {
+    configs,
+    loading,
+    error,
+    draftKeys,
+    loadConfigs,
+    getConfig,
+    createDraft,
+    saveConfig,
+    deleteConfig,
+    effectiveKey,
+    keyDisplay,
+    testConnection,
+  };
+});

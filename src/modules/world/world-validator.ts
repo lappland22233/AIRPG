@@ -1,0 +1,267 @@
+/**
+ * 世界校验：结构、引用完整性、数值范围、公式语法白名单。
+ */
+
+import type { WorldDefinition } from "@/types/world";
+import { WORLD_SCHEMA_VERSION } from "./world-schema";
+
+export interface ValidationIssue {
+  path: string;
+  message: string;
+  severity: "error" | "warning";
+}
+
+export interface ValidationResult {
+  ok: boolean;
+  errors: ValidationIssue[];
+  warnings: ValidationIssue[];
+}
+
+const FORMULA_ALLOWED = /^[a-zA-Z0-9_+\-*/^()., ]*$/;
+const FORMULA_FUNCTIONS = ["min", "max", "clamp", "floor", "ceil", "abs", "round"];
+
+/** 公式语法白名单检查（完整解析求值在阶段 2 formula-registry） */
+export function checkFormulaSyntax(expression: string): string | null {
+  const trimmed = expression.trim();
+  if (trimmed.length === 0) return "公式为空";
+  if (!FORMULA_ALLOWED.test(trimmed)) {
+    return `公式含不允许的字符：${expression}`;
+  }
+  const identifiers = trimmed.match(/[a-zA-Z_][a-zA-Z0-9_]*/g) ?? [];
+  for (const id of identifiers) {
+    if (FORMULA_FUNCTIONS.includes(id)) continue;
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(id)) continue;
+    return `无法解析的标识符：${id}`;
+  }
+  // 函数调用白名单：`标识符(` 形式必须指向已注册函数
+  const calls = trimmed.match(/[a-zA-Z_][a-zA-Z0-9_]*\s*\(/g) ?? [];
+  for (const call of calls) {
+    const fn = call.replace(/\s*\($/, "");
+    if (!FORMULA_FUNCTIONS.includes(fn)) {
+      return `不允许的函数调用：${fn}`;
+    }
+  }
+  // 括号配平
+  let depth = 0;
+  for (const ch of trimmed) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth--;
+    if (depth < 0) return "公式括号不匹配";
+  }
+  if (depth !== 0) return "公式括号不匹配";
+  return null;
+}
+
+function collectIds(items: Array<{ id: string }>): Set<string> {
+  return new Set(items.map((i) => i.id));
+}
+
+export function validateWorld(world: WorldDefinition): ValidationResult {
+  const errors: ValidationIssue[] = [];
+  const warnings: ValidationIssue[] = [];
+
+  const err = (path: string, message: string): void => {
+    errors.push({ path, message, severity: "error" });
+  };
+  const warn = (path: string, message: string): void => {
+    warnings.push({ path, message, severity: "warning" });
+  };
+
+  // ---- 基本 ----
+  if (!world.id) err("id", "缺少世界 ID");
+  if (!world.name || world.name.trim().length === 0) err("name", "世界名称不能为空");
+  else if (world.name.length > 60) warn("name", "世界名称过长（>60 字符）");
+  if (!world.description || world.description.trim().length === 0) warn("description", "建议填写世界简介");
+  if (world.schemaVersion !== WORLD_SCHEMA_VERSION) {
+    warn("schemaVersion", `世界 schema 版本 ${world.schemaVersion} 与当前 ${WORLD_SCHEMA_VERSION} 不一致，导入时将尝试迁移`);
+  }
+
+  // ---- 属性 ----
+  const attrIds = collectIds(world.attributeDefinitions);
+  if (attrIds.size !== world.attributeDefinitions.length) err("attributes", "属性 ID 重复");
+  for (const attr of world.attributeDefinitions) {
+    if (attr.min > attr.max) err(`attributes.${attr.id}`, "最小值大于最大值");
+    if (attr.defaultValue < attr.min || attr.defaultValue > attr.max) {
+      err(`attributes.${attr.id}`, "默认值超出取值范围");
+    }
+    if (attr.min < 1 || attr.max > 100) warn(`attributes.${attr.id}`, "提示词建议属性范围为 1~100");
+  }
+  if (world.attributeDefinitions.filter((a) => a.isPrimary).length === 0) {
+    warn("attributes", "没有主属性，升级分配将不可用");
+  }
+
+  // ---- 货币 ----
+  const currencyIds = collectIds(world.currencies);
+  if (currencyIds.size !== world.currencies.length) err("currencies", "货币 ID 重复");
+  if (currencyIds.size === 0) warn("currencies", "没有定义货币");
+
+  // ---- 地点与连接 ----
+  const locationIds = collectIds(world.locations);
+  if (locationIds.size !== world.locations.length) err("locations", "地点 ID 重复");
+  if (world.locations.length === 0) warn("locations", "世界没有任何地点，启动检查将失败");
+  for (const loc of world.locations) {
+    if (loc.dangerLevel < 0 || loc.dangerLevel > 10) err(`locations.${loc.id}`, "危险等级须在 0~10");
+    for (const cond of loc.enterConditions ?? []) {
+      if (cond.kind === "attribute" && !attrIds.has(cond.attribute)) {
+        err(`locations.${loc.id}`, `进入条件引用未定义属性：${cond.attribute}`);
+      }
+    }
+  }
+  for (const conn of world.connections) {
+    if (!locationIds.has(conn.fromId)) err(`connections.${conn.id}`, `起点不存在：${conn.fromId}`);
+    if (!locationIds.has(conn.toId)) err(`connections.${conn.id}`, `终点不存在：${conn.toId}`);
+    if (conn.travelMinutes < 0) err(`connections.${conn.id}`, "旅行时间不能为负");
+  }
+  // 连通性提示（仅 warning）
+  if (world.locations.length > 1 && world.connections.length === 0) {
+    warn("connections", "多个地点之间没有连接，玩家将无法移动");
+  }
+
+  // ---- 任务 ----
+  const questIds = collectIds(world.quests);
+  if (questIds.size !== world.quests.length) err("quests", "任务 ID 重复");
+  for (const quest of world.quests) {
+    for (const pre of quest.prerequisites) {
+      if (!questIds.has(pre)) err(`quests.${quest.id}`, `前置任务不存在：${pre}`);
+    }
+    for (const ex of quest.mutuallyExclusiveWith ?? []) {
+      if (!questIds.has(ex)) err(`quests.${quest.id}`, `互斥任务不存在：${ex}`);
+    }
+    for (const loc of quest.relatedLocations) {
+      if (!locationIds.has(loc)) err(`quests.${quest.id}`, `关联地点不存在：${loc}`);
+    }
+    // 关联角色为运行时实体，在游戏启动时（阶段 2）对照角色列表校验
+    if (quest.stages.length === 0) warn(`quests.${quest.id}`, "任务没有定义阶段");
+    if (quest.rewards.currencies) {
+      for (const cur of Object.keys(quest.rewards.currencies)) {
+        if (!currencyIds.has(cur)) err(`quests.${quest.id}`, `奖励货币不存在：${cur}`);
+      }
+    }
+  }
+
+  // ---- NPC 名册 ----
+  const npcs = world.npcs ?? [];
+  const npcIds = collectIds(npcs);
+  if (npcIds.size !== npcs.length) err("npcs", "NPC ID 重复");
+  if (npcs.length > 0) {
+    const factionIds = collectIds(world.factions);
+    for (const npc of npcs) {
+      if (!locationIds.has(npc.locationId)) err(`npcs.${npc.id}`, `所在地点不存在：${npc.locationId}`);
+      if (npc.factionId && !factionIds.has(npc.factionId)) {
+        err(`npcs.${npc.id}`, `所属势力不存在：${npc.factionId}`);
+      }
+      if ((npc.level ?? 1) < 1) err(`npcs.${npc.id}`, "NPC 等级必须 ≥ 1");
+    }
+  }
+
+  // ---- 结局 ----
+  const endingIds = collectIds(world.endings);
+  for (const rule of world.ruleset.endingConditions) {
+    if (!endingIds.has(rule.endingId)) {
+      err("ruleset.endingConditions", `结局条件引用不存在的结局：${rule.endingId}`);
+    }
+  }
+  // 结局选择策略（可选字段：缺省按 influence_weighted 处理，非法取值只告警）
+  const endingSelection = world.ruleset.endingSelection as string | undefined;
+  if (endingSelection !== undefined && endingSelection !== "first_match" && endingSelection !== "influence_weighted") {
+    warn("ruleset.endingSelection", `未知的结局选择策略：${endingSelection}（将按 influence_weighted 处理）`);
+  }
+
+  // ---- 周任务（可选块：缺这些字段不报 error，老世界必须能保存）----
+  const weeklyRules = world.ruleset.time.weekly;
+  if (weeklyRules) {
+    if (weeklyRules.periodDays !== undefined && weeklyRules.periodDays < 1) {
+      warn("ruleset.time.weekly.periodDays", "周任务周期天数应 ≥ 1");
+    }
+    if (weeklyRules.questsPerWeek !== undefined && weeklyRules.questsPerWeek < 1) {
+      warn("ruleset.time.weekly.questsPerWeek", "每周任务条数应 ≥ 1");
+    }
+  }
+  const weeklyPool = world.weeklyQuestPool;
+  if (weeklyPool) {
+    const itemIds = collectIds(world.items);
+    const seenTemplateIds = new Set<string>();
+    for (const tpl of weeklyPool) {
+      const path = `weeklyQuestPool.${tpl.id || "(空 id)"}`;
+      if (!tpl.id) warn("weeklyQuestPool", "周任务模板 ID 不能为空");
+      else if (seenTemplateIds.has(tpl.id)) warn(path, `周任务模板 ID 重复：${tpl.id}`);
+      seenTemplateIds.add(tpl.id);
+      // 空 successConditions = 立即成功（引擎会补默认条件，但建议显式声明）
+      if (!tpl.successConditions || tpl.successConditions.length === 0) {
+        warn(path, "建议显式声明非空 successConditions（空条件 = 立即成功）");
+      }
+      for (const o of tpl.objectives ?? []) {
+        if (!o.targetId) {
+          warn(`${path}.objectives.${o.objectiveId}`, "目标缺少 targetId");
+          continue;
+        }
+        // targetId 引用存在（talk/kill 允许指向运行时生成的角色，此处仅对照 NPC 名册告警）
+        const exists =
+          o.type === "reach" ? locationIds.has(o.targetId) : o.type === "collect" ? itemIds.has(o.targetId) : npcIds.has(o.targetId);
+        if (!exists) warn(`${path}.objectives.${o.objectiveId}`, `targetId 引用可能不存在：${o.targetId}`);
+      }
+    }
+  }
+
+  // ---- 公式 ----
+  const formulaEntries = Object.entries(world.ruleset.formulas);
+  for (const [key, value] of formulaEntries) {
+    if (typeof value !== "string") continue;
+    const issue = checkFormulaSyntax(value);
+    if (issue) err(`ruleset.formulas.${key}`, issue);
+  }
+  if (world.ruleset.formulas.critChance < 0 || world.ruleset.formulas.critChance > 1) {
+    err("ruleset.formulas.critChance", "暴击率须在 0~1");
+  }
+  if (world.ruleset.formulas.critMultiplier <= 0) {
+    err("ruleset.formulas.critMultiplier", "暴击倍率必须为正");
+  }
+  if (world.ruleset.formulas.levelCap < 1) {
+    err("ruleset.formulas.levelCap", "等级上限必须 ≥ 1");
+  }
+
+  // ---- 叙事配置范围 ----
+  const ratios: Array<[string, number]> = [
+    ["narrativeConfig.dialogueRatio", world.narrativeConfig.dialogueRatio],
+    ["narrativeConfig.npcProactivity", world.narrativeConfig.npcProactivity],
+    ["narrativeConfig.explorationFreedom", world.narrativeConfig.explorationFreedom],
+    ["narrativeConfig.relationshipPace", world.narrativeConfig.relationshipPace],
+    ["narrativeConfig.freshness", world.narrativeConfig.freshness],
+  ];
+  for (const [path, value] of ratios) {
+    if (value < 0 || value > 1) err(path, "取值须在 0~1");
+  }
+
+  // ---- 记忆预算比例 ----
+  const budget = world.memoryConfig.contextBudget;
+  const sum =
+    budget.fixedPrefixRatio +
+    budget.stateSceneRatio +
+    budget.recentRatio +
+    budget.memoryRatio +
+    budget.outputReserveRatio;
+  if (Math.abs(sum - 1) > 0.001) {
+    err("memoryConfig.contextBudget", `上下文预算比例之和必须为 1（当前 ${sum.toFixed(3)}）`);
+  }
+
+  // ---- 检索权重 ----
+  const w = world.ruleset.memoryRetention.retentionWeights;
+  const wsum = w.relevance + w.importance + w.recency + w.causalRelevance + w.entityMatch;
+  if (Math.abs(wsum - 1) > 0.001) {
+    err("ruleset.memoryRetention.retentionWeights", `检索权重之和必须为 1（当前 ${wsum.toFixed(3)}）`);
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+/** 启动检查：世界是否可以开始游戏 */
+export function checkWorldLaunchable(world: WorldDefinition): ValidationResult {
+  const base = validateWorld(world);
+  if (world.locations.length === 0) {
+    base.errors.push({ path: "locations", message: "至少需要一个地点才能开始冒险", severity: "error" });
+  }
+  if (world.attributeDefinitions.length === 0) {
+    base.errors.push({ path: "attributes", message: "至少需要一项属性", severity: "error" });
+  }
+  return { ...base, ok: base.errors.length === 0 };
+}

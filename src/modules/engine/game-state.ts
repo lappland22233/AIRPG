@@ -1,0 +1,604 @@
+/**
+ * 权威游戏状态（内存态）+ 事件归约器（applyEvents）。
+ * 状态只能通过 applyEvents 变更——这是"AI 不得直接改状态"的机制保证。
+ */
+
+import { deepClone } from "@/db/clone";
+import { uuid } from "@/db/uuid";
+import type {
+  CharacterState,
+  EntityId,
+  GameEvent,
+  ItemInstance,
+  LocationRuntime,
+  PromiseRecord,
+  ProposedEvent,
+  QuestDefinition,
+  QuestState,
+  RelationshipState,
+  WorldDefinition,
+  WorldId,
+  TimelineId,
+} from "@/types";
+import type { SerializedGameState } from "@/types/save";
+import { recalculateCharacter } from "./attribute-calculator";
+import { canTransition } from "./quest-transitions";
+import { clamp } from "./attribute-calculator";
+import { getPluginEventReducer } from "./plugin-reducer-registry";
+import { objectivesOf } from "./quest-engine";
+import { clampFavorability } from "@/modules/relations/favorability";
+
+export interface GameState {
+  worldId: WorldId;
+  timelineId: TimelineId;
+  /** 世界定义快照（运行时依据；规则版本见 rulesetVersion） */
+  world: WorldDefinition;
+  characters: Map<string, CharacterState>;
+  itemInstances: Map<string, ItemInstance>;
+  quests: Map<string, QuestState>;
+  /** key = locationId */
+  locationRuntime: Map<string, LocationRuntime>;
+  factionRelations: Record<string, number>;
+  promises: PromiseRecord[];
+  worldTime: number;
+  turnCount: number;
+  lastEventSeq: number;
+  rulesetVersion: number;
+  /** 已触发的结局（由 ENDING_TRIGGERED 事件归约；一经触发不再重复） */
+  currentEndingId?: EntityId;
+  /** 最近一次刷新周任务的周序号（WEEKLY_QUESTS_ROLLED 归约结果；缺省 = 尚未刷新） */
+  weeklyWeekIndex?: number;
+}
+
+export function createEmptyState(world: WorldDefinition, timelineId: TimelineId): GameState {
+  const locationRuntime = new Map<string, LocationRuntime>();
+  for (const loc of world.locations) {
+    locationRuntime.set(loc.id, {
+      id: uuid(),
+      worldId: world.id,
+      timelineId,
+      locationId: loc.id,
+      discovered: loc.discoveredByDefault,
+      visitedCount: 0,
+      occurredEventIds: [],
+    });
+  }
+  const factionRelations: Record<string, number> = {};
+  for (const faction of world.factions) factionRelations[faction.id] = faction.defaultRelation;
+  return {
+    worldId: world.id,
+    timelineId,
+    world,
+    characters: new Map(),
+    itemInstances: new Map(),
+    quests: new Map(),
+    locationRuntime,
+    factionRelations,
+    promises: [],
+    worldTime: world.ruleset.time.startWorldTime,
+    turnCount: 0,
+    lastEventSeq: 0,
+    rulesetVersion: world.ruleset.version,
+  };
+}
+
+/** 序列化（快照/导出用） */
+export function serializeState(state: GameState): SerializedGameState {
+  return {
+    characters: [...state.characters.values()].map((c) => deepClone(c)),
+    quests: [...state.quests.values()].map((q) => deepClone(q)),
+    items: [...state.itemInstances.values()].map((i) => deepClone(i)),
+    locations: [...state.locationRuntime.values()].map((l) => deepClone(l)),
+    worldTime: state.worldTime,
+    turnCount: state.turnCount,
+    lastEventSeq: state.lastEventSeq,
+    rulesetVersion: state.rulesetVersion,
+    factionRelations: { ...state.factionRelations },
+    promises: state.promises.map((p) => deepClone(p)),
+    currentEndingId: state.currentEndingId,
+    weeklyWeekIndex: state.weeklyWeekIndex,
+  };
+}
+
+/** 反序列化 */
+export function deserializeState(serialized: SerializedGameState, world: WorldDefinition, timelineId: TimelineId): GameState {  const state = createEmptyState(world, timelineId);
+  for (const c of serialized.characters) state.characters.set(c.id, c);
+  for (const q of serialized.quests) state.quests.set(q.id, q);
+  for (const i of serialized.items) state.itemInstances.set(i.id, i);
+  state.locationRuntime = new Map(serialized.locations.map((l) => [l.locationId, l]));
+  for (const loc of world.locations) {
+    if (!state.locationRuntime.has(loc.id)) {
+      state.locationRuntime.set(loc.id, {
+        id: uuid(),
+        worldId: world.id,
+        timelineId,
+        locationId: loc.id,
+        discovered: loc.discoveredByDefault,
+        visitedCount: 0,
+        occurredEventIds: [],
+      });
+    }
+  }
+  state.factionRelations = { ...serialized.factionRelations };
+  state.promises = serialized.promises.map((p) => ({ ...p }));
+  state.worldTime = serialized.worldTime;
+  state.turnCount = serialized.turnCount;
+  state.lastEventSeq = serialized.lastEventSeq;
+  state.rulesetVersion = serialized.rulesetVersion;
+  state.currentEndingId = serialized.currentEndingId;
+  state.weeklyWeekIndex = serialized.weeklyWeekIndex;
+  return state;
+}
+
+/** 由权威状态构造只读状态门面（供插件/记忆抽取复用） */
+export function createStateReader(state: GameState) {
+  return {
+    getCharacter: (id: string) => state.characters.get(id),
+    getQuest: (id: string) => state.quests.get(id),
+    listCharacters: () => [...state.characters.values()],
+    hasKnowledge: (characterId: string, factId: string) =>
+      state.characters.get(characterId)?.knowledge.some((k) => k.factId === factId) ?? false,
+    getWorldTime: () => state.worldTime,
+    getTurnCount: () => state.turnCount,
+    getRulesetVersion: () => state.rulesetVersion,
+  };
+}
+
+function requireCharacter(state: GameState, id: string): CharacterState {
+  const c = state.characters.get(id);
+  if (!c) throw new Error(`applyEvents: 角色不存在 ${id}`);
+  return c;
+}
+
+/**
+ * 游戏状态深拷贝（保留 Map 结构）。
+ * 注意：不能直接用 JSON 往返——Map 会被序列化为普通对象。
+ */
+export function cloneGameState(state: GameState): GameState {
+  return {
+    worldId: state.worldId,
+    timelineId: state.timelineId,
+    world: deepClone(state.world),
+    characters: new Map([...state.characters].map(([k, v]) => [k, deepClone(v)])),
+    itemInstances: new Map([...state.itemInstances].map(([k, v]) => [k, deepClone(v)])),
+    quests: new Map([...state.quests].map(([k, v]) => [k, deepClone(v)])),
+    locationRuntime: new Map([...state.locationRuntime].map(([k, v]) => [k, deepClone(v)])),
+    factionRelations: { ...state.factionRelations },
+    promises: deepClone(state.promises),
+    worldTime: state.worldTime,
+    turnCount: state.turnCount,
+    lastEventSeq: state.lastEventSeq,
+    rulesetVersion: state.rulesetVersion,
+    currentEndingId: state.currentEndingId,
+    weeklyWeekIndex: state.weeklyWeekIndex,
+  };
+}
+
+function recalc(state: GameState, character: CharacterState): void {
+  const itemDefs = new Map(state.world.items.map((i) => [i.id, i]));
+  const updated = recalculateCharacter(character, state.world.attributeDefinitions, state.world.ruleset, state.itemInstances, itemDefs);
+  state.characters.set(updated.id, updated);
+}
+
+/**
+ * 事件归约：把已提交事件应用到状态草稿（原地修改 draft）。
+ * 每个事件类型一个分支；未登记类型抛错（防止脏数据进入状态）。
+ */
+export function applyEvent(state: GameState, event: GameEvent): void {
+  const p = event.payload;
+  switch (event.type) {
+    case "PLAYER_MOVED": {
+      const c = requireCharacter(state, String(event.actorId));
+      const to = String(p.toLocationId);
+      c.locationId = to;
+      const runtime = state.locationRuntime.get(to);
+      if (runtime) {
+        runtime.discovered = true;
+        runtime.visitedCount += 1;
+        runtime.lastVisitedAt = state.worldTime;
+        runtime.occurredEventIds.push(event.id);
+      }
+      break;
+    }
+    case "ITEM_ACQUIRED": {
+      const ownerId = event.actorId;
+      if (!ownerId) break;
+      const c = requireCharacter(state, ownerId);
+      const itemId = String(p.itemId);
+      const quantity = Number(p.quantity);
+      const def = state.world.items.find((i) => i.id === itemId);
+      const maxStack = def?.maxStack ?? 99;
+      const instanceId = String(p.instanceId ?? uuid());
+      const stackable = !def?.unique && maxStack > 1;
+      const existing = stackable ? c.inventory.find((s) => s.itemId === itemId && !s.instanceId && s.quantity < maxStack) : undefined;
+      if (existing) {
+        existing.quantity += quantity;
+      } else {
+        // 不可堆叠/唯一物品：槽位携带 instanceId，可追溯
+        c.inventory.push({ itemId, instanceId: stackable ? undefined : instanceId, quantity });
+      }
+      // 始终登记实例记录（装备卸下、唯一物品追踪依赖它）
+      const inst = state.itemInstances.get(instanceId);
+      if (inst) {
+        inst.quantity += quantity;
+        inst.history.push({ eventId: event.id, note: "追加", at: state.worldTime });
+      } else {
+        state.itemInstances.set(instanceId, {
+          id: instanceId,
+          itemId,
+          worldId: state.worldId,
+          timelineId: state.timelineId,
+          ownerId,
+          quantity,
+          sourceEventId: event.id,
+          acquiredAt: state.worldTime,
+          history: [{ eventId: event.id, note: "获得", at: state.worldTime }],
+        });
+      }
+      break;
+    }
+    case "ITEM_REMOVED":
+    case "ITEM_CONSUMED": {
+      const ownerId = event.actorId;
+      if (!ownerId) break;
+      const c = requireCharacter(state, ownerId);
+      const itemId = String(p.itemId);
+      const quantity = Number(p.quantity ?? 1);
+      let remaining = quantity;
+      for (let i = c.inventory.length - 1; i >= 0 && remaining > 0; i--) {
+        const slot = c.inventory[i];
+        if (slot.itemId !== itemId) continue;
+        const take = Math.min(slot.quantity, remaining);
+        slot.quantity -= take;
+        remaining -= take;
+        if (slot.quantity <= 0) {
+          if (slot.instanceId) state.itemInstances.delete(slot.instanceId);
+          c.inventory.splice(i, 1);
+        }
+      }
+      if (remaining > 0) throw new Error(`applyEvents: 物品数量不足 ${itemId}`);
+      // 同步递减实例记录（按 itemId 找最后登记的实例）
+      let toDecrement = quantity;
+      const instances = [...state.itemInstances.values()].filter((i) => i.itemId === itemId && i.ownerId === ownerId);
+      for (let i = instances.length - 1; i >= 0 && toDecrement > 0; i--) {
+        const inst = instances[i];
+        const take = Math.min(inst.quantity, toDecrement);
+        inst.quantity -= take;
+        toDecrement -= take;
+        if (inst.quantity <= 0) state.itemInstances.delete(inst.id);
+      }
+      break;
+    }
+    case "ITEM_EQUIPPED": {
+      const c = requireCharacter(state, String(event.actorId));
+      const instanceId = String(p.instanceId);
+      const slot = String(p.slot);
+      const previous = c.equipment[slot];
+      if (previous) c.inventory.push({ itemId: String(p.itemId), instanceId: previous, quantity: 1 });
+      c.equipment[slot] = instanceId;
+      c.inventory = c.inventory.filter((s) => s.instanceId !== instanceId);
+      recalc(state, c);
+      break;
+    }
+    case "ITEM_UNEQUIPPED": {
+      const c = requireCharacter(state, String(event.actorId));
+      const instanceId = String(p.instanceId);
+      const slot = String(p.slot);
+      if (c.equipment[slot] === instanceId) c.equipment[slot] = null;
+      c.inventory.push({ itemId: String(p.itemId), instanceId, quantity: 1 });
+      recalc(state, c);
+      break;
+    }
+    case "GOLD_CHANGED": {
+      const c = requireCharacter(state, String(event.actorId));
+      const currencyId = String(p.currencyId);
+      const delta = Number(p.delta);
+      const before = c.currencies[currencyId] ?? 0;
+      const after = before + delta;
+      if (after < 0) throw new Error(`applyEvents: 货币不足 ${currencyId}`);
+      c.currencies[currencyId] = after;
+      break;
+    }
+    case "DAMAGE_APPLIED": {
+      const c = requireCharacter(state, String(p.targetId));
+      const amount = Math.max(0, Math.floor(Number(p.amount)));
+      c.hp = clamp(c.hp - amount, 0, c.maxHp);
+      if (c.hp <= 0 && c.alive) {
+        c.alive = false;
+        c.actionState = "dead";
+        c.deathInfo = { cause: String(p.damageType ?? "伤害"), occurredAt: state.worldTime, eventId: event.id };
+      }
+      break;
+    }
+    case "CHARACTER_HEALED": {
+      const c = requireCharacter(state, String(p.targetId));
+      c.hp = clamp(c.hp + Math.max(0, Math.floor(Number(p.amount))), 0, c.maxHp);
+      break;
+    }
+    case "RESOURCE_RESTORED": {
+      const c = requireCharacter(state, String(p.targetId));
+      const resource = String(p.resource);
+      const amount = Math.max(0, Math.floor(Number(p.amount)));
+      if (resource === "mp") c.mp = clamp(c.mp + amount, 0, c.maxMp);
+      else if (resource === "stamina") c.stamina = clamp(c.stamina + amount, 0, c.maxStamina);
+      break;
+    }
+    case "CHARACTER_DIED": {
+      const c = requireCharacter(state, String(p.characterId));
+      c.alive = false;
+      c.actionState = "dead";
+      c.hp = 0;
+      c.deathInfo = { cause: String(p.cause), occurredAt: state.worldTime, eventId: event.id };
+      break;
+    }
+    case "STATUS_EFFECT_ADDED": {
+      const c = requireCharacter(state, String(p.characterId));
+      c.statusEffects.push({
+        effectId: String(p.effectId),
+        sourceEventId: event.id,
+        remainingTurns: p.remainingTurns === undefined ? undefined : Number(p.remainingTurns),
+      });
+      break;
+    }
+    case "STATUS_EFFECT_REMOVED": {
+      const c = requireCharacter(state, String(p.characterId));
+      c.statusEffects = c.statusEffects.filter((e) => e.effectId !== String(p.effectId));
+      break;
+    }
+    case "EXPERIENCE_GAINED": {
+      const c = requireCharacter(state, String(p.characterId));
+      c.experience += Math.max(0, Math.floor(Number(p.amount)));
+      break;
+    }
+    case "LEVEL_UP": {
+      const c = requireCharacter(state, String(p.characterId));
+      c.level = Number(p.toLevel);
+      recalc(state, c);
+      c.hp = c.maxHp;
+      break;
+    }
+    case "NPC_LEARNED_FACT": {
+      const c = requireCharacter(state, String(p.npcId));
+      const factId = String(p.factId);
+      if (!c.knowledge.some((k) => k.factId === factId)) {
+        c.knowledge.push({
+          factId,
+          sourceEventId: String(p.sourceEventId),
+          knowledgeKind: (p.knowledgeKind as "certain" | "belief" | "rumor" | "speculation") ?? "certain",
+          learnedAt: state.worldTime,
+        });
+      }
+      break;
+    }
+    case "RELATION_CHANGED": {
+      const c = requireCharacter(state, String(p.subjectId));
+      const targetId = String(p.targetId);
+      const dimension = String(p.dimension) as "trust" | "hostility" | "respect" | "affection";
+      const rel = c.relationships[targetId] ?? {
+        dimensions: { trust: 0, hostility: 0, respect: 0, affection: 0 },
+        updatedAt: state.worldTime,
+        sourceEventIds: [],
+      };
+      rel.dimensions[dimension] = clamp(rel.dimensions[dimension] + Number(p.delta), -100, 100);
+      rel.updatedAt = state.worldTime;
+      rel.sourceEventIds.push(event.id);
+      c.relationships[targetId] = rel;
+      break;
+    }
+    case "FAVORABILITY_CHANGED": {
+      // 好感度（NPC → 玩家）：subjectId = 持有关系的 NPC，targetId = 玩家，
+      // 写入 npc.relationships[playerId].favorability（旧存档缺字段按 0 起累加）。
+      // clampFavorability 保证 -100..100 与整数化；valueAfter 仅作对账参考——
+      // 若与归约结果不一致不报错，以归约结果（clamp 后的实际值）为准。
+      const c = requireCharacter(state, String(p.subjectId));
+      const targetId = String(p.targetId);
+      const rel: RelationshipState = c.relationships[targetId] ?? {
+        dimensions: { trust: 0, hostility: 0, respect: 0, affection: 0 },
+        updatedAt: state.worldTime,
+        sourceEventIds: [],
+      };
+      rel.favorability = clampFavorability((rel.favorability ?? 0) + Number(p.delta));
+      rel.updatedAt = state.worldTime;
+      rel.sourceEventIds.push(event.id);
+      c.relationships[targetId] = rel;
+      break;
+    }
+    case "FACTION_REPUTATION_CHANGED": {
+      const factionId = String(p.factionId);
+      const before = state.factionRelations[factionId] ?? 0;
+      state.factionRelations[factionId] = clamp(before + Number(p.delta), -100, 100);
+      break;
+    }
+    case "WORLD_TIME_ADVANCED": {
+      state.worldTime = Number(p.to);
+      break;
+    }
+    case "QUEST_ACCEPTED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        if (!canTransition(quest.status, "active")) {
+          throw new Error(`applyEvents: 任务状态不允许接受 ${quest.status}`);
+        }
+        quest.status = "active";
+        quest.updatedAt = state.worldTime;
+        quest.history.push({ from: "available", to: "active", at: state.worldTime, eventId: event.id });
+      }
+      break;
+    }
+    case "QUEST_STAGE_CHANGED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        quest.stage = Number(p.toStage);
+        quest.updatedAt = state.worldTime;
+        quest.history.push({ from: "active", to: "active", at: state.worldTime, eventId: event.id, note: `阶段 → ${p.toStage}` });
+      }
+      break;
+    }
+    case "QUEST_OBJECTIVE_PROGRESS": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        const obj = quest.objectives.find((o) => o.objectiveId === String(p.objectiveId));
+        if (obj) {
+          obj.current = Number(p.current);
+          obj.completed = obj.current >= obj.required;
+        }
+      }
+      break;
+    }
+    case "QUEST_COMPLETED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        quest.status = "completed";
+        quest.completedAt = state.worldTime;
+        quest.updatedAt = state.worldTime;
+        quest.history.push({ from: "active", to: "completed", at: state.worldTime, eventId: event.id });
+      }
+      break;
+    }
+    case "QUEST_FAILED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        quest.status = "failed";
+        quest.updatedAt = state.worldTime;
+        quest.history.push({ from: "active", to: "failed", at: state.worldTime, eventId: event.id, note: String(p.reason ?? "") });
+      }
+      break;
+    }
+    case "QUEST_ABANDONED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        quest.status = "abandoned";
+        quest.updatedAt = state.worldTime;
+        quest.history.push({ from: "active", to: "abandoned", at: state.worldTime, eventId: event.id });
+      }
+      break;
+    }
+    case "WEEKLY_QUEST_ASSIGNED": {
+      // 周任务生成即 active（available 只能迁移到 active/locked）；
+      // 定义快照随事件载荷固化进 weeklyDefinition（快照不含 world，不能依赖 world.quests）
+      const definition = p.definition as unknown as QuestDefinition;
+      const questId = String(p.questId);
+      const at = state.worldTime;
+      state.quests.set(questId, {
+        id: questId,
+        definitionId: definition.id,
+        worldId: state.worldId,
+        timelineId: state.timelineId,
+        title: definition.title,
+        type: "weekly",
+        status: "active",
+        stage: 0,
+        objectives: objectivesOf(definition).map((o) => ({
+          objectiveId: o.objectiveId,
+          description: o.description,
+          type: o.type,
+          targetId: o.targetId,
+          required: o.required,
+          current: 0,
+          completed: false,
+          dynamicRule: o.dynamicRule,
+        })),
+        createdAt: at,
+        updatedAt: at,
+        history: [{ from: null, to: "active", at, eventId: event.id, note: "周任务自动接取" }],
+        relatedCharacters: [...definition.relatedCharacters],
+        relatedLocations: [...definition.relatedLocations],
+        repeatCount: 0,
+        rewardsClaimed: false,
+        weekIndex: Number(p.weekIndex),
+        expiresAtWorldTime: Number(p.expiresAtWorldTime),
+        weeklyDefinition: definition,
+      });
+      break;
+    }
+    case "WEEKLY_QUEST_EXPIRED": {
+      const quest = state.quests.get(String(p.questId));
+      if (quest) {
+        if (!canTransition(quest.status, "abandoned")) {
+          throw new Error(`applyEvents: 任务状态不允许作废 ${quest.status}`);
+        }
+        const from = quest.status;
+        quest.status = "abandoned";
+        quest.updatedAt = state.worldTime;
+        quest.history.push({
+          from,
+          to: "abandoned",
+          at: state.worldTime,
+          eventId: event.id,
+          note: "weekly_expired｜周任务到期作废（不惩罚）",
+        });
+      }
+      break;
+    }
+    case "WEEKLY_QUESTS_ROLLED": {
+      state.weeklyWeekIndex = Number(p.weekIndex);
+      break;
+    }
+    case "PROMISE_MADE": {
+      state.promises.push({
+        id: String(p.promiseId),
+        npcId: String(p.npcId),
+        description: String(p.description),
+        madeAt: state.worldTime,
+        dueBy: p.dueBy === undefined ? undefined : Number(p.dueBy),
+        status: "pending",
+        sourceEventId: event.id,
+        importance: "S",
+      });
+      break;
+    }
+    case "PROMISE_FULFILLED":
+    case "PROMISE_BROKEN": {
+      const promise = state.promises.find((x) => x.id === String(p.promiseId));
+      if (promise) promise.status = event.type === "PROMISE_FULFILLED" ? "fulfilled" : "broken";
+      break;
+    }
+    case "CHARACTER_TALKED":
+      // 无状态变化（叙事类事件；任务目标推导见 quest-engine）
+      break;
+    case "CHARACTER_SPAWNED": {
+      // 角色进入世界：载荷携带完整角色状态快照（创建时机只有一次）
+      const spawned = p.character as unknown as CharacterState;
+      if (spawned?.id) {
+        spawned.timelineId = state.timelineId;
+        state.characters.set(spawned.id, spawned);
+      }
+      break;
+    }
+    case "COMBAT_STARTED":
+    case "COMBAT_ENDED":
+      // 战斗生命周期记录（战斗会话状态由 runtime 维护，权威事实以事件为准）
+      break;
+    case "CHARACTER_REVIVED": {
+      // 复活：仅规则允许时产生（事件为 restricted 级）
+      const c = requireCharacter(state, String(p.characterId));
+      c.alive = true;
+      c.actionState = "idle";
+      c.hp = c.maxHp;
+      c.deathInfo = undefined;
+      break;
+    }
+    case "RULESET_CHANGED": {
+      state.rulesetVersion = Number(p.toVersion);
+      break;
+    }
+    case "ENDING_TRIGGERED": {
+      state.currentEndingId = String(p.endingId);
+      break;
+    }
+    default:
+      // 插件事件类型：由插件提供的归约器处理（阶段 7）。核心未登记 → 拒绝。
+      // 缺少插件时（归约器未注册）忽略该事件，实现降级加载。
+      if (event.type.startsWith("PLUGIN:")) {
+        const reducer = getPluginEventReducer(event.type);
+        if (reducer) reducer(state, event);
+        break;
+      }
+      throw new Error(`applyEvents: 未登记的事件类型 ${event.type}`);
+  }
+}
+
+/** 批量归约（同一行动产生的事件按序应用） */
+export function applyEvents(state: GameState, events: GameEvent[]): void {
+  for (const event of events) applyEvent(state, event);
+}

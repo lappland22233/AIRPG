@@ -1,0 +1,568 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
+import {
+  Swords,
+  MapPin,
+  Users,
+  Backpack,
+  ScrollText,
+  Brain,
+  Footprints,
+  MessageCircle,
+  Moon,
+  Crosshair,
+  Search,
+  Sparkles,
+  Square,
+  RotateCw,
+  AlertTriangle,
+  Terminal,
+  Compass,
+} from "@lucide/vue";
+import { useGameStore } from "@/app/stores/game";
+import { useTutorialStore } from "@/app/stores/tutorial";
+import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
+import { useToast } from "@/app/composables/useToast";
+import PluginPanelHost from "@/components/plugin/PluginPanelHost.vue";
+import TutorialCard from "@/components/guidance/TutorialCard.vue";
+import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
+import RecommendedActions from "@/components/guidance/RecommendedActions.vue";
+import type { RecommendedAction } from "@/types/guidance";
+import { favorabilityOf, favorabilityTier, type FavorabilityTier, type FavorabilityTierDef } from "@/modules/relations/favorability";
+
+const route = useRoute();
+const game = useGameStore();
+const tutorial = useTutorialStore();
+const { goal, recommendations } = useGoalGuidance();
+const { showError } = useToast();
+
+const restHours = ref(1);
+const customType = ref("");
+const customParams = ref("{}");
+
+const worldId = computed(() => route.params.worldId as string);
+
+onMounted(async () => {
+  await game.ensureGame(worldId.value);
+});
+
+watch(worldId, async (id) => {
+  if (id) await game.ensureGame(id);
+});
+
+const consumables = computed(() =>
+  (game.player?.inventory ?? [])
+    .map((slot) => ({ slot, def: game.world?.items.find((i) => i.id === slot.itemId) }))
+    .filter((x) => x.def?.consumable),
+);
+
+async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<void> {
+  const result = await game.submitAction(type, parameters, targetIds);
+  if (!result.ok) showError(result.error ?? "行动失败");
+}
+
+async function runCustom(): Promise<void> {
+  if (!customType.value) return;
+  let params: Record<string, unknown> = {};
+  try {
+    params = customParams.value ? (JSON.parse(customParams.value) as Record<string, unknown>) : {};
+  } catch {
+    showError("自定义参数不是合法 JSON");
+    return;
+  }
+  await run(customType.value, params);
+}
+
+// ===== 新手教程 =====
+/** 世界自带的教程步骤表（无 intro 的老世界为空数组） */
+const tutorialSteps = computed(() => game.world?.intro?.tutorialSteps ?? []);
+const tutorialStepIndex = computed(() => tutorial.currentStepIndex(tutorialSteps.value));
+/** 当前教程步骤；已跳过 / 全部完成时为 null（TutorialCard 内部按 step 渲染与否） */
+const currentTutorialStep = computed(() => {
+  if (tutorial.skipped) return null;
+  return tutorialStepIndex.value >= 0 ? tutorialSteps.value[tutorialStepIndex.value] ?? null : null;
+});
+
+// ===== 推荐行动（本地推导 + AI 建议合并） =====
+/** 推荐行动去重键：actionType + targetIds + parameters（冲突时保留先入列表的 AI 项） */
+function recKey(a: RecommendedAction): string {
+  return `${a.actionType}|${a.targetIds.join(",")}|${JSON.stringify(a.parameters)}`;
+}
+
+/**
+ * 合并去重排序规则：
+ * 1. AI 建议只取**最后一条**叙事条目的 suggestedChoices（旧条目的建议已过期），priority=0 置顶；
+ * 2. 本地推荐来自 useGoalGuidance（非空兜底），按 priority 升序稳定排序；
+ * 3. 按 recKey 去重，AI 项先入列表故冲突时保留 AI 项；
+ * 4. 上限 5 条。离线（未配置 AI）或 AI 未给建议时只剩本地推荐（本地推荐保证非空）。
+ */
+const displayedRecommendations = computed<RecommendedAction[]>(() => {
+  const last = game.entries[game.entries.length - 1];
+  const aiItems: RecommendedAction[] = game.aiEnabled
+    ? (last?.suggestedChoices ?? []).map((c) => ({
+        id: `ai:${c.id}`,
+        label: c.text,
+        actionType: c.actionType,
+        parameters: c.parameters,
+        targetIds: c.targetIds,
+        priority: 0,
+        reason: "AI 建议",
+        steps: [],
+        source: "ai",
+      }))
+    : [];
+  const localItems = [...recommendations.value].sort((a, b) => a.priority - b.priority);
+  const merged: RecommendedAction[] = [];
+  const seen = new Set<string>();
+  for (const item of [...aiItems, ...localItems]) {
+    const key = recKey(item);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+    if (merged.length >= 5) break;
+  }
+  return merged;
+});
+
+/** 推荐行动点击 → 复用现有 run（两段式步骤也直接执行对应步骤的行动） */
+function onRun(payload: { actionType: string; parameters: Record<string, unknown>; targetIds: string[] }): void {
+  void run(payload.actionType, payload.parameters, payload.targetIds);
+}
+
+function onRunStep(payload: { index: number; actionType: string; parameters: Record<string, unknown>; targetIds: string[] }): void {
+  void run(payload.actionType, payload.parameters, payload.targetIds);
+}
+
+// ===== 结局终态 =====
+/** 结局后右栏不再提供行动，改为「查看存档 / 返回首页」两个出口 */
+const isEndingState = computed(() => goal.value?.kind === "ending" || !!game.currentEnding);
+
+// ===== 教程高亮映射 =====
+/** 当前步骤指引的 UI 区域（none / topbar-goal 不在本视图处理） */
+const tutHighlight = computed(() => currentTutorialStep.value?.highlight ?? "none");
+const hlGoal = computed(() => tutHighlight.value === "goal-card");
+const hlRecommend = computed(() => tutHighlight.value === "suggested-actions");
+const hlActionPanel = computed(() => tutHighlight.value === "action-panel");
+const hlStream = computed(() => tutHighlight.value === "stream");
+const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
+</script>
+
+<template>
+  <div class="game-view">
+    <div v-if="game.loading" class="empty-state">正在加载世界…</div>
+    <div v-else-if="game.error" class="empty-state panel">
+      <AlertTriangle :size="36" />
+      <p>{{ game.error }}</p>
+    </div>
+
+    <template v-else-if="game.isReady">
+      <!-- 左栏：场景与状态 -->
+      <aside class="col col-left panel">
+        <!-- 新手教程卡（未跳过且有当前步骤时显示） -->
+        <TutorialCard
+          :step="currentTutorialStep"
+          :step-index="tutorialStepIndex"
+          :step-count="tutorialSteps.length"
+          @next="tutorial.next(worldId, tutorialSteps)"
+          @prev="tutorial.prev(worldId, tutorialSteps)"
+          @skip="tutorial.skip(worldId)"
+        />
+        <!-- 当前目标卡（含目标地点/NPC 跳转链与「查看全部任务」链接） -->
+        <div class="goal-wrap" :class="{ 'tut-hl': hlGoal }">
+          <CurrentGoalCard :goal="goal" :world-id="worldId" :world="game.world" :characters="game.characters" />
+        </div>
+        <h2><MapPin :size="16" /> {{ game.playerLocation?.name ?? "未知地点" }}</h2>
+        <p class="hint">{{ game.playerLocation?.description }}</p>
+        <div class="stat-grid">
+          <div class="stat"><span class="hint">生命</span><strong>{{ game.player?.hp }}/{{ game.player?.maxHp }}</strong></div>
+          <div class="stat"><span class="hint">魔力</span><strong>{{ game.player?.mp }}/{{ game.player?.maxMp }}</strong></div>
+          <div class="stat"><span class="hint">体力</span><strong>{{ game.player?.stamina }}/{{ game.player?.maxStamina }}</strong></div>
+          <div class="stat"><span class="hint">等级</span><strong>Lv{{ game.player?.level }}</strong></div>
+        </div>
+        <h3><ScrollText :size="15" /> 进行中的任务</h3>
+        <ul class="quest-list">
+          <li v-for="q in game.activeQuests" :key="q.id">{{ q.title }}</li>
+          <li v-if="game.activeQuests.length === 0" class="hint">暂无</li>
+        </ul>
+        <nav class="quick-nav" :class="{ 'tut-hl': hlQuestLink }">
+          <RouterLink :to="`/game/${worldId}/character`" class="btn btn-sm"><Users :size="14" /> 角色</RouterLink>
+          <RouterLink :to="`/game/${worldId}/inventory`" class="btn btn-sm"><Backpack :size="14" /> 背包</RouterLink>
+          <RouterLink :to="`/game/${worldId}/quests`" class="btn btn-sm"><ScrollText :size="14" /> 任务</RouterLink>
+          <RouterLink :to="`/game/${worldId}/map`" class="btn btn-sm"><MapPin :size="14" /> 地图</RouterLink>
+          <RouterLink :to="`/game/${worldId}/relationships`" class="btn btn-sm"><Users :size="14" /> 关系</RouterLink>
+          <RouterLink :to="`/game/${worldId}/journal`" class="btn btn-sm"><ScrollText :size="14" /> 日志</RouterLink>
+          <RouterLink :to="`/game/${worldId}/memory`" class="btn btn-sm"><Brain :size="14" /> 记忆</RouterLink>
+        </nav>
+      </aside>
+
+      <!-- 中栏：叙事流 -->
+      <main class="col col-center panel" :class="{ 'tut-hl': hlStream }">
+        <header class="stream-head">
+          <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
+          <span v-if="game.generating" class="chip chip-info"><Sparkles :size="12" /> AI 生成中…</span>
+        </header>
+        <div v-if="game.currentEnding" class="ending-banner">
+          <Sparkles :size="14" />
+          <div>
+            <strong>结局 · {{ game.currentEnding.name }}</strong>
+            <p>{{ game.currentEnding.description }}</p>
+          </div>
+        </div>
+        <div class="stream">
+          <article v-for="entry in game.entries" :key="entry.id" class="entry">
+            <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
+            <p class="narration">{{ entry.narration }}</p>
+            <div v-if="entry.dialogue?.length" class="dialogue">
+              <p v-for="(line, i) in entry.dialogue" :key="i">
+                <strong>{{ game.characters.find((c) => c.id === line.characterId)?.name ?? line.characterId }}：</strong>{{ line.text }}
+              </p>
+            </div>
+          </article>
+          <p v-if="game.entries.length === 0" class="hint">冒险尚未开始。选择右侧的行动开始吧。</p>
+        </div>
+        <footer class="stream-actions">
+          <button class="btn btn-sm" :disabled="!game.generating" @click="game.stopGeneration()"><Square :size="13" /> 停止</button>
+          <button class="btn btn-sm" :disabled="game.generating || game.entries.length === 0" @click="game.retryNarration()">
+            <RotateCw :size="13" /> 重试叙事
+          </button>
+          <span class="hint">{{ game.aiEnabled ? "已配置 AI 叙事" : "离线本地叙事（未配置 AI）" }}</span>
+        </footer>
+      </main>
+
+      <!-- 右栏：行动 -->
+      <aside class="col col-right panel" :class="{ 'tut-hl': hlActionPanel }">
+        <h2><Swords :size="16" /> 行动</h2>
+
+        <!-- 结局终态：行动分组整体替换为两个出口入口 -->
+        <template v-if="isEndingState">
+          <section class="action-group">
+            <h3><Sparkles :size="14" /> 冒险已抵达结局</h3>
+            <div class="chips">
+              <RouterLink to="/saves" class="btn btn-primary btn-sm">查看存档（回档 / 分支）</RouterLink>
+              <RouterLink to="/" class="btn btn-ghost btn-sm">返回首页</RouterLink>
+            </div>
+          </section>
+        </template>
+
+        <template v-else>
+          <section class="action-group" :class="{ 'tut-hl': hlRecommend }">
+            <h3><Compass :size="14" /> 推荐行动</h3>
+            <RecommendedActions :items="displayedRecommendations" :busy="game.generating"
+              @run="onRun" @run-step="onRunStep" />
+          </section>
+
+          <!-- 待确认提议（confirm 级 AI 提议事件；确认后才落地） -->
+          <section v-if="game.proposals.length > 0" class="action-group">
+            <h3><AlertTriangle :size="14" /> 待确认提议</h3>
+            <div v-for="p in game.proposals" :key="p.id" class="proposal-card">
+              <p class="proposal-prompt">{{ p.confirmPrompt }}</p>
+              <p class="hint">{{ p.event.type }} · {{ p.event.reason }}</p>
+              <div class="chips">
+                <button class="btn btn-primary btn-sm" :disabled="game.generating" @click="void game.confirmProposal(p.id)">确认执行</button>
+                <button class="btn btn-ghost btn-sm" @click="void game.rejectProposal(p.id)">拒绝</button>
+              </div>
+            </div>
+            <button class="btn btn-ghost btn-sm" @click="void game.rejectAllProposals()">全部拒绝</button>
+          </section>
+
+          <section class="action-group">
+            <h3><Footprints :size="14" /> 移动</h3>
+            <div class="chips">
+              <button v-for="loc in game.reachableLocations" :key="loc.id" class="btn btn-sm" @click="run('move', { toLocationId: loc.id })">
+                {{ loc.name }}
+              </button>
+              <span v-if="game.reachableLocations.length === 0" class="hint">无相邻地点</span>
+            </div>
+          </section>
+
+        <section class="action-group">
+          <h3><MessageCircle :size="14" /> 交谈</h3>
+          <div class="chips">
+            <button v-for="npc in game.npcsHere" :key="npc.id" class="btn btn-sm" @click="run('talk', {}, [npc.id])">{{ npc.name }}</button>
+            <span v-if="game.npcsHere.length === 0" class="hint">此地无人</span>
+          </div>
+        </section>
+
+        <section class="action-group">
+          <h3><Crosshair :size="14" /> 战斗</h3>
+          <div class="chips">
+            <button v-for="npc in game.npcsHere" :key="npc.id" class="btn btn-sm" @click="run('attack', {}, [npc.id])">攻击 {{ npc.name }}</button>
+            <span v-if="game.npcsHere.length === 0" class="hint">无目标</span>
+          </div>
+        </section>
+
+        <section class="action-group">
+          <h3><Moon :size="14" /> 休息</h3>
+          <div class="inline">
+            <input v-model.number="restHours" class="input" type="number" min="1" max="24" />
+            <button class="btn btn-sm" @click="run('rest', { hours: restHours })">休息</button>
+          </div>
+        </section>
+
+        <section v-if="game.availableQuests.length > 0" class="action-group">
+          <h3><ScrollText :size="14" /> 接受任务</h3>
+          <div class="chips">
+            <button v-for="q in game.availableQuests" :key="q.id" class="btn btn-sm" @click="run('accept_quest', { questId: q.id })">{{ q.title }}</button>
+          </div>
+        </section>
+
+        <section class="action-group">
+          <h3><Search :size="14" /> 调查</h3>
+          <div class="chips">
+            <template v-for="q in game.activeQuests" :key="q.id">
+              <button
+                v-for="o in q.objectives.filter((x) => x.type === 'custom' && !x.completed)"
+                :key="o.objectiveId"
+                class="btn btn-sm"
+                @click="run('investigate', { questId: q.id, objectiveId: o.objectiveId, progress: 1 })"
+              >
+                {{ o.description }}
+              </button>
+            </template>
+          </div>
+        </section>
+
+        <section v-if="consumables.length > 0" class="action-group">
+          <h3><Backpack :size="14" /> 使用物品</h3>
+          <div class="chips">
+            <button v-for="c in consumables" :key="c.slot.itemId" class="btn btn-sm" @click="run('use_item', { itemId: c.slot.itemId, quantity: 1 })">
+              {{ c.def?.name }} ×{{ c.slot.quantity }}
+            </button>
+          </div>
+        </section>
+
+        <section class="action-group">
+          <h3><Terminal :size="14" /> 自定义行动（插件）</h3>
+          <input v-model="customType" class="input" placeholder="行动类型，如 brew_elixir" />
+          <textarea v-model="customParams" class="textarea" rows="2" placeholder='{"potency": 2}' />
+          <button class="btn btn-sm" @click="runCustom">执行</button>
+        </section>
+        </template>
+
+        <p v-if="game.lastError" class="error-text"><AlertTriangle :size="13" /> {{ game.lastError }}</p>
+
+        <PluginPanelHost location="game-right" :revision="game.revision" />
+      </aside>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.game-view {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: var(--space-4) var(--space-5) var(--space-8);
+  display: grid;
+  grid-template-columns: 260px minmax(0, 1fr) 320px;
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.col {
+  padding: var(--space-4);
+  min-width: 0;
+}
+
+.col-left h2,
+.col-right h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-2);
+}
+
+.col-left h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  margin: var(--space-4) 0 var(--space-2);
+}
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2);
+  background: var(--bg-inset);
+  border-radius: var(--radius-sm);
+}
+
+.stat strong {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+.quest-list {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.quick-nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.col-center {
+  display: flex;
+  flex-direction: column;
+  min-height: 60vh;
+  max-height: calc(100vh - var(--topbar-h) - var(--space-8));
+}
+
+.stream-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.stream {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-4) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ending-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border-accent);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.ending-banner strong {
+  font-size: var(--text-sm);
+  color: var(--accent);
+}
+
+.ending-banner p {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.entry {
+  animation: fade-in var(--transition-base) ease both;
+}
+
+.scene-title {
+  font-size: var(--text-xs);
+  color: var(--accent);
+  margin: 0 0 var(--space-1);
+}
+
+.narration {
+  margin: 0;
+  line-height: var(--leading-relaxed);
+}
+
+.dialogue {
+  margin-top: var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border-accent);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.dialogue p {
+  margin: 0 0 var(--space-1);
+}
+
+.stream-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.action-group {
+  margin-bottom: var(--space-3);
+}
+
+.action-group h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  margin-bottom: var(--space-2);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* 待确认提议卡片：confirmPrompt + 事件摘要 + 确认/拒绝 */
+.proposal-card {
+  padding: var(--space-2);
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.proposal-card .proposal-prompt {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+}
+
+.inline {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.inline .input {
+  max-width: 90px;
+}
+
+.error-text {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+/* 教程步骤高亮：按 currentTutorialStep.highlight 标记对应区域根节点 */
+.tut-hl {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-md);
+}
+
+@media (max-width: 1080px) {
+  .game-view {
+    grid-template-columns: 1fr;
+  }
+
+  .col-center {
+    max-height: none;
+  }
+}
+</style>

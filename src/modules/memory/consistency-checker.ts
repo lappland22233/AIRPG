@@ -1,0 +1,137 @@
+/**
+ * 一致性检查器：存档级完整性校验。
+ * - 事件序号连续（或明确分支关系）
+ * - 事件引用对象存在
+ * - 任务状态符合状态机
+ * - 物品数量不违反规则
+ * - NPC 知识来源可追溯
+ * - 当前状态可由快照+事件增量验证（阶段 6 接入快照）
+ */
+
+import type { GameEvent, MemoryRecord, QuestState } from "@/types";
+import type { GameState } from "@/modules/engine/game-state";
+import { QUEST_TRANSITIONS } from "@/types/quests";
+
+export interface IntegrityProblem {
+  severity: "error" | "warning";
+  code: string;
+  detail: string;
+}
+
+export interface IntegrityReport {
+  ok: boolean;
+  problems: IntegrityProblem[];
+  checkedAt: number;
+}
+
+/** 事件链检查 */
+export function checkEventChain(events: GameEvent[]): IntegrityProblem[] {
+  const problems: IntegrityProblem[] = [];
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const seen = new Set<string>();
+  let expected = 1;
+  for (const event of sorted) {
+    if (seen.has(event.id)) {
+      problems.push({ severity: "error", code: "duplicate_event", detail: `重复事件 ID：${event.id}` });
+    }
+    seen.add(event.id);
+    if (event.seq !== expected) {
+      problems.push({
+        severity: "error",
+        code: "seq_gap",
+        detail: `seq 不连续：期望 ${expected}，得到 ${event.seq}`,
+      });
+      expected = event.seq;
+    }
+    expected += 1;
+  }
+  return problems;
+}
+
+/** 权威状态检查（引用/状态机/数量/知识追溯） */
+export function checkStateIntegrity(state: GameState, memories: MemoryRecord[] = []): IntegrityProblem[] {
+  const problems: IntegrityProblem[] = [];
+  const quests = state.quests ? [...state.quests.values()] : [];
+  const characters = state.characters ? [...state.characters.values()] : [];
+
+  // 任务状态机合法性
+  for (const quest of quests) {
+    const def = state.world.quests.find((q) => q.id === quest.definitionId);
+    if (!def) {
+      problems.push({ severity: "error", code: "quest_def_missing", detail: `任务 ${quest.id} 缺少世界定义` });
+      continue;
+    }
+    const legal = QUEST_TRANSITIONS[quest.status as keyof typeof QUEST_TRANSITIONS];
+    if (!legal) {
+      problems.push({ severity: "error", code: "quest_status_illegal", detail: `任务 ${quest.id} 状态非法：${quest.status}` });
+    }
+    // 历史最后一条的 to 应与当前状态一致
+    const last = quest.history[quest.history.length - 1];
+    if (last && last.to !== quest.status && quest.status !== "active") {
+      problems.push({
+        severity: "warning",
+        code: "quest_history_mismatch",
+        detail: `任务 ${quest.id} 历史终点 ${last.to} 与当前状态 ${quest.status} 不一致`,
+      });
+    }
+    // 目标进度不得超出需求
+    for (const objective of quest.objectives) {
+      if (objective.current > objective.required) {
+        problems.push({
+          severity: "error",
+          code: "objective_overflow",
+          detail: `任务 ${quest.id} 目标 ${objective.objectiveId} 进度 ${objective.current} 超过需求 ${objective.required}`,
+        });
+      }
+    }
+  }
+
+  // 物品数量非负；实例引用存在
+  for (const character of characters) {
+    for (const slot of character.inventory) {
+      if (slot.quantity < 0) {
+        problems.push({
+          severity: "error",
+          code: "negative_quantity",
+          detail: `${character.name} 的物品 ${slot.itemId} 数量为负`,
+        });
+      }
+      if (slot.instanceId && !state.itemInstances.has(slot.instanceId)) {
+        problems.push({
+          severity: "error",
+          code: "instance_missing",
+          detail: `${character.name} 的物品槽引用了不存在的实例 ${slot.instanceId}`,
+        });
+      }
+    }
+    // NPC 知识来源可追溯
+    for (const knowledge of character.knowledge) {
+      if (!knowledge.sourceEventId) {
+        problems.push({
+          severity: "error",
+          code: "knowledge_untraceable",
+          detail: `${character.name} 的知识 ${knowledge.factId} 缺少来源事件`,
+        });
+      }
+    }
+  }
+
+  // 记忆引用的事件存在性（在事件日志内检查由调用方提供）
+  for (const memory of memories) {
+    if (memory.status === "superseded" && !memory.supersededBy) {
+      problems.push({
+        severity: "warning",
+        code: "superseded_without_successor",
+        detail: `记忆 ${memory.id} 被取代但未记录取代者`,
+      });
+    }
+  }
+
+  return problems;
+}
+
+/** 综合检查入口 */
+export function runIntegrityCheck(state: GameState, events: GameEvent[], memories: MemoryRecord[] = []): IntegrityReport {
+  const problems = [...checkEventChain(events), ...checkStateIntegrity(state, memories)];
+  return { ok: problems.every((p) => p.severity !== "error"), problems, checkedAt: Date.now() };
+}

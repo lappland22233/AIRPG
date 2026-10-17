@@ -1,0 +1,332 @@
+/**
+ * 核心事件类型目录：type → payload Schema + 默认重要性 + 适用权限层级。
+ * 插件注册的新事件类型走同一结构（event-type-registry）。
+ */
+
+import type { EventPermissionTier, GameEvent, Importance, JsonSchema } from "@/types";
+
+export interface EventTypeDefinition {
+  type: string;
+  description: string;
+  payloadSchema: JsonSchema;
+  importance: Importance;
+  /** 该事件类型的默认权限层级（AI 提议时按此分级） */
+  defaultTier: EventPermissionTier;
+  /** 是否不可逆（玩家死亡、唯一物品永久丢失等） */
+  irreversible?: boolean;
+}
+
+const object = (properties: Record<string, JsonSchema>, required: string[] = []): JsonSchema => ({
+  type: "object",
+  properties,
+  required,
+  additionalProperties: false,
+});
+
+const num: JsonSchema = { type: "number" };
+const str: JsonSchema = { type: "string" };
+const idStr: JsonSchema = { type: "string", description: "实体 ID" };
+const idArray: JsonSchema = { type: "array", items: { type: "string" } };
+
+export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
+  {
+    type: "PLAYER_MOVED",
+    description: "角色移动",
+    payloadSchema: object({ fromLocationId: idStr, toLocationId: idStr, travelMinutes: num }, ["fromLocationId", "toLocationId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "ITEM_ACQUIRED",
+    description: "获得物品",
+    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, source: str }, ["itemId", "quantity"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "ITEM_REMOVED",
+    description: "失去物品",
+    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, reason: str }, ["itemId", "quantity"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "ITEM_CONSUMED",
+    description: "消耗物品",
+    payloadSchema: object({ itemId: idStr, instanceId: idStr, quantity: num, effect: str }, ["itemId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "ITEM_EQUIPPED",
+    description: "装备物品",
+    payloadSchema: object({ instanceId: idStr, itemId: idStr, slot: str }, ["instanceId", "itemId", "slot"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "ITEM_UNEQUIPPED",
+    description: "卸下装备",
+    payloadSchema: object({ instanceId: idStr, itemId: idStr, slot: str }, ["instanceId", "itemId", "slot"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "GOLD_CHANGED",
+    description: "货币变化",
+    payloadSchema: object({ currencyId: idStr, delta: num, reason: str, balanceAfter: num }, ["currencyId", "delta"]),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
+    type: "DAMAGE_APPLIED",
+    description: "受到伤害",
+    payloadSchema: object({ targetId: idStr, amount: num, damageType: str, crit: { type: "boolean" }, hpAfter: num }, ["targetId", "amount"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "CHARACTER_HEALED",
+    description: "恢复生命",
+    payloadSchema: object({ targetId: idStr, amount: num, hpAfter: num }, ["targetId", "amount"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "RESOURCE_RESTORED",
+    description: "恢复魔力/体力",
+    payloadSchema: object({ targetId: idStr, resource: str, amount: num }, ["targetId", "resource", "amount"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "CHARACTER_DIED",
+    description: "角色死亡（不可逆）",
+    payloadSchema: object({ characterId: idStr, cause: str, locationId: idStr }, ["characterId", "cause"]),
+    importance: "S",
+    defaultTier: "restricted",
+    irreversible: true,
+  },
+  {
+    type: "STATUS_EFFECT_ADDED",
+    description: "获得状态效果",
+    payloadSchema: object({ characterId: idStr, effectId: str, remainingTurns: num }, ["characterId", "effectId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "STATUS_EFFECT_REMOVED",
+    description: "状态效果结束",
+    payloadSchema: object({ characterId: idStr, effectId: str }, ["characterId", "effectId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "QUEST_ACCEPTED",
+    description: "接受任务",
+    payloadSchema: object({ questId: idStr }, ["questId"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "QUEST_STAGE_CHANGED",
+    description: "任务阶段变化",
+    payloadSchema: object({ questId: idStr, fromStage: num, toStage: num }, ["questId", "toStage"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "QUEST_OBJECTIVE_PROGRESS",
+    description: "任务目标进度",
+    payloadSchema: object({ questId: idStr, objectiveId: str, current: num, required: num }, ["questId", "objectiveId", "current"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "QUEST_COMPLETED",
+    description: "任务完成",
+    payloadSchema: object({ questId: idStr }, ["questId"]),
+    importance: "S",
+    defaultTier: "conditional",
+  },
+  {
+    type: "QUEST_FAILED",
+    description: "任务失败",
+    payloadSchema: object({ questId: idStr, reason: str }, ["questId"]),
+    importance: "S",
+    defaultTier: "conditional",
+  },
+  {
+    type: "QUEST_ABANDONED",
+    description: "放弃任务",
+    payloadSchema: object({ questId: idStr }, ["questId"]),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
+    type: "WEEKLY_QUESTS_ROLLED",
+    description: "周任务刷新完成（weeklyWeekIndex 幂等标记）",
+    payloadSchema: object(
+      { weekIndex: num, fromWeekIndex: num, expiresAtWorldTime: num, questIds: idArray, expiredIds: idArray },
+      ["weekIndex", "fromWeekIndex", "expiresAtWorldTime", "questIds", "expiredIds"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "WEEKLY_QUEST_ASSIGNED",
+    description: "周任务自动接取（definition 为内联定义快照，随事件固化）",
+    payloadSchema: object(
+      {
+        questId: idStr,
+        weekIndex: num,
+        expiresAtWorldTime: num,
+        // 宽松 object：定义快照结构由归约器消费；无 properties 的 object 只校验「是对象」，
+        // 显式 additionalProperties: true 保证额外字段不被拒（schema 校验器仅在 === false 时拒绝）
+        definition: { type: "object", additionalProperties: true },
+      },
+      ["questId", "weekIndex", "expiresAtWorldTime", "definition"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "WEEKLY_QUEST_EXPIRED",
+    description: "周任务到期作废（active → abandoned，不惩罚）",
+    payloadSchema: object({ questId: idStr, weekIndex: num, reason: str }, ["questId", "weekIndex", "reason"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "RELATION_CHANGED",
+    description: "关系变化",
+    payloadSchema: object({ subjectId: idStr, targetId: idStr, dimension: str, delta: num, valueAfter: num }, ["subjectId", "targetId", "dimension", "delta"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "FAVORABILITY_CHANGED",
+    description: "好感度变化（由 AI 对话专用输出字段 favorDelta 转译，或规则派生）",
+    payloadSchema: object({ subjectId: idStr, targetId: idStr, delta: num, valueAfter: num, reason: str }, ["subjectId", "targetId", "delta"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "FACTION_REPUTATION_CHANGED",
+    description: "阵营声望变化",
+    payloadSchema: object({ factionId: idStr, delta: num, valueAfter: num }, ["factionId", "delta"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "WORLD_TIME_ADVANCED",
+    description: "世界时间推进",
+    payloadSchema: object({ from: num, to: num, minutes: num, reason: str }, ["from", "to", "minutes"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "EXPERIENCE_GAINED",
+    description: "获得经验",
+    payloadSchema: object({ characterId: idStr, amount: num, totalAfter: num }, ["characterId", "amount"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "LEVEL_UP",
+    description: "升级",
+    payloadSchema: object({ characterId: idStr, fromLevel: num, toLevel: num }, ["characterId", "toLevel"]),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "NPC_LEARNED_FACT",
+    description: "NPC 获知事实（知识来源可追溯）",
+    payloadSchema: object({ npcId: idStr, factId: str, sourceEventId: idStr, knowledgeKind: str }, ["npcId", "factId", "sourceEventId"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "CHARACTER_TALKED",
+    description: "与角色交谈（推进对话类目标；附带小幅信任提升）",
+    payloadSchema: object({ characterId: idStr, topic: str, message: str }, ["characterId"]),
+    importance: "C",
+    defaultTier: "auto",
+  },
+  {
+    type: "CHARACTER_SPAWNED",
+    description: "角色进入世界（玩家创建/NPC 生成）",
+    payloadSchema: object(
+      {
+        character: {
+          type: "object",
+          properties: {
+            id: idStr,
+            kind: { type: "string", enum: ["player", "npc"] },
+            name: str,
+            locationId: idStr,
+          },
+          required: ["id", "kind", "name", "locationId"],
+        },
+      },
+      ["character"],
+    ),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "CHARACTER_REVIVED",
+    description: "角色复活（仅规则明确允许时）",
+    payloadSchema: object({ characterId: idStr }, ["characterId"]),
+    importance: "S",
+    defaultTier: "restricted",
+    irreversible: true,
+  },
+  {
+    type: "PROMISE_MADE",
+    description: "作出承诺（不可逆）",
+    payloadSchema: object({ promiseId: idStr, npcId: idStr, description: str }, ["promiseId", "npcId", "description"]),
+    importance: "S",
+    defaultTier: "restricted",
+    irreversible: true,
+  },
+  {
+    type: "PROMISE_FULFILLED",
+    description: "兑现承诺",
+    payloadSchema: object({ promiseId: idStr }, ["promiseId"]),
+    importance: "S",
+    defaultTier: "restricted",
+  },
+  {
+    type: "PROMISE_BROKEN",
+    description: "违背承诺",
+    payloadSchema: object({ promiseId: idStr }, ["promiseId"]),
+    importance: "S",
+    defaultTier: "restricted",
+  },
+  {
+    type: "RULESET_CHANGED",
+    description: "规则集变更",
+    payloadSchema: object({ fromVersion: num, toVersion: num, changedBy: str, diffSummary: str }, ["fromVersion", "toVersion"]),
+    importance: "S",
+    defaultTier: "restricted",
+  },
+  {
+    type: "ENDING_TRIGGERED",
+    description: "抵达结局（不可逆）",
+    payloadSchema: object({ endingId: idStr }, ["endingId"]),
+    importance: "S",
+    defaultTier: "restricted",
+    irreversible: true,
+  },
+];
+
+export function findCoreEventType(type: string): EventTypeDefinition | undefined {
+  return CORE_EVENT_TYPES.find((e) => e.type === type);
+}
+
+/** 事件的权限层级判定（核心目录优先，未登记类型按 restricted 处理） */
+export function eventTierOf(event: Pick<GameEvent, "type" | "payload">): EventPermissionTier {
+  const def = findCoreEventType(event.type);
+  return def?.defaultTier ?? "restricted";
+}

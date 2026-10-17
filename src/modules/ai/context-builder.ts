@@ -1,0 +1,153 @@
+/**
+ * 上下文构建：预算分配 + 超限降级。
+ * 默认比例：固定前缀 ≤20%、当前状态与场景 ≤15%、近期上下文 ≤25%、
+ * 检索记忆 ≤30%、输出与安全余量 ≥10%。
+ * 超限降级顺序（按提示词 7.4）：删冗余环境描写 → 缩短普通对话 →
+ * 合并可恢复摘要 → 降低低重要性记忆 → 旧非关键内容摘要 →
+ * 保留 S 级与当前行动所需 A 级 → 仍超限则明确提示。
+ */
+
+import type { GameAction, MemoryRecord, RetrievalResult } from "@/types";
+import type { GameState } from "@/modules/engine/game-state";
+import type { PromptMessage } from "./prompt-builder";
+import { PROMPT_VERSION } from "./prompt-builder";
+
+export interface ContextBudgetReport {
+  maxTokens: number;
+  used: { fixedPrefix: number; stateScene: number; recent: number; memories: number };
+  limits: { fixedPrefix: number; stateScene: number; recent: number; memories: number; outputReserve: number };
+  overLimit: boolean;
+  /** 已应用的降级步骤（调试可见） */
+  degradations: string[];
+  warnings: string[];
+}
+
+export interface AssembledContext {
+  messages: PromptMessage[];
+  report: ContextBudgetReport;
+  /** 注入的记忆（调试面板"本轮使用了哪些记忆"） */
+  injectedMemories: MemoryRecord[];
+}
+
+/** 保守 Token 估算：CJK 每字≈1 token，ASCII≈0.3/字符（无精确分词器时的保守上界） */
+export function estimateTokens(text: string): number {
+  let cjk = 0;
+  let ascii = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code >= 0x2e80 && code <= 0x9fff && code < 0x10000) cjk += 1;
+    else if (code > 0x1f) ascii += 1;
+  }
+  return Math.ceil(cjk + ascii * 0.3);
+}
+
+export interface ContextBuildInput {
+  state: GameState;
+  action: GameAction;
+  fixedPrefixMessage: PromptMessage;
+  stateSceneText: string;
+  recentText: string;
+  retrieval: RetrievalResult | null;
+  maxContextTokens: number;
+  ratios: { fixedPrefixRatio: number; stateSceneRatio: number; recentRatio: number; memoryRatio: number; outputReserveRatio: number };
+}
+
+export function assembleContext(input: ContextBuildInput): AssembledContext {
+  const { state, action, fixedPrefixMessage, stateSceneText, recentText, retrieval, maxContextTokens, ratios } = input;
+  const report: ContextBudgetReport = {
+    maxTokens: maxContextTokens,
+    used: { fixedPrefix: 0, stateScene: 0, recent: 0, memories: 0 },
+    limits: {
+      fixedPrefix: Math.floor(maxContextTokens * ratios.fixedPrefixRatio),
+      stateScene: Math.floor(maxContextTokens * ratios.stateSceneRatio),
+      recent: Math.floor(maxContextTokens * ratios.recentRatio),
+      memories: Math.floor(maxContextTokens * ratios.memoryRatio),
+      outputReserve: Math.floor(maxContextTokens * ratios.outputReserveRatio),
+    },
+    overLimit: false,
+    degradations: [],
+    warnings: [],
+  };
+
+  // 固定前缀（不降级——稳定前缀是缓存友好的基础）
+  const fixedPrefix = fixedPrefixMessage.content;
+  report.used.fixedPrefix = estimateTokens(fixedPrefix);
+  if (report.used.fixedPrefix > report.limits.fixedPrefix) {
+    report.warnings.push(`固定前缀超出预算（${report.used.fixedPrefix} > ${report.limits.fixedPrefix}），请精简世界规则`);
+  }
+
+  // 状态与场景（降级步骤 1：删冗余环境描写 = 截断地点描述）
+  let stateScene = stateSceneText;
+  report.used.stateScene = estimateTokens(stateScene);
+  if (report.used.stateScene > report.limits.stateScene) {
+    const location = state.world.locations.find((l) => l.id === [...state.characters.values()].find((c) => c.kind === "player")?.locationId);
+    if (location) {
+      stateScene = stateScene.replace(location.description, location.description.slice(0, 40) + "…");
+      report.degradations.push("删除冗余环境描写（截断地点长描述）");
+      report.used.stateScene = estimateTokens(stateScene);
+    }
+  }
+
+  // 近期上下文（降级步骤 2：缩短普通对话历史 = 只保留最近 60%）
+  let recent = recentText;
+  report.used.recent = estimateTokens(recent);
+  if (report.used.recent > report.limits.recent) {
+    const lines = recent.split("\n");
+    const keep = Math.max(1, Math.floor(lines.length * 0.6));
+    recent = lines.slice(-keep).join("\n");
+    report.degradations.push(`缩短普通对话历史（${lines.length} → ${keep} 行）`);
+    report.used.recent = estimateTokens(recent);
+  }
+
+  // 检索记忆（降级步骤 4/6：按分数从低到高剔除，S 级与当前行动相关 A 级保留）
+  let memoriesText = "";
+  const injected: MemoryRecord[] = [];
+  if (retrieval && retrieval.hits.length > 0) {
+    let hits = [...retrieval.hits];
+    memoriesText = hits.map((h) => `- [${h.memory.importanceLevel}] ${h.memory.content}`).join("\n");
+    report.used.memories = estimateTokens(memoriesText);
+    if (report.used.memories > report.limits.memories) {
+      const sceneIds = new Set([
+        ...[...state.characters.values()].filter((c) => c.alive).map((c) => c.id),
+        ...[...state.quests.values()].filter((q) => q.status === "active").map((q) => q.id),
+      ]);
+      // 从低分往高分剔除；S 级与场景相关记忆强制保留
+      hits.sort((a, b) => a.score - b.score);
+      const kept: typeof hits = [];
+      for (const hit of hits) {
+        const essential =
+          hit.memory.importanceLevel === "S" ||
+          hit.memory.subjectIds.some((id) => sceneIds.has(id));
+        if (!essential) continue;
+        kept.push(hit);
+      }
+      // 重新按分数排序并重建文本
+      kept.sort((a, b) => b.score - a.score);
+      memoriesText = kept.map((h) => `- [${h.memory.importanceLevel}] ${h.memory.content}`).join("\n");
+      report.used.memories = estimateTokens(memoriesText);
+      report.degradations.push(`降低低重要性记忆注入数量（${hits.length} → ${kept.length} 条，S 级与场景相关记忆保留）`);
+      hits = kept;
+    }
+    injected.push(...hits.map((h) => h.memory));
+  }
+
+  const totalUsed = report.used.fixedPrefix + report.used.stateScene + report.used.recent + report.used.memories;
+  const available = maxContextTokens - report.limits.outputReserve;
+  if (totalUsed > available) {
+    report.overLimit = true;
+    report.warnings.push(
+      `上下文仍超限（已用 ${totalUsed} > 可用 ${available}）。S 级事实与当前行动所需记忆已保留；请降低上下文预算或更换大窗口模型。`,
+    );
+  }
+
+  const messages: PromptMessage[] = [fixedPrefixMessage];
+  const dynamicParts = [stateScene];
+  if (recent) dynamicParts.push(recent);
+  if (memoriesText) dynamicParts.push(`【检索到的历史记忆】\n${memoriesText}`);
+  dynamicParts.push(`【本轮玩家行动】${action.type} ${JSON.stringify(action.parameters)}`);
+  messages.push({ role: "user", content: dynamicParts.join("\n\n") });
+
+  return { messages, report, injectedMemories: injected };
+}
+
+export { PROMPT_VERSION };

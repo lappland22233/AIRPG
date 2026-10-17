@@ -1,0 +1,267 @@
+<script setup lang="ts">
+import { computed, onMounted } from "vue";
+import { useRoute } from "vue-router";
+import { ScrollText } from "@lucide/vue";
+import { useGameStore } from "@/app/stores/game";
+import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
+import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
+import { questStageObjectives, questDefinitionOf, sortQuestsForDisplay } from "@/modules/guidance/goal-guidance";
+import type { ObjectiveProgress, QuestState } from "@/types/quests";
+import type { QuestStageDefinition } from "@/types/world";
+
+const route = useRoute();
+const game = useGameStore();
+const { goal } = useGoalGuidance();
+const worldId = computed(() => route.params.worldId as string);
+
+onMounted(() => game.ensureGame(worldId.value));
+
+const grouped = computed(() => {
+  const order: Array<{ status: string; label: string }> = [
+    { status: "active", label: "进行中" },
+    { status: "available", label: "可接受" },
+    { status: "completed", label: "已完成" },
+    { status: "failed", label: "已失败" },
+    { status: "abandoned", label: "已放弃" },
+    { status: "locked", label: "未解锁" },
+  ];
+  return order
+    .map((group) => ({
+      ...group,
+      // 组内排序：主线 > 周任务 > 支线 > 隐藏，同级 updatedAt 降序（sortQuestsForDisplay 返回新数组）
+      quests: sortQuestsForDisplay(game.quests.filter((q) => q.status === group.status)),
+    }))
+    .filter((group) => group.quests.length > 0);
+});
+
+// ===== 任务卡片派生（复用 modules/guidance 纯函数） =====
+
+/** 任务定义：周任务不在 world.quests 中，questDefinitionOf 会回退到 q.weeklyDefinition */
+function defOf(quest: QuestState) {
+  return game.world ? questDefinitionOf(game.world, quest) : undefined;
+}
+
+/** 完整阶段列表（来自定义，可能为空 → 阶段 chip 只显示当前阶段号） */
+function stagesOf(quest: QuestState): QuestStageDefinition[] {
+  return defOf(quest)?.stages ?? [];
+}
+
+/** 当前阶段目标（按阶段定义顺序，进度取自扁平 objectives 表） */
+function currentObjectives(quest: QuestState): ObjectiveProgress[] {
+  return questStageObjectives(quest, defOf(quest));
+}
+
+/** 阶段进度 0..1：当前阶段 objectives 完成比例 */
+function stageProgress(quest: QuestState): number {
+  const objs = currentObjectives(quest);
+  if (objs.length === 0) return 0;
+  return objs.filter((o) => o.completed).length / objs.length;
+}
+
+/** 阶段条目样式：当前 / 已过 / 未来 */
+function stageClass(quest: QuestState, st: QuestStageDefinition): string {
+  if (st.stageIndex === quest.stage) return "stage-current";
+  return st.stageIndex < quest.stage ? "stage-done" : "stage-future";
+}
+
+/** objective 的 targetId 解析为可跳转的地点/角色（物品等返回 null 不跳转） */
+function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" | "character"; name: string } | null {
+  const id = o.targetId;
+  if (!id) return null;
+  const loc = game.world?.locations.find((l) => l.id === id);
+  if (loc) return { kind: "location", name: loc.name };
+  const ch = game.characters.find((c) => c.id === id);
+  if (ch) return { kind: "character", name: ch.name };
+  return null;
+}
+</script>
+
+<template>
+  <div class="sub-view">
+    <header class="page-header">
+      <h1><ScrollText :size="22" /> 任务日志</h1>
+    </header>
+
+    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+
+    <template v-else>
+      <!-- 顶部：当前目标卡（与 GameView 左栏同源，含目标跳转链） -->
+      <CurrentGoalCard :goal="goal" :world-id="worldId" :world="game.world" :characters="game.characters" />
+
+      <section v-for="group in grouped" :key="group.status" class="panel">
+        <h2>{{ group.label }}（{{ group.quests.length }}）</h2>
+        <article
+          v-for="quest in group.quests"
+          :key="quest.id"
+          class="quest"
+          :class="{ 'quest-main': quest.type === 'main' }"
+        >
+          <div class="quest-head">
+            <strong>{{ quest.title }}</strong>
+            <span v-if="quest.type === 'main'" class="chip chip-accent">主线</span>
+            <span v-else-if="quest.weekIndex !== undefined" class="chip chip-info">周任务 · 第 {{ quest.weekIndex + 1 }} 周</span>
+            <span v-else-if="quest.type === 'weekly'" class="chip chip-info">周任务</span>
+            <span v-else class="chip">{{ quest.type }}</span>
+            <span v-if="stagesOf(quest).length > 0" class="chip">阶段 {{ quest.stage + 1 }}/{{ stagesOf(quest).length }}</span>
+            <span v-else class="chip">阶段 {{ quest.stage + 1 }}</span>
+          </div>
+
+          <!-- 进度条：当前阶段 objectives 完成比例 -->
+          <div v-if="currentObjectives(quest).length > 0" class="quest-progress">
+            <div class="stat-track">
+              <div class="stat-fill" :style="{ width: Math.round(stageProgress(quest) * 100) + '%' }"></div>
+            </div>
+            <span class="hint">{{ Math.round(stageProgress(quest) * 100) }}%</span>
+          </div>
+
+          <!-- 阶段列表：当前阶段展开 objectives（含目标跳转） -->
+          <ol v-if="stagesOf(quest).length > 0" class="stages">
+            <li
+              v-for="st in stagesOf(quest)"
+              :key="st.stageIndex"
+              class="stage"
+              :class="stageClass(quest, st)"
+            >
+              <span class="stage-title">{{ st.stageIndex + 1 }}. {{ st.title }}</span>
+              <ul v-if="st.stageIndex === quest.stage" class="objectives">
+                <li v-for="o in currentObjectives(quest)" :key="o.objectiveId" :class="{ done: o.completed }">
+                  {{ o.completed ? "✓" : "○" }} {{ o.description }}（{{ o.current }}/{{ o.required }}）
+                  <RouterLink
+                    v-if="targetOf(quest, o)?.kind === 'location'"
+                    :to="`/game/${worldId}/map`"
+                    class="target-link"
+                  >📍 {{ targetOf(quest, o)?.name }}</RouterLink>
+                  <RouterLink
+                    v-else-if="targetOf(quest, o)?.kind === 'character'"
+                    :to="`/game/${worldId}/relationships`"
+                    class="target-link"
+                  >👤 {{ targetOf(quest, o)?.name }}</RouterLink>
+                </li>
+                <li v-if="currentObjectives(quest).length === 0" class="hint">本阶段无子目标</li>
+              </ul>
+            </li>
+          </ol>
+
+          <!-- 定义无阶段时退回扁平目标表 -->
+          <ul v-else class="objectives">
+            <li v-for="o in quest.objectives" :key="o.objectiveId" :class="{ done: o.completed }">
+              {{ o.completed ? "✓" : "○" }} {{ o.description }}（{{ o.current }}/{{ o.required }}）
+            </li>
+          </ul>
+        </article>
+      </section>
+      <div v-if="grouped.length === 0" class="empty-state panel">该世界没有任务。</div>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.sub-view {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-5) var(--space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.page-header h1 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-2xl);
+}
+
+.panel {
+  padding: var(--space-5);
+}
+
+.panel h2 {
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-3);
+}
+
+.quest {
+  padding: var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.quest:last-child {
+  border-bottom: none;
+}
+
+/* 主线条目：左侧强调线 + 内嵌底色 */
+.quest-main {
+  border-left: 2px solid var(--accent);
+  background: var(--bg-inset);
+  padding-left: var(--space-3);
+}
+
+.quest-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.quest-progress {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+
+.quest-progress .stat-track {
+  flex: 1;
+}
+
+/* 阶段列表 */
+.stages {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.stage-current {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.stage-done {
+  color: var(--success);
+}
+
+.stage-future {
+  color: var(--text-muted);
+}
+
+.objectives {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.objectives .done {
+  color: var(--success);
+}
+
+/* 目标跳转（地点 → 地图；角色 → 关系） */
+.target-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.target-link:hover {
+  text-decoration: underline;
+}
+</style>

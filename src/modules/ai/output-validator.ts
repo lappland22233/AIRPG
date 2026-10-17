@@ -1,0 +1,242 @@
+/**
+ * 输出校验器：AIStoryResponse → Schema 校验 → 引用存在性 → NPC 知识可达性 →
+ * 事件载荷 Schema → 四级权限分级。
+ * AI 提出的事件不等于事件已经发生：全部通过后才成为"待结算提议"。
+ */
+
+import type {
+  AIStoryResponse,
+  EventPermissionDecision,
+  GameAction,
+  ProposedEvent,
+} from "@/types";
+import type { GameState } from "@/modules/engine/game-state";
+import { validateAgainstSchema } from "@/modules/engine/schema-validator";
+import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
+import { AI_STORY_RESPONSE_SCHEMA, extractJsonPayload } from "./output-schema";
+import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
+import { AiServiceError } from "@/types/ai";
+
+export interface ValidatedProposal {
+  response: AIStoryResponse;
+  /** 通过校验的事件提议（仍须经回合管道结算） */
+  proposedEvents: ProposedEvent[];
+  /** 每个事件的权限决策（index = 在 AI 返回 proposedEvents 中的下标，供提议去重键使用） */
+  decisions: Array<{ event: ProposedEvent; decision: EventPermissionDecision; index?: number }>;
+  /** 被拒绝的提议及原因（对话引用类拒绝无下标） */
+  rejected: Array<{ event: ProposedEvent; reason: string; index?: number }>;
+}
+
+export class OutputValidationError extends AiServiceError {
+  constructor(type: "invalid_json" | "schema_violation" | "truncated_output", message: string) {
+    super(type, message, undefined, type !== "schema_violation");
+    this.name = "OutputValidationError";
+  }
+}
+
+/** 解析 + Schema 校验 */
+export function parseStoryResponse(raw: string): AIStoryResponse {
+  const payload = extractJsonPayload(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new OutputValidationError("invalid_json", "AI 输出不是有效 JSON");
+  }
+  const result = validateAgainstSchema(parsed, AI_STORY_RESPONSE_SCHEMA);
+  if (!result.ok) {
+    throw new OutputValidationError("schema_violation", `AI 输出不符合 Schema：${result.errors.join("；")}`);
+  }
+  const response = parsed as AIStoryResponse;
+  // 截断检测：narration 以未闭合结构结束且无 proposedEvents 时疑似截断
+  if (response.narration.length >= 7900) {
+    throw new OutputValidationError("truncated_output", "AI 输出可能被 Token 上限截断");
+  }
+  return response;
+}
+
+/** 完整校验：引用/知识/权限 */
+export function validateProposals(response: AIStoryResponse, state: GameState): ValidatedProposal {
+  const proposedEvents: ProposedEvent[] = [];
+  const rejected: ValidatedProposal["rejected"] = [];
+  const decisions: ValidatedProposal["decisions"] = [];
+
+  // 对话引用检查
+  for (const line of response.dialogue ?? []) {
+    if (!state.characters.has(line.characterId)) {
+      rejected.push({
+        event: { type: "DIALOGUE_REFERENCE", payload: { characterId: line.characterId }, reason: "对话引用不存在的角色", importance: "B" },
+        reason: `对话引用了不存在的角色：${line.characterId}`,
+      });
+    }
+  }
+
+  for (const [index, proposed] of response.proposedEvents.entries()) {
+    const event: ProposedEvent = {
+      type: proposed.type,
+      actorId: proposed.actorId,
+      targetIds: proposed.targetIds ?? [],
+      payload: proposed.payload,
+      reason: proposed.reason,
+      // AI 提议的重要性为 0-1 连续值，映射到 S/A/B/C
+      importance: proposed.importance >= 0.85 ? "S" : proposed.importance >= 0.6 ? "A" : proposed.importance >= 0.3 ? "B" : "C",
+    };
+
+    // 1. 事件类型已登记
+    const def = eventTypeRegistry.get(event.type);
+    if (!def) {
+      rejected.push({ event, reason: `未登记的事件类型：${event.type}`, index });
+      continue;
+    }
+    // 2. 载荷 Schema
+    const schemaCheck = validateAgainstSchema(event.payload, def.payloadSchema);
+    if (!schemaCheck.ok) {
+      rejected.push({ event, reason: `载荷不合法：${schemaCheck.errors.join("；")}`, index });
+      continue;
+    }
+    // 3. 引用对象存在
+    const refError = checkReferences(event, state);
+    if (refError) {
+      rejected.push({ event, reason: refError, index });
+      continue;
+    }
+    // 4. 权限分级
+    const decision = decidePermission(event, def.defaultTier, def.irreversible === true, state);
+    decisions.push({ event, decision, index });
+    if (decision.allowed) {
+      proposedEvents.push(event);
+    } else {
+      rejected.push({ event, reason: decision.reason, index });
+    }
+  }
+
+  return { response, proposedEvents, decisions, rejected };
+}
+
+/**
+ * 引用存在性检查：actorId / targetIds / 载荷角色键 / 任务引用 必须存在于权威状态。
+ * 导出复用：proposal-verifier 在落地前以最新状态「再校验」时调用（AI 响应时的引用可能已失效）。
+ */
+export function checkReferences(event: ProposedEvent, state: GameState): string | null {
+  const ids = [event.actorId, ...(event.targetIds ?? [])].filter((x): x is string => Boolean(x));
+  for (const id of ids) {
+    if (!state.characters.has(id) && !state.world.locations.some((l) => l.id === id)) {
+      return `引用了不存在的对象：${id}`;
+    }
+  }
+  // 载荷中的角色 ID 引用（targetId 兼容地点引用）
+  for (const key of ["characterId", "targetId", "npcId", "subjectId"]) {
+    const value = event.payload[key];
+    if (typeof value !== "string" || !value) continue;
+    const isLocation = state.world.locations.some((l) => l.id === value);
+    if (!state.characters.has(value) && !isLocation) {
+      return `载荷引用了不存在的对象（${key}）：${value}`;
+    }
+  }
+  // 任务引用
+  const questId = event.payload.questId;
+  if (typeof questId === "string" && questId && !state.quests.has(questId)) {
+    return `载荷引用了不存在的任务：${questId}`;
+  }
+  return null;
+}
+
+/** favorDelta 轻校验产物（供 store 转译成 FAVORABILITY_CHANGED 落地） */
+export interface SanitizedFavorDelta {
+  characterId: string;
+  /** 累加并截断后的净变化，范围 [-MAX_RELATION_DELTA, MAX_RELATION_DELTA]，恒非 0 */
+  delta: number;
+  /** 变化理由（多条以「；」连接，超长截断到 200 字；缺省用兜底文案） */
+  reason: string;
+}
+
+/**
+ * favorDelta 轻校验：逐条**剔除**不合格项（不整份拒绝——坏一条不该拖垮整批好感度）。
+ *
+ * 规则：
+ * - `characterId` 必须是已存在角色（复用 checkReferences 的「查权威状态」思路），且必须 `kind === "npc"`
+ *   （不能给玩家/非 NPC 刷好感）；
+ * - `delta` 必须是有限数（NaN/Infinity/非数值剔除），并截断到 `[-MAX_RELATION_DELTA, MAX_RELATION_DELTA]`；
+ * - 同一 `characterId` 多条先**累加**、再截断到 ±MAX_RELATION_DELTA（防分条刷满）；
+ * - `reason` 多条以「；」连接后截断到 200 字；
+ * - 累加后净变化为 0 的条目不产出（没有态度变化就不该产生事件）。
+ */
+export function sanitizeFavorDelta(
+  response: Pick<AIStoryResponse, "favorDelta">,
+  state: Pick<GameState, "characters">,
+): SanitizedFavorDelta[] {
+  const clampDelta = (v: number): number => Math.min(MAX_RELATION_DELTA, Math.max(-MAX_RELATION_DELTA, v));
+  // 先按 characterId 聚合（累加 delta、收集 reason），最后统一截断
+  const merged = new Map<string, { delta: number; reasons: string[] }>();
+  for (const item of response.favorDelta ?? []) {
+    const char = state.characters.get(item.characterId);
+    // 剔除：角色不存在 / 非 NPC（含玩家自己）
+    if (!char || char.kind !== "npc") continue;
+    // 剔除：delta 非有限数
+    if (typeof item.delta !== "number" || !Number.isFinite(item.delta)) continue;
+    const acc = merged.get(item.characterId) ?? { delta: 0, reasons: [] };
+    acc.delta += clampDelta(item.delta); // 单条先截断到 ±10
+    if (typeof item.reason === "string" && item.reason) acc.reasons.push(item.reason);
+    merged.set(item.characterId, acc);
+  }
+  const out: SanitizedFavorDelta[] = [];
+  for (const [characterId, acc] of merged) {
+    const delta = clampDelta(acc.delta); // 同角色累加后再截断
+    if (delta === 0) continue; // 净变化为 0：无态度变化，不产生事件
+    out.push({
+      characterId,
+      delta,
+      reason: acc.reasons.join("；").slice(0, 200) || "AI 判定好感度变化",
+    });
+  }
+  return out;
+}
+
+/** 四级权限：auto / conditional / confirm / restricted */
+function decidePermission(
+  event: ProposedEvent,
+  baseTier: EventPermissionDecision["tier"],
+  irreversible: boolean,
+  state: GameState,
+): EventPermissionDecision {
+  const rules = state.world.ruleset.eventLegality;
+  if (irreversible && !rules.aiMayProposeIrreversibleEvents) {
+    return {
+      tier: "restricted",
+      allowed: false,
+      reason: "世界规则禁止 AI 提出不可逆事件",
+      confirmPrompt: "该事件不可逆，但世界规则已禁止 AI 提议此类事件",
+    };
+  }
+  if (baseTier === "auto") {
+    return { tier: "auto", allowed: true, reason: "不改变权威状态的环境/对话类事件" };
+  }
+  if (baseTier === "conditional") {
+    // 条件允许：普通 NPC 行动/一般物品/非关键任务进展——仍需规则引擎复核
+    return { tier: "conditional", allowed: true, reason: "条件允许（规则引擎将复核前置条件）" };
+  }
+  if (baseTier === "confirm") {
+    return { tier: "confirm", allowed: false, reason: "需要玩家确认", confirmPrompt: `AI 提议了重大事件：${event.type}（${event.reason}）` };
+  }
+  return {
+    tier: "restricted",
+    allowed: false,
+    reason: "严格限制：不可逆结果必须满足明确规则或玩家确认策略",
+    confirmPrompt: `AI 提议了不可逆事件：${event.type}（${event.reason}）`,
+  };
+}
+
+/** 将 AI 建议的选择转为 GameAction（供玩家一键执行） */
+export function suggestionToAction(choice: NonNullable<AIStoryResponse["suggestedChoices"]>[number], actorId: string): GameAction {
+  return {
+    id: `suggestion-${choice.id}`,
+    turnId: "",
+    type: choice.action.type,
+    actorId: choice.action.actorId || actorId,
+    targetIds: choice.action.targetIds ?? [],
+    parameters: choice.action.parameters ?? {},
+    source: "player",
+    createdAt: Date.now(),
+    rulesetVersion: 0,
+  };
+}

@@ -1,0 +1,50 @@
+import { describe, expect, it } from "vitest";
+import { parseManifest, satisfies, compareVersions, parseVersion } from "@/modules/plugin/manifest";
+import { exampleAlchemyPack } from "@/modules/plugin/builtin";
+
+describe("插件 manifest 校验与 semver", () => {
+  it("解析合法 manifest", () => {
+    const result = parseManifest(exampleAlchemyPack.manifest);
+    expect(result.ok).toBe(true);
+    expect(result.manifest?.id).toBe("lappland.example.alchemy-pack");
+  });
+
+  it("缺少必填字段被拒绝", () => {
+    const result = parseManifest({ id: "x" });
+    expect(result.ok).toBe(false);
+    expect(result.errors.length).toBeGreaterThan(0);
+  });
+
+  it("未知权限与未知扩展点被拒绝", () => {
+    const base = { ...exampleAlchemyPack.manifest, permissions: ["not:a:permission"], extensionPoints: [{ kind: "nope", target: "t" }] };
+    const result = parseManifest(base);
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes("未知权限"))).toBe(true);
+    expect(result.errors.some((e) => e.includes("未知扩展点"))).toBe(true);
+  });
+
+  it("引擎版本不满足范围被拒绝", () => {
+    const result = parseManifest({ ...exampleAlchemyPack.manifest, engineRange: ">=9.0.0 <10.0.0" });
+    expect(result.ok).toBe(false);
+    expect(result.errors.some((e) => e.includes("不满足"))).toBe(true);
+  });
+
+  it("敏感权限产生授权提示", () => {
+    const result = parseManifest(exampleAlchemyPack.manifest);
+    expect(result.warnings.some((w) => w.includes("敏感权限"))).toBe(true);
+  });
+
+  it("semver 范围判断", () => {
+    expect(satisfies(">=0.1.0 <1.0.0", "0.1.0")).toBe(true);
+    expect(satisfies(">=0.1.0 <1.0.0", "0.9.9")).toBe(true);
+    expect(satisfies(">=0.1.0 <1.0.0", "1.0.0")).toBe(false);
+    expect(satisfies("~0.1.0", "0.1.5")).toBe(true);
+    expect(satisfies("~0.1.0", "0.2.0")).toBe(false);
+  });
+
+  it("版本比较", () => {
+    expect(compareVersions(parseVersion("1.2.3")!, parseVersion("1.2.4")!)).toBeLessThan(0);
+    expect(compareVersions(parseVersion("2.0.0")!, parseVersion("1.9.9")!)).toBeGreaterThan(0);
+    expect(parseVersion("bad")).toBeNull();
+  });
+});

@@ -1,0 +1,181 @@
+import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
+import { aiService } from "@/modules/ai/ai-service";
+import { buildPrompt, PROMPT_VERSION } from "@/modules/ai/prompt-builder";
+import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
+import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { createNpcCharacter } from "@/modules/engine/character-factory";
+import type { AiConfig, WorldDefinition } from "@/types";
+import type { GameRuntime as Runtime } from "@/modules/engine/turn-pipeline";
+
+let world: WorldDefinition;
+let runtime: Runtime;
+let playerId: string;
+let config: AiConfig;
+
+const baseConfig = (): AiConfig => ({
+  id: "cfg-test",
+  providerName: "openai-compatible",
+  apiBaseUrl: "https://api.example.com/v1",
+  apiKeyStorage: "memory",
+  modelName: "gpt-test",
+  requestTimeoutMs: 5000,
+  maxOutputTokens: 2000,
+  temperature: 0.8,
+  topP: 0.95,
+  streaming: false,
+  jsonMode: true,
+  customHeaders: {},
+  extraParams: {},
+  modelProfile: {
+    id: "p1", providerId: "openai-compatible", modelName: "gpt-test",
+    supportsJsonMode: true, supportsPromptCaching: "unknown", supportsStreaming: true, currency: "USD",
+  },
+  cacheConfig: { supportsCaching: "unknown" },
+  createdAt: Date.now(),
+  updatedAt: Date.now(),
+});
+
+function stubStory(story: unknown, usage?: unknown): void {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+    choices: [{ message: { content: JSON.stringify(story) } }],
+    usage: usage ?? { prompt_tokens: 500, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 400 } },
+  }), { status: 200, headers: { "Content-Type": "application/json" } })));
+}
+
+beforeEach(async () => {
+  await resetDatabase();
+  world = testWorld();
+  await worldsRepository.put(world);
+  runtime = await GameRuntime.startNewGame(world, { name: "测试者", startLocationId: world.locations[0].id, startingGold: 100 });
+  playerId = runtime.getPlayer()!.id;
+  config = baseConfig();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("prompt-builder 三段式", () => {
+  it("稳定前缀不含时间戳/随机 ID；动态上下文包含真实状态", () => {
+    const prompt = buildPrompt(runtime.getState(), {
+      id: "act-1", turnId: "turn-1", type: "move", actorId: playerId, targetIds: [],
+      parameters: { toLocationId: world.locations[1].id }, source: "player", createdAt: Date.now(), rulesetVersion: 1,
+    }, config);
+    expect(prompt.promptVersion).toBe(PROMPT_VERSION);
+    const [system, dynamic, constraint] = prompt.messages;
+    // 稳定前缀：世界规则与输出 Schema，无易变数据
+    expect(system.content).toContain(world.name);
+    expect(system.content).toContain("生命上限");
+    expect(system.content).not.toContain("act-1");
+    expect(system.content).not.toMatch(/\d{10,}/); // 无毫秒时间戳
+    // 动态上下文：当前状态
+    expect(dynamic.content).toContain("测试者");
+    expect(dynamic.content).toContain("灰鸦港");
+    // 输出约束
+    expect(constraint.content).toContain("只输出 JSON");
+    expect(prompt.stablePrefixHash).toMatch(/^[0-9a-f]+$/);
+  });
+
+  it("相同世界状态产生相同稳定前缀哈希（缓存友好）", () => {
+    const action = { id: "a", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player" as const, createdAt: 1, rulesetVersion: 1 };
+    const h1 = buildPrompt(runtime.getState(), action, config).stablePrefixHash;
+    const h2 = buildPrompt(runtime.getState(), action, config).stablePrefixHash;
+    expect(h1).toBe(h2);
+  });
+});
+
+describe("AiService 端到端（Mock API）", () => {
+  it("基于真实状态生成叙事并提出合法事件；合法事件经管道提交改变状态", async () => {
+    const npc = createNpcCharacter(world, runtime.timelineId, { name: "码头商人", locationId: world.locations[0].id });
+    await runtime.spawnCharacter(npc);
+    stubStory({
+      narration: "码头商人递来一枚铜护符，海雾在他的斗篷上凝结成水珠。",
+      dialogue: [{ characterId: npc.id, text: "拿好它，雾里用得着。", emotion: "温和" }],
+      proposedEvents: [
+        { type: "ITEM_ACQUIRED", actorId: playerId, payload: { itemId: world.items[4].id, quantity: 1, instanceId: "inst-mock-1", source: "码头商人赠予" }, reason: "商人赠予护符", importance: 0.7 },
+      ],
+      suggestedChoices: [{ id: "c1", text: "道谢并询问雾的事情", action: { type: "talk", actorId: playerId, targetIds: [npc.id], parameters: { topic: "海雾" } } }],
+    });
+
+    const result = await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-1", turnId: "turn-ai-1", type: "talk", actorId: playerId, targetIds: [npc.id], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+    });
+
+    expect(result.response.narration).toContain("码头商人");
+    expect(result.validated.proposedEvents).toHaveLength(1);
+    expect(result.validated.rejected).toHaveLength(0);
+    expect(result.log.usage.promptTokens).toBe(500);
+    expect(result.log.usage.cachedReadTokens).toBe(400);
+
+    // 提议经回合管道提交后才生效
+    const before = runtime.getPlayer()!.inventory.length;
+    await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId: world.items[4].id, quantity: 1 } });
+    expect(runtime.getPlayer()!.inventory.length).toBe(before + 1);
+
+    // 请求日志已持久化
+    const logs = await requestLogsRepository.recent(world.id);
+    expect(logs.length).toBeGreaterThan(0);
+    expect(logs[0].modelName).toBe("gpt-test");
+  });
+
+  it("非法事件提议被拒绝且不改变状态", async () => {
+    stubStory({
+      narration: "你突然获得了一百万金币。",
+      proposedEvents: [
+        { type: "GOLD_CHANGED", actorId: playerId, payload: { currencyId: world.currencies[0].id, delta: 1000000, reason: "叙事强行给予" }, reason: "不劳而获", importance: 0.9 },
+        { type: "CHARACTER_DIED", actorId: playerId, payload: { characterId: playerId, cause: "剧情杀" }, reason: "戏剧性", importance: 0.99 },
+      ],
+    });
+    const result = await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-2", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+    });
+    // 金币事件权限层通过（conditional）但必须经规则引擎复核——引擎无从得知这笔钱的来源，
+    // 因此测试聚焦：不可逆事件被权限层直接拒绝
+    const diedRejected = result.validated.rejected.find((r) => r.event.type === "CHARACTER_DIED");
+    expect(diedRejected).toBeDefined();
+    expect(diedRejected!.reason).toContain("不可逆");
+    // 状态未被叙事改变
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id] ?? 0).toBe(100);
+    expect(runtime.getPlayer()!.alive).toBe(true);
+  });
+
+  it("流式模式：onDelta 逐段回调并完成结构化解析", async () => {
+    const story = { narration: "雾散了一些。", proposedEvents: [] };
+    const chunks = [
+      `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(0, 10).replace(/"/g, '\\"')}"}}]}\n\n`,
+      `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(10).replace(/"/g, '\\"')}"},"finish_reason":"stop"}]}\n\n`,
+      "data: [DONE]\n\n",
+    ];
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const c of chunks) controller.enqueue(new TextEncoder().encode(c));
+        controller.close();
+      },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(stream, { status: 200 })));
+    const deltas: string[] = [];
+    const result = await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-3", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config: { ...config, streaming: true },
+      onDelta: (d) => deltas.push(d),
+    });
+    expect(deltas.join("")).toBe(JSON.stringify(story));
+    expect(result.response.narration).toBe("雾散了一些。");
+  });
+
+  it("API 错误分类传递（401）", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "bad key" }), { status: 401 })));
+    await expect(aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-4", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+    })).rejects.toThrow(/401|密钥/);
+  });
+});

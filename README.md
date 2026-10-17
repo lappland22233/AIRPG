@@ -1,0 +1,102 @@
+# lappland Engine（lappland引擎）
+
+可自定义世界观的 AI 长篇文字冒险引擎。纯静态前端部署，核心游戏功能不依赖自建后端。
+
+## 这是什么
+
+lappland Engine 是一个单人文字冒险平台，由以下子系统组成：
+
+- **确定性规则引擎**：权威管理属性、物品、任务、时间、关系、战斗等全部游戏事实
+- **AI 叙事引擎**：只负责环境描写、对话、动作演绎与剧情事件建议，无权直接修改游戏状态
+- **四层长期记忆**：权威状态 / 事件历史 / 结构化记忆 / 近期上下文，按需检索而非无限累积聊天记录
+- **上下文与 Prompt 缓存管理**：稳定前缀三段式 Prompt，适配各供应商缓存能力并诚实统计
+- **本地存档系统**：IndexedDB 持久化、多槽位、自动/手动存档、快照、时间线分支、回档、JSON 导入导出
+- **自定义插件子系统**：11 类扩展点 + 声明式权限，第三方可在不修改核心代码的前提下扩展引擎
+
+最终目标：即使更换 AI 模型、清空聊天历史、关闭浏览器或在数千回合后重新打开存档，游戏仍然以本地权威状态为准，能够检索关键历史、恢复人物认知与剧情因果，并继续一段连贯、具有变化且不被固定模板束缚的冒险。
+
+## 环境要求
+
+- Node.js 18+，npm
+- 现代桌面/移动浏览器（Chrome / Edge / Firefox / Safari 近两年主要版本）
+- AI 叙事功能需用户自行配置 OpenAI 兼容 API（浏览器直连，注意 CORS 与密钥安全，见下文）
+
+## 快速开始
+
+```bash
+npm install        # 安装依赖
+npm run dev        # 开发服务器
+npm run build      # 生产构建（输出 dist/，可部署到任意静态托管）
+npm run test       # Vitest 单元/集成测试
+npm run typecheck  # TypeScript 严格类型检查
+```
+
+## 核心设计原则
+
+1. **世界状态由引擎负责**：游戏事实层与 AI 叙事层严格分离。AI 只能"提议"状态变更，必须经过 `结构校验 → 权限校验 → 前置条件校验 → 规则引擎结算 → 事务提交 → 事件日志 → 更新记忆 → 叙事展示` 全流程，任何一步失败都不得留下半完成状态。
+2. **事件不可变**：事件一经提交不可直接修改；纠错通过补偿事件或新的时间线分支完成。
+3. **规则版本化**：规则集带版本号，规则变更生成新版本并记录生效时间；历史事件不因规则修改被静默改写。
+4. **记忆优先于聊天记录**：长期冒险依赖事件日志与结构化记忆，而不是每轮把全部历史发给模型。
+5. **诚实工程**：不使用假数据冒充真实功能；未完成的模块明确标注；未实际运行的测试不得标记为通过。
+
+## 安全说明（重要）
+
+- 本项目为纯静态网页，浏览器内的 API Key **无法对使用者本人保密**。密钥默认仅保存在当前会话内存中，只有用户明确选择后才保存在浏览器本地，并随时可清除。
+- 密钥不会写入源码、版本控制、日志或导出的存档文件；供应商错误信息会脱敏。
+- 部分 AI 服务商不允许浏览器跨域（CORS）直连。引擎会明确提示 CORS 限制，并提供兼容的服务地址或可选后端代理方案说明，不会通过关闭浏览器安全机制解决。
+
+## 目录结构
+
+```text
+src/
+  app/          路由、布局、Pinia stores（world / game / settings / ai-config，仅编排，不含规则实现）
+  components/   common / plugin 组件
+  modules/      world / engine / ai / memory / narrative / save / plugin 领域模块
+  db/           IndexedDB 薄封装 + Repository 层（19 个对象仓库）
+  types/        全部核心类型定义（唯一类型源头）
+  views/        Home / Game / WorldEditor / Character / Inventory / Quest / Map / Relationships / Journal / Memory / Save / Settings / AiSettings / Plugin / Debug
+  styles/       tokens.css / global.css（CSS Variables 主题）
+  tests/        unit / integration / performance / fixtures
+docs/           architecture / data-model / implementation-plan / plugins / testing / troubleshooting / known-limitations
+```
+
+模块依赖方向（单向）：`视图/组件 → Pinia Stores → 领域模块 → Repository → IndexedDB`。
+UI 组件不得直接修改核心游戏状态；AI 服务不得直接操作 IndexedDB 底层数据；引擎内核不依赖 Vue。
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/architecture.md](docs/architecture.md) | 架构设计：分层、回合管道、事务与幂等、AI 层、记忆、插件子系统 |
+| [docs/data-model.md](docs/data-model.md) | 数据模型：核心类型契约、IndexedDB Schema、事件/记忆/存档格式 |
+| [docs/implementation-plan.md](docs/implementation-plan.md) | 分阶段实施计划与验收条件 |
+| [docs/plugins.md](docs/plugins.md) | 插件开发指南：manifest、权限、扩展点、PluginApi |
+| [docs/testing.md](docs/testing.md) | 测试策略、覆盖范围与性能基线 |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | 故障排查（CORS、存储、导入导出、插件） |
+| [docs/known-limitations.md](docs/known-limitations.md) | 已知限制与未实现事项清单 |
+
+## 测试与构建
+
+```bash
+npm run typecheck      # vue-tsc 严格类型检查
+npm run test           # Vitest 单元 + 集成 + 性能
+npm run build          # 类型检查 + Vite 生产构建（输出 dist/）
+npx playwright test    # E2E（首次需 npx playwright install chromium）
+```
+
+## 部署
+
+纯静态前端：`npm run build` 后将 `dist/` 部署到任意静态托管（GitHub Pages / Netlify / Vercel / Nginx / 对象存储）。
+路由为 history 模式，静态托管需配置 SPA 回退（所有路径回退到 `index.html`）。无后端依赖，无需服务端环境变量。
+
+## 已知限制
+
+- 纯静态部署：无服务端，AI 请求由浏览器直连供应商；API Key 安全模型见上文。
+- 核心记忆检索基于结构化索引与关键词匹配；向量检索为可选扩展，不作为必要依赖。
+- 存档存于当前浏览器 IndexedDB，清理浏览器数据会丢失本地存档，重要进度请使用 JSON 导出备份。
+- 更完整的限制与未完成事项见 [docs/known-limitations.md](docs/known-limitations.md)。
+
+## 开发状态
+
+阶段 0–9 均已完成（详见 [docs/implementation-plan.md](docs/implementation-plan.md) 顶部阶段状态表与各阶段"实际结果"）。
+当前版本：v0.1.0。

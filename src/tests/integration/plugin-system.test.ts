@@ -1,0 +1,172 @@
+/**
+ * 阶段 7 验收：插件生命周期、权限拒绝、异常隔离、扩展点回滚、示例插件生效、存档集成。
+ */
+
+import { describe, expect, it, beforeEach, afterEach } from "vitest";
+import { PluginManager } from "@/modules/plugin/plugin-manager";
+import { BUILTIN_PLUGIN_MODULES, exampleAlchemyPack } from "@/modules/plugin/builtin";
+import { actionTypeRegistry } from "@/modules/engine/action-type-registry";
+import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
+import { getPluginEventReducer } from "@/modules/engine/plugin-reducer-registry";
+import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
+import { exportSaveJson, importSaveFile } from "@/modules/save";
+import type { PluginModule, WorldDefinition } from "@/types";
+
+const EXAMPLE_ID = "lappland.example.alchemy-pack";
+
+let world: WorldDefinition;
+let runtime: GameRuntime;
+let playerId: string;
+let manager: PluginManager;
+
+async function setupGame(): Promise<void> {
+  await resetDatabase();
+  world = testWorld();
+  await worldsRepository.put(world);
+  runtime = await GameRuntime.startNewGame(world, { name: "旅行者", startLocationId: world.locations[0].id, startingGold: 100 });
+  playerId = runtime.getPlayer()!.id;
+}
+
+describe("插件子系统", () => {
+  beforeEach(async () => {
+    await setupGame();
+    manager = new PluginManager();
+    await manager.init();
+  });
+
+  afterEach(async () => {
+    for (const instance of manager.list()) {
+      await manager.uninstall(instance.id);
+    }
+    delete BUILTIN_PLUGIN_MODULES["test-throwing"];
+    delete BUILTIN_PLUGIN_MODULES["test-needs-permission"];
+  });
+
+  it("示例插件：安装→启用→新行动类型走统一管道产出插件事件并归约状态", async () => {
+    await manager.install(exampleAlchemyPack.manifest);
+    await manager.enable(EXAMPLE_ID);
+    expect(manager.isEnabled(EXAMPLE_ID)).toBe(true);
+    expect(actionTypeRegistry.has("brew_elixir")).toBe(true);
+    expect(eventTypeRegistry.has("PLUGIN:ELIXIR_BREWED")).toBe(true);
+    expect(getPluginEventReducer("PLUGIN:ELIXIR_BREWED")).toBeTruthy();
+
+    const currencyId = world.currencies[0].id;
+    const result = await runtime.submit({ type: "brew_elixir", actorId: playerId, parameters: { potency: 2 } });
+    expect(result.committed).toBe(true);
+    expect(result.events.some((e) => e.type === "PLUGIN:ELIXIR_BREWED")).toBe(true);
+    expect(runtime.getPlayer()!.currencies[currencyId]).toBe(90);
+    expect(runtime.getPlayer()!.statusEffects.some((e) => e.effectId === "elixir_buff")).toBe(true);
+
+    // 事件溯源：刷新后插件状态效果仍在（归约器已注册）
+    const reloaded = await GameRuntime.load(world.id, runtime.timelineId);
+    expect(reloaded!.getPlayer()!.statusEffects.some((e) => e.effectId === "elixir_buff")).toBe(true);
+  });
+
+  it("停用后扩展点干净回滚", async () => {
+    await manager.install(exampleAlchemyPack.manifest);
+    await manager.enable(EXAMPLE_ID);
+    expect(actionTypeRegistry.has("brew_elixir")).toBe(true);
+
+    await manager.disable(EXAMPLE_ID);
+    expect(actionTypeRegistry.has("brew_elixir")).toBe(false);
+    expect(eventTypeRegistry.has("PLUGIN:ELIXIR_BREWED")).toBe(false);
+    expect(getPluginEventReducer("PLUGIN:ELIXIR_BREWED")).toBeUndefined();
+    await expect(runtime.submit({ type: "brew_elixir", actorId: playerId, parameters: { potency: 1 } })).rejects.toThrow(/未登记的行动类型/);
+  });
+
+  it("敏感权限未授权时 setup 失败并标记错误", async () => {
+    const module: PluginModule = {
+      manifest: {
+        id: "test.needs-permission",
+        name: "需要权限",
+        version: "1.0.0",
+        engineRange: ">=0.1.0 <1.0.0",
+        schemaVersion: 1,
+        entry: "builtin:test-needs-permission",
+        permissions: ["uiPanel:register"],
+        extensionPoints: [{ kind: "uiPanel", target: "x" }],
+        saveData: "included",
+      },
+      setup(api) {
+        api.registerUiPanel({ id: "x", title: "x", location: "game-right", componentKey: "X" });
+      },
+    };
+    BUILTIN_PLUGIN_MODULES["test-needs-permission"] = module;
+    await manager.install(module.manifest);
+    await expect(manager.enable("test.needs-permission")).rejects.toThrow(/未获得权限/);
+    expect(manager.get("test.needs-permission")!.status).toBe("error");
+  });
+
+  it("插件异常被隔离：归约器抛错不破坏游戏状态", async () => {
+    const module: PluginModule = {
+      manifest: {
+        id: "test.throwing",
+        name: "抛错插件",
+        version: "1.0.0",
+        engineRange: ">=0.1.0 <1.0.0",
+        schemaVersion: 1,
+        entry: "builtin:test-throwing",
+        permissions: ["actionType:register", "eventType:register"],
+        extensionPoints: [
+          { kind: "actionType", target: "throw_test" },
+          { kind: "eventType", target: "PLUGIN:THROWS" },
+        ],
+        saveData: "included",
+      },
+      setup(api) {
+        api.registerEventType({
+          type: "PLUGIN:THROWS",
+          payloadSchema: { type: "object" },
+          importance: "B",
+          description: "",
+          reduce() {
+            throw new Error("boom");
+          },
+        });
+        api.registerActionType({
+          type: "throw_test",
+          label: "t",
+          description: "",
+          parameterSchema: { type: "object" },
+          execute(input) {
+            return [{ type: "PLUGIN:THROWS", actorId: input.actorId, payload: {}, reason: "t", importance: "B" }];
+          },
+        });
+      },
+    };
+    BUILTIN_PLUGIN_MODULES["test-throwing"] = module;
+    await manager.install(module.manifest);
+    await manager.enable("test.throwing");
+
+    const before = runtime.getState().turnCount;
+    const result = await runtime.submit({ type: "throw_test", actorId: playerId, parameters: {} });
+    expect(result.committed).toBe(true);
+    expect(runtime.getState().turnCount).toBe(before + 1);
+    // 归约器异常被记录但未进入隔离（未达阈值）
+    expect(manager.get("test.throwing")!.status).toBe("enabled");
+    expect(manager.get("test.throwing")!.errorInfo?.failures).toBeGreaterThanOrEqual(1);
+    // 游戏可继续
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+  });
+
+  it("插件数据随存档导出/导入；缺插件数据保留并提示", async () => {
+    await manager.install(exampleAlchemyPack.manifest);
+    await manager.enable(EXAMPLE_ID);
+    await pluginDataRepository.put({ id: pluginDataId(EXAMPLE_ID, "brews"), pluginId: EXAMPLE_ID, key: "brews", value: 3, updatedAt: Date.now() });
+    await pluginDataRepository.put({ id: pluginDataId("ghost.plugin", "k"), pluginId: "ghost.plugin", key: "k", value: "orphan", updatedAt: Date.now() });
+
+    const json = await exportSaveJson(world.id, runtime.timelineId);
+    expect(json.includes("brews")).toBe(true);
+    expect(json.includes("orphan")).toBe(true);
+
+    await pluginDataRepository.delete(pluginDataId(EXAMPLE_ID, "brews"));
+    await pluginDataRepository.delete(pluginDataId("ghost.plugin", "k"));
+    const imported = await importSaveFile(json);
+    const brews = await pluginDataRepository.get(pluginDataId(EXAMPLE_ID, "brews"));
+    expect(brews?.value).toBe(3);
+    expect(imported.warnings.some((w) => w.includes("ghost.plugin"))).toBe(true);
+  });
+});

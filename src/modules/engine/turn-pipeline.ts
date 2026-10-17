@@ -1,0 +1,687 @@
+/**
+ * 回合管道（GameRuntime）：行动 → 校验 → 结算 → 事务提交 → 状态更新。
+ * 这是唯一允许变更权威状态的入口；UI 与 AI 都只能通过它提交 GameAction。
+ */
+
+import { uuid } from "@/db/uuid";
+import { deepClone } from "@/db/clone";
+import { checksumOf } from "@/db/checksum";
+import type {
+  ActionId,
+  CommitResult,
+  GameAction,
+  GameEvent,
+  ProposedEvent,
+  TimelineId,
+  TurnId,
+  WorldDefinition,
+  WorldId,
+} from "@/types";
+import type { SerializedGameState } from "@/types/save";
+import type { CharacterState } from "@/types/character";
+import {
+  applyEvents,
+  cloneGameState,
+  createEmptyState,
+  createStateReader,
+  deserializeState,
+  serializeState,
+  type GameState,
+} from "./game-state";
+import { EventStore } from "./event-store";
+import { actionTypeRegistry } from "./action-type-registry";
+import { buildCoreActionTypes, type ActionContext } from "./core-action-types";
+import { validateAction } from "./action-validator";
+import { TransactionEngine } from "./transaction-engine";
+import { eventTypeRegistry } from "./event-type-registry";
+import { validateAgainstSchema } from "./schema-validator";
+import { deriveQuestEvents, instantiateQuests } from "./quest-engine";
+import { deriveWeeklyEvents } from "./weekly-quest-engine";
+import { deriveEndingEvents } from "./ending-engine";
+import { ensureBuiltinConditions, findUnregisteredConditions } from "./builtin-conditions";
+import { deriveTimeEvents } from "./time-engine";
+import { checkCombatEnd, startCombat, type CombatState } from "./combat-engine";
+import { SeedableRandom, type RandomRecord } from "./random-source";
+import { createNpcCharacter, createPlayerCharacter } from "./character-factory";
+import { charactersRepository } from "@/db/repositories/characters-repository";
+import { questsRepository } from "@/db/repositories/quests-repository";
+import { itemsRepository } from "@/db/repositories/items-repository";
+import { locationsRepository } from "@/db/repositories/locations-repository";
+import { gameStatesRepository } from "@/db/repositories/game-states-repository";
+import { timelinesRepository, mainTimelineId } from "@/db/repositories/timelines-repository";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { formulaRegistry } from "./formula/formula-registry";
+
+export class ActionRejectedError extends Error {
+  constructor(
+    public readonly reason: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ActionRejectedError";
+  }
+}
+
+export interface SubmitActionInput {
+  type: string;
+  actorId: string;
+  targetIds?: string[];
+  parameters?: Record<string, unknown>;
+  source?: GameAction["source"];
+  /** 显式 actionId（重试/恢复时复用，保证幂等） */
+  actionId?: ActionId;
+  turnId?: TurnId;
+}
+
+/** AI 提议事件落地输入（与 submit 差异见 GameRuntime.submitProposals 注释） */
+export interface SubmitProposalsInput {
+  /** 幂等键：自动批 = `ai-prop-${turnId}`；确认单条 = `ai-confirm-${proposalId}` */
+  actionId: ActionId;
+  /** 复用来源玩家回合的 turnId（不新开回合） */
+  turnId: TurnId;
+  /** 已过分级的 auto/conditional，或玩家确认后的 confirm 单条 */
+  events: ProposedEvent[];
+}
+
+/** 批次主要 actor：出现最多的 actorId（提案可能跨角色），全空则退回 ""（与系统伪行动同语义） */
+function mainActorOf(events: ProposedEvent[]): string {
+  const counts = new Map<string, number>();
+  for (const e of events) {
+    if (!e.actorId) continue;
+    counts.set(e.actorId, (counts.get(e.actorId) ?? 0) + 1);
+  }
+  let best = "";
+  let bestCount = 0;
+  for (const [actorId, count] of counts) {
+    if (count > bestCount) {
+      best = actorId;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+/**
+ * 系统伪行动前缀：AI 提议落地批（`ai-prop-`）与玩家确认单条（`ai-confirm-`）。
+ * 它们是独立 GameAction 但不是玩家回合，不得计入 turnCount 兜底统计。
+ */
+const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm)-/;
+
+/**
+ * 系统伪行动产生的事件类型：spawn_character（CHARACTER_SPAWNED）/ start_combat（COMBAT_STARTED）。
+ * 这两类伪行动的 actionId 是随机 uuid（无法按前缀识别），只能按「整批事件类型」识别——
+ * spawn_character 与 AI 提议批同属伪行动，只是标识方式不同。
+ */
+const PSEUDO_ACTION_EVENT_TYPES = new Set(["CHARACTER_SPAWNED", "COMBAT_STARTED"]);
+
+/**
+ * turnCount 兜底统计（状态头缺失时）：按来源行动去重计数，但剔除系统伪行动。
+ * 旧实现按 `new Set(events.map(e => e.sourceActionId)).size` 直接计数，
+ * spawn_character / start_combat / AI 提议落地批都会污染 turnCount（提议批会更严重）。
+ */
+function countPlayerTurns(events: GameEvent[]): number {
+  const byAction = new Map<string, GameEvent[]>();
+  for (const event of events) {
+    const list = byAction.get(event.sourceActionId);
+    if (list) list.push(event);
+    else byAction.set(event.sourceActionId, [event]);
+  }
+  let turns = 0;
+  for (const [actionId, list] of byAction) {
+    if (PSEUDO_ACTION_PREFIX_RE.test(actionId)) continue;
+    if (list.every((e) => PSEUDO_ACTION_EVENT_TYPES.has(e.type))) continue;
+    turns += 1;
+  }
+  return turns;
+}
+
+export class GameRuntime {
+  private state: GameState;
+  private readonly eventStore: EventStore;
+  private readonly transaction: TransactionEngine;
+  private readonly committedResults = new Map<ActionId, CommitResult>();
+  private random: SeedableRandom;
+  private lastRolls: RandomRecord[] = [];
+  private combat?: CombatState;
+  private initialized = false;
+  /** 提交后钩子（记忆抽取等外围关注点；失败不影响已提交状态） */
+  private readonly afterCommitHooks: Array<(events: GameEvent[]) => void | Promise<void>> = [];
+
+  private constructor(state: GameState) {
+    this.state = state;
+    this.eventStore = new EventStore(state.worldId, state.timelineId);
+    this.transaction = new TransactionEngine(state);
+    this.random = new SeedableRandom(Date.now() >>> 0);
+    this.registerActionTypes();
+  }
+
+  private registerActionTypes(): void {
+    // 行动类型无状态（上下文按调用注入），重复注册安全
+    for (const def of buildCoreActionTypes()) {
+      actionTypeRegistry.register(def, { override: true });
+    }
+  }
+
+  /**
+   * 启动前校验：世界声明的 custom 条件必须都有求值器。
+   * 未注册的条件在求值时静默恒为 false（任务永远无法完成、结局永不触发、通行条件永不成立），
+   * 因此这里显式报错，不用「看起来正常的卡死」掩盖问题。
+   */
+  private static assertConditionsRegistered(world: WorldDefinition): void {
+    ensureBuiltinConditions();
+    const missing = findUnregisteredConditions(world);
+    if (missing.length === 0) return;
+    const detail = missing.map((m) => `${m.conditionId}（${m.where}）`).join("；");
+    throw new Error(
+      `世界《${world.name}》声明了没有求值器的自定义条件：${detail}。若这些条件由插件提供，请先启用对应插件。`,
+    );
+  }
+
+  /** 开始新游戏：创建主时间线、实例化任务、生成玩家角色（CHARACTER_SPAWNED 事件） */
+  static async startNewGame(
+    world: WorldDefinition,
+    player: { name: string; classId?: string; raceId?: string; startLocationId?: string; startingGold?: number; startingItems?: Array<{ itemId: string; quantity: number }> },
+  ): Promise<GameRuntime> {
+    GameRuntime.assertConditionsRegistered(world);
+    const timeline = await timelinesRepository.ensureMain(world.id);
+    const state = createEmptyState(world, timeline.id);
+    instantiateQuests(state);
+    const runtime = new GameRuntime(state);
+    const playerCharacter = createPlayerCharacter(world, player);
+    playerCharacter.timelineId = timeline.id;
+    await runtime.spawnCharacter(playerCharacter);
+    // 世界名册中的初始 NPC：同样走 CHARACTER_SPAWNED 事件，事件溯源重建后依然存在
+    for (const npc of world.npcs ?? []) {
+      await runtime.spawnCharacter(
+        createNpcCharacter(world, timeline.id, {
+          id: npc.id,
+          name: npc.name,
+          description: npc.description,
+          locationId: npc.locationId,
+          factionId: npc.factionId,
+          level: npc.level,
+          attributeBonus: npc.attributeBonus,
+        }),
+      );
+    }
+    return runtime;
+  }
+
+  /**
+   * 角色进入世界（玩家创建/NPC 生成）：发出 CHARACTER_SPAWNED 事件并持久化。
+   * NPC 生成也必须走事件——否则事件溯源重建后会丢失。
+   */
+  async spawnCharacter(character: CharacterState): Promise<CommitResult> {
+    character.timelineId = this.state.timelineId;
+    const action: GameAction = {
+      id: uuid(),
+      turnId: uuid(),
+      type: "spawn_character",
+      actorId: character.id,
+      targetIds: [],
+      parameters: {},
+      source: "system",
+      createdAt: Date.now(),
+      rulesetVersion: this.state.rulesetVersion,
+    };
+    const draft = cloneGameState(this.state);
+    const event: GameEvent = {
+      id: uuid(),
+      timelineId: this.state.timelineId,
+      turnId: action.turnId,
+      seq: draft.lastEventSeq + 1,
+      type: "CHARACTER_SPAWNED",
+      actorId: character.id,
+      targetIds: [],
+      payload: { character: deepClone(character) },
+      occurredAt: draft.worldTime,
+      sourceActionId: action.id,
+      rulesetVersion: action.rulesetVersion,
+      importance: "A",
+    };
+    applyEvents(draft, [event]);
+    draft.lastEventSeq += 1;
+    this.state = draft;
+    this.transaction.swapState(draft);
+    const result = await this.transaction.commit(action, [event]);
+    this.committedResults.set(action.id, result);
+    await this.runAfterCommitHooks([event]);
+    return result;
+  }
+
+  private async runAfterCommitHooks(events: GameEvent[]): Promise<void> {
+    for (const hook of this.afterCommitHooks) {
+      try {
+        await hook(events);
+      } catch (error) {
+        console.warn("[lappland] 提交后钩子执行失败：", error);
+      }
+    }
+  }
+
+  /** 开始战斗会话（回合制；行动顺序按速度，种子可复现） */
+  async startCombat(enemyIds: string[]): Promise<CommitResult> {
+    const player = this.getPlayer();
+    if (!player) throw new Error("没有玩家角色");
+    const seed = (Date.now() ^ (this.state.turnCount * 7919)) >>> 0;
+    const { combat, events } = startCombat(this.state, [player.id], enemyIds, seed);
+    this.combat = combat;
+    this.random = new SeedableRandom(seed);
+    const action: GameAction = {
+      id: uuid(),
+      turnId: uuid(),
+      type: "start_combat",
+      actorId: player.id,
+      targetIds: enemyIds,
+      parameters: {},
+      source: "system",
+      createdAt: Date.now(),
+      rulesetVersion: this.state.rulesetVersion,
+    };
+    const draft = cloneGameState(this.state);
+    const event: GameEvent = {
+      id: uuid(),
+      timelineId: this.state.timelineId,
+      turnId: action.turnId,
+      seq: draft.lastEventSeq + 1,
+      type: "COMBAT_STARTED",
+      actorId: player.id,
+      targetIds: enemyIds,
+      payload: events[0].payload,
+      occurredAt: draft.worldTime,
+      sourceActionId: action.id,
+      rulesetVersion: action.rulesetVersion,
+      importance: "A",
+    };
+    applyEvents(draft, [event]);
+    draft.lastEventSeq += 1;
+    this.state = draft;
+    this.transaction.swapState(draft);
+    const result = await this.transaction.commit(action, [event]);
+    this.committedResults.set(action.id, result);
+    return result;
+  }
+
+  /** 当前战斗会话 */
+  getCombat(): CombatState | undefined {
+    return this.combat;
+  }
+
+  /**
+   * 从事件日志重建运行时（刷新/重开页面后恢复）。
+   * 事件溯源：权威状态 = 快照（若有）+ 其后的增量事件回放；
+   * 无可用快照时退化为空状态 + 全量事件回放。
+   * 持久化实体文档仅用于交叉校验与查询，不参与状态重建（避免双重记账）。
+   */
+  static async load(worldId: WorldId, timelineId: TimelineId = mainTimelineId(worldId)): Promise<GameRuntime | null> {
+    const events = await new EventStore(worldId, timelineId).loadAll();
+    const head = await gameStatesRepository.getHead(worldId, timelineId);
+    if (events.length === 0 && !head) return null;
+    const world = await worldsRepository.get(worldId);
+    if (!world) return null;
+    GameRuntime.assertConditionsRegistered(world);
+
+    const maxSeq = events.reduce((max, e) => Math.max(max, e.seq), 0);
+
+    // 选取不晚于 maxSeq 且摘要有效的最近快照（损坏快照自动跳过）
+    const candidates = (await snapshotsRepository.byTimeline(timelineId))
+      .filter((s) => s.seq <= maxSeq)
+      .sort((a, b) => b.seq - a.seq);
+    let snapshot: (typeof candidates)[number] | undefined;
+    for (const candidate of candidates) {
+      if ((await checksumOf(candidate.state)) === candidate.checksum) {
+        snapshot = candidate;
+        break;
+      }
+    }
+
+    let state: GameState;
+    if (snapshot) {
+      state = deserializeState(snapshot.state, world, timelineId);
+      applyEvents(state, events.filter((e) => e.seq > snapshot.seq));
+    } else {
+      state = createEmptyState(world, timelineId);
+      // 任务初始实例化是确定性的（来自世界定义），先实例化再回放事件演化
+      instantiateQuests(state);
+      applyEvents(state, events);
+    }
+
+    state.lastEventSeq = Math.max(maxSeq, head?.lastEventSeq ?? 0, state.lastEventSeq);
+    // turnCount 不编码在事件中：以状态头为准，缺失则按来源行动去重计数。
+    // 兜底计数必须过滤系统伪行动（countPlayerTurns）：
+    // - AI 提议落地批（`ai-prop-`）与玩家确认单条（`ai-confirm-`）——submitProposals 产生；
+    // - spawn_character / start_combat 同属此类伪行动（actionId 为随机 uuid，按事件类型识别）。
+    // 旧实现直接按 sourceActionId 去重计数，这些伪行动会把 turnCount 撑大（提议批尤甚）。
+    if (head) {
+      state.turnCount = head.turnCount;
+    } else {
+      state.turnCount = countPlayerTurns(events);
+    }
+
+    // 交叉校验：事件回放结果应与状态头一致（不一致时以事件日志为准并记录）
+    if (head && head.lastEventSeq !== maxSeq) {
+      console.warn(
+        `[lappland] 事件回放最大 seq(${maxSeq}) 与状态头(${head.lastEventSeq}) 不一致，以事件日志为准`,
+      );
+    }
+    const runtime = new GameRuntime(state);
+    runtime.initialized = true;
+    return runtime;
+  }
+
+  getState(): GameState {
+    return this.state;
+  }
+
+  get worldId(): WorldId {
+    return this.state.worldId;
+  }
+
+  get timelineId(): TimelineId {
+    return this.state.timelineId;
+  }
+
+  getWorldTime(): number {
+    return this.state.worldTime;
+  }
+
+  getPlayer(): CharacterState | undefined {
+    return [...this.state.characters.values()].find((c) => c.kind === "player");
+  }
+
+  getLastRolls(): RandomRecord[] {
+    return [...this.lastRolls];
+  }
+
+  /** 提交行动（幂等：同一 actionId 重复提交返回既有结果） */
+  async submit(input: SubmitActionInput): Promise<CommitResult> {
+    const actionId = input.actionId ?? uuid();
+    const duplicate = await this.findDuplicate(actionId);
+    if (duplicate) return duplicate;
+
+    const action: GameAction = {
+      id: actionId,
+      turnId: input.turnId ?? uuid(),
+      type: input.type,
+      actorId: input.actorId,
+      targetIds: input.targetIds ?? [],
+      parameters: input.parameters ?? {},
+      source: input.source ?? "player",
+      createdAt: Date.now(),
+      rulesetVersion: this.state.rulesetVersion,
+    };
+
+    // 1-6 步：校验
+    const validation = validateAction(action, this.state);
+    if (!validation.ok) {
+      throw new ActionRejectedError(validation.reason, validation.detail);
+    }
+
+    // 结算：execute 产出核心事件
+    let proposed: ProposedEvent[];
+    try {
+      proposed = actionTypeRegistry.execute(action.type, {
+        actorId: action.actorId,
+        targetIds: action.targetIds,
+        parameters: action.parameters,
+      }, {
+        worldId: this.state.worldId,
+        timelineId: this.state.timelineId,
+        rulesetVersion: this.state.rulesetVersion,
+        random: this.random,
+        rolls: this.lastRolls,
+        readState: this.getStateReader(),
+        gameState: this.state,
+        combat: this.combat,
+      });
+    } catch (error) {
+      throw new ActionRejectedError("precondition_failed", (error as Error).message);
+    }
+
+    // 事件 Schema 校验（结构校验：载荷必须符合登记 Schema）
+    this.assertEventSchemas(proposed, "proposed");
+
+    // 在草稿上归约 + 派生不动点 + 分配 seq（失败则整体丢弃，内存状态不变）
+    const { draft, gameEvents } = this.resolveDraft(action, proposed, { strictDerive: false });
+    draft.turnCount += 1;
+
+    // 7-8 步：原子提交（写失败：事务回滚 + swapState 回退到提交前引用，内存状态不落后于持久层）
+    const previous = this.state;
+    this.state = draft;
+    this.transaction.swapState(draft);
+    let result: CommitResult;
+    try {
+      result = await this.transaction.commit(action, gameEvents);
+    } catch (error) {
+      this.state = previous;
+      this.transaction.swapState(previous);
+      throw error;
+    }
+    this.committedResults.set(actionId, result);
+
+    // 9-10 步：提交后钩子（记忆索引更新等；异常隔离，不影响已提交状态）
+    await this.runAfterCommitHooks(gameEvents);
+    return result;
+  }
+
+  /**
+   * AI 提议事件落地：独立的后续 GameAction（`source: "ai_proposal"`），复用来源玩家回合的 `turnId`，
+   * **不推进 `turnCount`**（回合数只由玩家回合驱动）。
+   *
+   * 与 spawn_character / start_combat 完全同构的「伪行动」：独立 GameAction + 自造事件 + 自分配 seq，
+   * 因此幂等、seq 分配、deriveAll 不动点、transaction.commit、afterCommit 钩子与 `load()` 重放全部原样复用。
+   * 与 submit() 的差异仅三点：
+   *   ① 不走 validateAction / actionTypeRegistry.execute（输入直接是已过分级与复核的 ProposedEvent[]）；
+   *   ② 不执行 draft.turnCount += 1；
+   *   ③ action 构造为 `type: "ai_proposal_batch"`、`source: "ai_proposal"`、actorId = 主要 actor 或 ""。
+   * 其余（幂等段 → 事件 Schema 校验 → cloneGameState + applyEvents → deriveAll 不动点 →
+   * 连续分配 seq → transaction.commit → committedResults.set → runAfterCommitHooks）与 submit() 一致。
+   *
+   * 失败隔离（硬约束：玩家回合与叙事绝不回滚）：
+   * - schema / 归约抛错 → 整批丢弃：草稿销毁、内存状态不变、不写事件日志，抛 ActionRejectedError，
+   *   由 store 降级为 warning toast「AI 提议落地失败，已忽略」；
+   * - deriveAll > 5 轮不收敛 → 提议路径整批拒绝（ruleset_conflict）。比 submit 的静默截断严格：
+   *   AI 引发的派生风暴不得写入不可变日志（玩家路径维持现状）；
+   * - transaction.commit 写失败 → 事务回滚 + swapState 回退到提交前引用；
+   * - afterCommit 钩子失败 → 现有 try/catch 隔离。
+   */
+  async submitProposals(input: SubmitProposalsInput): Promise<CommitResult> {
+    const actionId = input.actionId;
+    const duplicate = await this.findDuplicate(actionId);
+    if (duplicate) return duplicate;
+    if (input.events.length === 0) {
+      throw new ActionRejectedError("invalid_parameters", "AI 提议批次为空，无可落地事件");
+    }
+
+    const action: GameAction = {
+      id: actionId,
+      turnId: input.turnId,
+      type: "ai_proposal_batch",
+      actorId: mainActorOf(input.events),
+      targetIds: [],
+      parameters: {},
+      source: "ai_proposal",
+      createdAt: Date.now(),
+      rulesetVersion: this.state.rulesetVersion,
+    };
+
+    let resolved: { draft: GameState; gameEvents: GameEvent[] };
+    try {
+      this.assertEventSchemas(input.events, "proposed");
+      resolved = this.resolveDraft(action, input.events, { strictDerive: true });
+    } catch (error) {
+      // 整批丢弃：草稿销毁（未 swapState、未 commit），内存权威状态与事件日志均不变
+      if (error instanceof ActionRejectedError) throw error;
+      throw new ActionRejectedError("precondition_failed", `AI 提议落地失败：${(error as Error).message}`);
+    }
+
+    const previous = this.state;
+    this.state = resolved.draft;
+    this.transaction.swapState(resolved.draft);
+    let result: CommitResult;
+    try {
+      result = await this.transaction.commit(action, resolved.gameEvents);
+    } catch (error) {
+      // 写失败：事务回滚 + swapState 回退到提交前引用（内存状态不落后于持久层）
+      this.state = previous;
+      this.transaction.swapState(previous);
+      throw error;
+    }
+    this.committedResults.set(actionId, result);
+    await this.runAfterCommitHooks(resolved.gameEvents);
+    return result;
+  }
+
+  /** 幂等段：内存（committedResults）+ 持久层（transaction.findCommitted，跨会话）双查 */
+  private async findDuplicate(actionId: ActionId): Promise<CommitResult | null> {
+    const cached = this.committedResults.get(actionId);
+    if (cached) return { ...cached, duplicate: true };
+
+    // 持久层幂等（跨会话恢复场景）
+    const persisted = await this.transaction.findCommitted(actionId);
+    if (persisted.length > 0) {
+      const result: CommitResult = {
+        actionId,
+        committed: true,
+        duplicate: true,
+        events: persisted,
+        stateDiff: { restoredFromLog: true, eventCount: persisted.length },
+      };
+      this.committedResults.set(actionId, result);
+      return result;
+    }
+    return null;
+  }
+
+  /**
+   * 事件 Schema 校验（结构校验：载荷必须符合登记 Schema）。
+   * proposed 阶段：事件类型必须已登记（未登记 = 拒绝）；
+   * derived 阶段：未登记类型跳过 Schema 校验（插件事件降级加载，交由归约器处理）。
+   */
+  private assertEventSchemas(proposed: ProposedEvent[], phase: "proposed" | "derived"): void {
+    for (const event of proposed) {
+      const schema = eventTypeRegistry.schemaOf(event.type);
+      if (!schema) {
+        if (phase === "proposed") {
+          throw new ActionRejectedError("ruleset_conflict", `未登记的事件类型：${event.type}`);
+        }
+        continue;
+      }
+      const check = validateAgainstSchema(event.payload, schema);
+      if (!check.ok) {
+        const label = phase === "derived" ? "派生事件" : "事件";
+        throw new ActionRejectedError("invalid_parameters", `${label} ${event.type} 载荷不合法：${check.errors.join("；")}`);
+      }
+    }
+  }
+
+  /**
+   * 归约 + 派生不动点 + seq 分配（submit / submitProposals 共用；任何抛错都只影响草稿）。
+   * strictDerive：true 时派生在 5 轮后仍不收敛 → 整批拒绝（AI 提议路径）；
+   * false 维持玩家路径现状（静默截断，不写入未应用的派生事件）。
+   */
+  private resolveDraft(
+    action: GameAction,
+    proposed: ProposedEvent[],
+    opts: { strictDerive: boolean },
+  ): { draft: GameState; gameEvents: GameEvent[] } {
+    const draft = cloneGameState(this.state);
+    const occurredAt = this.state.worldTime;
+    applyEvents(draft, proposed.map((e) => this.toGameEvent(e, action, occurredAt)));
+
+    // 派生：任务目标/阶段/完成 + 定时事件（同事务，fixpoint 有界）
+    const allProposed = [...proposed];
+    let derived = this.deriveAll(draft, proposed);
+    let iterations = 0;
+    while (derived.length > 0 && iterations < 5) {
+      const derivedEvents = derived.map((e) => this.toGameEvent(e, action, occurredAt));
+      this.assertEventSchemas(derived, "derived");
+      applyEvents(draft, derivedEvents);
+      allProposed.push(...derived);
+      derived = this.deriveAll(draft, derived);
+      iterations += 1;
+    }
+    if (opts.strictDerive && derived.length > 0) {
+      throw new ActionRejectedError(
+        "ruleset_conflict",
+        `AI 提议引发的派生事件在 ${iterations} 轮后仍不收敛，整批拒绝（派生风暴不得写入不可变日志）`,
+      );
+    }
+
+    // 分配 seq 并构造最终事件
+    const baseSeq = draft.lastEventSeq;
+    const gameEvents = allProposed.map((e, index) => this.toGameEvent(e, action, occurredAt, baseSeq + index + 1));
+    draft.lastEventSeq = baseSeq + allProposed.length;
+    return { draft, gameEvents };
+  }
+
+  /** 注册提交后钩子 */
+  onAfterCommit(hook: (events: GameEvent[]) => void | Promise<void>): void {
+    this.afterCommitHooks.push(hook);
+  }
+
+  private deriveAll(draft: GameState, trigger: ProposedEvent[]): ProposedEvent[] {
+    const asEvents = trigger.map((e) => this.toGameEvent(e, {
+      id: uuid(),
+      turnId: uuid(),
+      type: "derive",
+      actorId: "",
+      targetIds: [],
+      parameters: {},
+      source: "system",
+      createdAt: Date.now(),
+      rulesetVersion: draft.rulesetVersion,
+    }, draft.worldTime));
+    // 周任务刷新排在任务推导之前（不挂 deriveTimeEvents：开局无时间推进也要拿到当周任务）
+    const derived: ProposedEvent[] = [...deriveWeeklyEvents(draft)];
+    derived.push(...deriveQuestEvents(draft, asEvents));
+    derived.push(...deriveEndingEvents(draft));
+    const timeAdvanced = trigger.find((e) => e.type === "WORLD_TIME_ADVANCED");
+    if (timeAdvanced) {
+      derived.push(...deriveTimeEvents(draft, Number(timeAdvanced.payload.from ?? draft.worldTime)));
+    }
+    // 战斗结束判定（阵营全灭/玩家倒地）
+    if (this.combat && this.combat.status === "active") {
+      derived.push(...checkCombatEnd(draft, this.combat));
+    }
+    return derived;
+  }
+
+  private toGameEvent(proposed: ProposedEvent, action: GameAction, occurredAt: number, seq = 0): GameEvent {
+    return {
+      id: uuid(),
+      timelineId: this.state.timelineId,
+      turnId: action.turnId,
+      seq,
+      type: proposed.type,
+      actorId: proposed.actorId ?? action.actorId,
+      targetIds: proposed.targetIds ?? [],
+      payload: proposed.payload,
+      occurredAt,
+      sourceActionId: action.id,
+      rulesetVersion: action.rulesetVersion,
+      importance: proposed.importance,
+    };
+  }
+
+  /** 只读状态门面（行动/插件/记忆抽取共用） */
+  getStateReader() {
+    return createStateReader(this.state);
+  }
+
+  /** 序列化当前状态（存档/调试） */
+  serialize(): SerializedGameState {
+    return serializeState(this.state);
+  }
+
+  /** 当前规则版本 */
+  getRulesetVersion(): number {
+    return this.state.rulesetVersion;
+  }
+
+  /** 同步公式注册表为当前世界规则（世界切换时调用） */
+  syncFormulaRegistry(): void {
+    formulaRegistry.setRuleset(this.state.world.ruleset);
+  }
+}

@@ -1,0 +1,106 @@
+/**
+ * 记忆系统：结构化长期记忆、摘要、近期上下文。
+ */
+
+import type { EntityId, EventId, Importance, TimelineId, TurnId, WorldId } from "./common";
+
+export type MemoryStatus = "active" | "superseded" | "disputed";
+export type FactKind = "certain" | "belief" | "rumor" | "speculation";
+
+/** 第三层：结构化长期记忆 */
+export interface MemoryRecord {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  category: string;
+  subjectIds: EntityId[];
+  relatedEntityIds: EntityId[];
+  content: string;
+  sourceEventIds: EventId[];
+  /** 0-1 */
+  confidence: number;
+  /** 0-1，检索权重用 */
+  importance: number;
+  importanceLevel: Importance;
+  factKind: FactKind;
+  createdAt: number;
+  lastAccessedAt?: number;
+  /** 世界内时间 */
+  validFrom: number;
+  validUntil?: number;
+  status: MemoryStatus;
+  supersededBy?: string;
+  tags: string[];
+}
+
+/** 第四层：摘要（仅检索辅助，不是事实来源） */
+export interface SummaryRecord {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  fromSeq: number;
+  toSeq: number;
+  turnRange: [TurnId, TurnId];
+  content: string;
+  /** 关键事实必须已存在于 L2/L3 */
+  keyFacts: string[];
+  createdAt: number;
+  sourceEventIds: EventId[];
+}
+
+/** 第四层：近期上下文 */
+export interface RecentContext {
+  worldId: WorldId;
+  timelineId: TimelineId;
+  lastTurns: Array<{
+    turnId: TurnId;
+    narrationSummary: string;
+    playerAction: string;
+    eventIds: EventId[];
+  }>;
+  currentScene: {
+    locationId: EntityId;
+    npcIds: EntityId[];
+    mood?: string;
+  };
+  unresolvedQuestions: string[];
+  lastNarrativeStyle: {
+    mode: string;
+    openingPattern?: string;
+    sensoryNotes?: string[];
+  };
+  updatedAt: number;
+}
+
+/** 记忆检索请求 */
+export interface RetrievalQuery {
+  worldId: WorldId;
+  timelineId: TimelineId;
+  entityIds: EntityId[];
+  keywords: string[];
+  questIds: EntityId[];
+  locationIds: EntityId[];
+  currentSeq: number;
+  topK: number;
+}
+
+/** 检索结果（含解释，供调试面板） */
+export interface RetrievalHit {
+  memory: MemoryRecord;
+  score: number;
+  breakdown: {
+    relevance: number;
+    importance: number;
+    recency: number;
+    causalRelevance: number;
+    entityMatch: number;
+  };
+}
+
+export interface RetrievalResult {
+  hits: RetrievalHit[];
+  /** 被排除的记忆及原因 */
+  excluded: Array<{ memoryId: string; reason: string }>;
+  durationMs: number;
+  scannedCount: number;
+}

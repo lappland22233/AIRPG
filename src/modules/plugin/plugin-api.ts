@@ -1,0 +1,216 @@
+/**
+ * PluginApi 门面：一切引擎能力经此访问，按声明的权限强制执行。
+ * 未声明的能力调用抛出 PluginPermissionError；注册返回 Disposable，停用时统一回滚。
+ */
+
+import type {
+  Disposable,
+  PluginApi,
+  PluginLogger,
+  PluginPermission,
+  ActionTypeDefinition,
+  EventTypeDefinition as PluginEventTypeDefinition,
+  FormulaDefinition,
+  QuestConditionDefinition,
+  NarrativeHookDefinition,
+  MemoryExtractorDefinition,
+  AiProviderDefinition,
+  UiPanelDefinition,
+  WorldTemplateDefinition,
+  DebugTabDefinition,
+  SaveMigratorDefinition,
+} from "@/types";
+import type { EventTypeDefinition as CatalogEventTypeDefinition } from "@/modules/engine/event-catalog";
+import { actionTypeRegistry } from "@/modules/engine/action-type-registry";
+import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
+import { registerPluginEventReducer } from "@/modules/engine/plugin-reducer-registry";
+import { formulaRegistry } from "@/modules/engine/formula/formula-registry";
+import { registerCustomCondition, unregisterCustomCondition } from "@/modules/engine/quest-engine";
+import { createStateReader } from "@/modules/engine/game-state";
+import { registerNarrativeHook } from "@/modules/narrative/narrative-hooks";
+import { registerMemoryExtractor } from "@/modules/memory/memory-extractor-registry";
+import { registerAdapter, unregisterAdapter } from "@/modules/ai/providers/adapter-registry";
+import { registerWorldTemplate, unregisterWorldTemplate } from "@/modules/world/world-templates";
+import { registerSaveMigration, unregisterSaveMigration } from "@/modules/save/save-format";
+import { registerUiPanel, registerDebugTab, registerPluginComponent } from "./ui-registry";
+import { createPluginStorage } from "./plugin-storage";
+import type { ActionExecuteContext, ActionExecuteInput, ProposedEvent } from "@/types";
+
+export class PluginPermissionError extends Error {
+  constructor(
+    public readonly pluginId: string,
+    public readonly permission: PluginPermission,
+  ) {
+    super(`插件 ${pluginId} 未获得权限：${permission}`);
+    this.name = "PluginPermissionError";
+  }
+}
+
+/** 扩展点 → 所需权限 */
+export const EXTENSION_PERMISSION: Record<string, PluginPermission> = {
+  actionType: "actionType:register",
+  eventType: "eventType:register",
+  formula: "formula:override",
+  questCondition: "questCondition:register",
+  narrativeHook: "narrativeHook:register",
+  memoryExtractor: "memoryExtractor:register",
+  aiProvider: "aiProvider:register",
+  uiPanel: "uiPanel:register",
+  worldTemplate: "worldTemplate:register",
+  debugTab: "debugTab:register",
+  saveMigrator: "saveMigrator:register",
+};
+
+const noopDisposable: Disposable = { dispose() {} };
+
+export function createPluginApi(
+  pluginId: string,
+  granted: ReadonlySet<PluginPermission>,
+  log: PluginLogger,
+  track: (disposable: Disposable) => void,
+  onFailure?: (error: unknown, context: string) => void,
+): PluginApi {
+  const require = (permission: PluginPermission): void => {
+    if (!granted.has(permission)) {
+      log.error(`越权调用被拒绝：${permission}`);
+      throw new PluginPermissionError(pluginId, permission);
+    }
+  };
+  const accept = (disposable: Disposable): Disposable => {
+    track(disposable);
+    return disposable;
+  };
+  /** 隔离包装：捕获插件运行时异常，记录失败，不影响主流程 */
+  const isolate = <T>(fn: () => T, context: string, fallback: (error: unknown) => T): T => {
+    try {
+      return fn();
+    } catch (error) {
+      log.error(`${context} 执行异常（已隔离）：${(error as Error).message}`);
+      onFailure?.(error, context);
+      return fallback(error);
+    }
+  };
+
+  return {
+    pluginId,
+    hasPermission: (p) => granted.has(p),
+
+    registerActionType(def: ActionTypeDefinition): Disposable {
+      require(EXTENSION_PERMISSION.actionType);
+      const wrapped: ActionTypeDefinition = {
+        ...def,
+        execute(input: ActionExecuteInput, ctx: ActionExecuteContext): ProposedEvent[] {
+          return isolate(
+            () => def.execute(input, ctx),
+            `actionType:${def.type}`,
+            (error) => {
+              throw error;
+            },
+          );
+        },
+      };
+      actionTypeRegistry.register(wrapped, { override: false });
+      return accept({ dispose: () => actionTypeRegistry.unregister(def.type) });
+    },
+
+    registerEventType(def: PluginEventTypeDefinition): Disposable {
+      require(EXTENSION_PERMISSION.eventType);
+      if (!def.type.startsWith("PLUGIN:")) {
+        throw new Error(`插件事件类型必须以 "PLUGIN:" 前缀：${def.type}`);
+      }
+      const catalogDef: CatalogEventTypeDefinition = {
+        type: def.type,
+        description: def.description,
+        payloadSchema: def.payloadSchema,
+        importance: def.importance,
+        defaultTier: "conditional",
+      };
+      eventTypeRegistry.register(catalogDef, { override: false });
+      const disposables: Disposable[] = [{ dispose: () => eventTypeRegistry.unregister(def.type) }];
+      if (def.reduce) {
+        const reduce = def.reduce;
+        disposables.push(
+          registerPluginEventReducer(def.type, (state, event) => {
+            isolate(() => reduce(state, event), `eventType:${def.type}.reduce`, () => undefined);
+          }),
+        );
+      }
+      return accept({
+        dispose() {
+          for (const d of disposables) d.dispose();
+        },
+      });
+    },
+
+    registerFormula(def: FormulaDefinition): Disposable {
+      require(EXTENSION_PERMISSION.formula);
+      const { previous } = formulaRegistry.overrideByName(def.name, def.expression);
+      return accept({ dispose: () => void formulaRegistry.overrideByName(def.name, previous) });
+    },
+
+    registerQuestCondition(def: QuestConditionDefinition): Disposable {
+      require(EXTENSION_PERMISSION.questCondition);
+      registerCustomCondition(def.id, (params, state) => def.evaluate(params, createStateReader(state)));
+      return accept({ dispose: () => unregisterCustomCondition(def.id) });
+    },
+
+    registerNarrativeHook(def: NarrativeHookDefinition): Disposable {
+      require(EXTENSION_PERMISSION.narrativeHook);
+      return accept(registerNarrativeHook(def));
+    },
+
+    registerMemoryExtractor(def: MemoryExtractorDefinition): Disposable {
+      require(EXTENSION_PERMISSION.memoryExtractor);
+      return accept(registerMemoryExtractor(def));
+    },
+
+    registerAiProvider(def: AiProviderDefinition): Disposable {
+      require(EXTENSION_PERMISSION.aiProvider);
+      registerAdapter(def.id, def.createAdapter);
+      return accept({ dispose: () => unregisterAdapter(def.id) });
+    },
+
+    registerUiPanel(def: UiPanelDefinition): Disposable {
+      require(EXTENSION_PERMISSION.uiPanel);
+      return accept(registerUiPanel(def));
+    },
+
+    registerUiComponent(key: string, component: unknown): Disposable {
+      require(EXTENSION_PERMISSION.uiPanel);
+      return accept(registerPluginComponent(key, component as never));
+    },
+
+    registerWorldTemplate(def: WorldTemplateDefinition): Disposable {
+      require(EXTENSION_PERMISSION.worldTemplate);
+      registerWorldTemplate(def.template);
+      return accept({ dispose: () => unregisterWorldTemplate(def.id) });
+    },
+
+    registerDebugTab(def: DebugTabDefinition): Disposable {
+      require(EXTENSION_PERMISSION.debugTab);
+      return accept(registerDebugTab(def));
+    },
+
+    registerSaveMigrator(def: SaveMigratorDefinition): Disposable {
+      require(EXTENSION_PERMISSION.saveMigrator);
+      registerSaveMigration({
+        id: `plugin:${pluginId}:${def.id}`,
+        fromVersion: def.fromVersion,
+        toVersion: def.toVersion,
+        description: `插件 ${pluginId} 迁移器 ${def.id}`,
+        migrate: (s) => def.migrate(s) as Record<string, unknown>,
+      });
+      const key = `plugin:${pluginId}:${def.id}`;
+      return accept({ dispose: () => unregisterSaveMigration(key) });
+    },
+
+    get storage() {
+      require("storage:namespaced");
+      return createPluginStorage(pluginId);
+    },
+
+    log,
+  };
+}
+
+export { noopDisposable };

@@ -1,0 +1,29 @@
+# 依赖与构建产物
+node_modules/
+dist/
+dist-*/
+*.tsbuildinfo
+
+# 运行时与调试产物
+.env
+.env.*
+*.log
+logs/
+coverage/
+playwright-report/
+test-results/
+.vite/
+
+# 编辑器与系统
+.vscode/*
+!.vscode/extensions.json
+.idea/
+Thumbs.db
+Desktop.ini
+
+# PowerShell 重定向误产物（历史遗留，防再次生成）
+$null
+
+# 本地临时目录
+_work/
+.tmp/

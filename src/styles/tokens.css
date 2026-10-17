@@ -1,0 +1,148 @@
+/* ============================================================
+   lappland Engine 设计令牌（Design Tokens）
+   风格：深空档案室 —— 暗色优先、琥珀金强调、玻璃拟态微光
+   ============================================================ */
+
+:root {
+  color-scheme: dark;
+
+  /* ---- 表面色 ---- */
+  --bg-base: #0e1116;
+  --bg-raised: #151a22;
+  --bg-overlay: #1d242f;
+  --bg-glass: rgba(21, 26, 34, 0.78);
+  --bg-glass-strong: rgba(14, 17, 22, 0.92);
+  --bg-inset: rgba(14, 17, 22, 0.6);
+  --bg-hover: rgba(169, 178, 192, 0.08);
+  --bg-active: rgba(169, 178, 192, 0.14);
+
+  /* ---- 边框 ---- */
+  --border-subtle: rgba(169, 178, 192, 0.14);
+  --border-strong: rgba(169, 178, 192, 0.3);
+  --border-accent: rgba(224, 164, 88, 0.45);
+
+  /* ---- 文本 ---- */
+  --text-primary: #ece8e1;
+  --text-secondary: #a9b2c0;
+  --text-muted: #6d7686;
+  --text-on-accent: #1a1206;
+
+  /* ---- 强调色 ---- */
+  --accent: #e0a458;
+  --accent-strong: #f0b870;
+  --accent-dim: rgba(224, 164, 88, 0.16);
+  --accent-glow: rgba(224, 164, 88, 0.22);
+  --info: #7c9cff;
+  --info-dim: rgba(124, 156, 255, 0.14);
+
+  /* ---- 功能色 ---- */
+  --success: #57be8a;
+  --success-dim: rgba(87, 190, 138, 0.14);
+  --warning: #e5b45c;
+  --warning-dim: rgba(229, 180, 92, 0.14);
+  --danger: #e5645e;
+  --danger-dim: rgba(229, 100, 94, 0.14);
+  --link: #5eb1ef;
+
+  /* ---- 字体 ---- */
+  --font-sans: "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, "Courier New", monospace;
+
+  --text-xs: 0.75rem;    /* 12px */
+  --text-sm: 0.8125rem;  /* 13px */
+  --text-base: 1rem;     /* 16px */
+  --text-lg: 1.0625rem;  /* 17px */
+  --text-xl: 1.25rem;    /* 20px */
+  --text-2xl: 1.5rem;    /* 24px */
+  --text-3xl: 1.875rem;  /* 30px */
+
+  --leading-tight: 1.35;
+  --leading-normal: 1.7;
+  --leading-reading: 1.9;
+
+  /* ---- 间距 ---- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* ---- 圆角 ---- */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-full: 999px;
+
+  /* ---- 阴影与光效 ---- */
+  --shadow-panel: 0 8px 32px rgba(0, 0, 0, 0.45);
+  --shadow-pop: 0 16px 48px rgba(0, 0, 0, 0.6);
+  --glow-accent: 0 0 0 1px rgba(224, 164, 88, 0.35), 0 0 24px rgba(224, 164, 88, 0.12);
+  --glow-danger: 0 0 0 1px rgba(229, 100, 94, 0.4), 0 0 20px rgba(229, 100, 94, 0.15);
+
+  /* ---- 动效 ---- */
+  --transition-fast: 150ms cubic-bezier(0.4, 0, 0.2, 1);
+  --transition-base: 220ms cubic-bezier(0.4, 0, 0.2, 1);
+  --transition-slow: 320ms cubic-bezier(0.4, 0, 0.2, 1);
+
+  /* ---- 布局 ---- */
+  --topbar-h: 56px;
+  --statusbar-h: 34px;
+  --tabbar-h: 60px;
+  --sidebar-w: 300px;
+  --panel-w: 340px;
+  --content-max: 1200px;
+
+  /* ---- 层级 ---- */
+  --z-sticky: 100;
+  --z-drawer: 200;
+  --z-modal: 300;
+  --z-toast: 400;
+}
+
+/* ============================================================
+   浅色主题
+   ============================================================ */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-base: #f4f1ea;
+  --bg-raised: #faf8f3;
+  --bg-overlay: #ffffff;
+  --bg-glass: rgba(250, 248, 243, 0.85);
+  --bg-glass-strong: rgba(244, 241, 234, 0.95);
+  --bg-inset: rgba(14, 17, 22, 0.05);
+  --bg-hover: rgba(14, 17, 22, 0.05);
+  --bg-active: rgba(14, 17, 22, 0.09);
+
+  --border-subtle: rgba(43, 52, 70, 0.16);
+  --border-strong: rgba(43, 52, 70, 0.32);
+  --border-accent: rgba(176, 118, 40, 0.5);
+
+  --text-primary: #22272f;
+  --text-secondary: #4d5566;
+  --text-muted: #7b8494;
+  --text-on-accent: #ffffff;
+
+  --accent: #b0762a;
+  --accent-strong: #c98a35;
+  --accent-dim: rgba(176, 118, 40, 0.12);
+  --accent-glow: rgba(176, 118, 42, 0.18);
+  --info: #3f5fc4;
+  --info-dim: rgba(63, 95, 196, 0.1);
+
+  --success: #2f8f5b;
+  --success-dim: rgba(47, 143, 91, 0.12);
+  --warning: #a97a1e;
+  --warning-dim: rgba(169, 122, 30, 0.12);
+  --danger: #b6453f;
+  --danger-dim: rgba(182, 69, 63, 0.1);
+  --link: #2f6fa8;
+
+  --shadow-panel: 0 8px 24px rgba(43, 52, 70, 0.1);
+  --shadow-pop: 0 16px 48px rgba(43, 52, 70, 0.18);
+  --glow-accent: 0 0 0 1px rgba(176, 118, 40, 0.3), 0 0 16px rgba(176, 118, 40, 0.08);
+}

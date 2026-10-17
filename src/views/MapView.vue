@@ -1,0 +1,144 @@
+<script setup lang="ts">
+import { computed, onMounted } from "vue";
+import { useRoute } from "vue-router";
+import { MapPin, Navigation } from "@lucide/vue";
+import { useGameStore } from "@/app/stores/game";
+
+const route = useRoute();
+const game = useGameStore();
+const worldId = computed(() => route.params.worldId as string);
+
+onMounted(() => game.ensureGame(worldId.value));
+
+const locationRows = computed(() =>
+  (game.world?.locations ?? []).map((loc) => {
+    const runtime = game.locations.find((l) => l.locationId === loc.id);
+    return {
+      loc,
+      discovered: runtime?.discovered ?? loc.discoveredByDefault,
+      visited: runtime?.visitedCount ?? 0,
+      current: game.player?.locationId === loc.id,
+    };
+  }),
+);
+
+const connections = computed(() => game.world?.connections ?? []);
+</script>
+
+<template>
+  <div class="sub-view">
+    <header class="page-header">
+      <h1><MapPin :size="22" /> 世界地图</h1>
+      <p class="hint">地点仅在发现后展示连接；未发现地点仍列出但标注未探索。</p>
+    </header>
+
+    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+
+    <template v-else>
+      <section class="panel">
+        <h2>地点（{{ locationRows.length }}）</h2>
+        <ul class="location-list">
+          <li v-for="row in locationRows" :key="row.loc.id" :class="{ current: row.current, undiscovered: !row.discovered }">
+            <span class="loc-name"><MapPin :size="13" /> {{ row.loc.name }}</span>
+            <span class="chip" v-if="row.current">当前</span>
+            <span class="chip" :class="row.discovered ? 'chip-success' : 'chip-warning'">{{ row.discovered ? "已发现" : "未探索" }}</span>
+            <span class="hint">到访 {{ row.visited }} 次</span>
+          </li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h2><Navigation :size="16" /> 连接（{{ connections.length }}）</h2>
+        <table class="conn-table">
+          <thead><tr><th>从</th><th>到</th><th>耗时(分)</th><th>双向</th></tr></thead>
+          <tbody>
+            <tr v-for="c in connections" :key="c.id">
+              <td>{{ game.world?.locations.find((l) => l.id === c.fromId)?.name ?? c.fromId }}</td>
+              <td>{{ game.world?.locations.find((l) => l.id === c.toId)?.name ?? c.toId }}</td>
+              <td>{{ c.travelMinutes }}</td>
+              <td>{{ c.bidirectional ? "是" : "否" }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.sub-view {
+  max-width: 820px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-5) var(--space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.page-header h1 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-2xl);
+  margin-bottom: var(--space-2);
+}
+
+.panel {
+  padding: var(--space-5);
+}
+
+.panel h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-3);
+}
+
+.location-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.location-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-sm);
+}
+
+.location-list li.current {
+  background: var(--accent-dim);
+  border-radius: var(--radius-sm);
+}
+
+.location-list li.undiscovered {
+  opacity: 0.65;
+}
+
+.loc-name {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 1;
+}
+
+.conn-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.conn-table th,
+.conn-table td {
+  text-align: left;
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+</style>

@@ -1,0 +1,151 @@
+/**
+ * 角色状态：玩家与 NPC 的运行时权威状态。
+ */
+
+import type { EntityId, EventId, Importance, TimelineId, WorldId } from "./common";
+
+export type CharacterKind = "player" | "npc";
+export type ActionState = "idle" | "traveling" | "in_combat" | "incapacitated" | "dead";
+export type KnowledgeKind = "certain" | "belief" | "rumor" | "speculation";
+
+export interface CharacterSkill {
+  skillId: EntityId;
+  level: number;
+  cooldownUntilTurn?: number;
+}
+
+export interface InventorySlot {
+  itemId: EntityId;
+  instanceId?: string;
+  quantity: number;
+  durability?: number;
+}
+
+export interface StatusEffectInstance {
+  effectId: string;
+  sourceEventId: EventId;
+  remainingTurns?: number;
+  magnitude?: number;
+}
+
+export interface RelationshipDimensions {
+  trust: number;
+  hostility: number;
+  respect: number;
+  affection: number;
+}
+
+export interface RelationshipState {
+  dimensions: RelationshipDimensions;
+  /**
+   * 好感度（-100..100）：**独立于 dimensions**，由 AI 对话专用输出字段 `favorDelta` 驱动。
+   * 缺省（旧存档）视为 0。
+   *
+   * 方向：`RelationshipState` 非对称，「NPC 好感度」= `npc.relationships[playerId].favorability`，
+   * 即 **NPC 对玩家的好感**，决定他给玩家多少好处。
+   * 与 `trust` 分工：信任靠「做事」（完成任务大幅涨），好感靠「相处」（对话小幅浮动）。
+   * 档位与奖励倍率定义见 `modules/relations/favorability`。
+   */
+  favorability?: number;
+  updatedAt: number;
+  sourceEventIds: EventId[];
+}
+
+/** NPC 认知记录：知识来源必须可追溯 */
+export interface KnowledgeRecord {
+  factId: string;
+  sourceEventId: EventId;
+  knowledgeKind: KnowledgeKind;
+  learnedAt: number;
+}
+
+export interface NpcScheduleEntry {
+  worldTimeStart: number;
+  locationId: EntityId;
+  activity?: string;
+}
+
+export interface CharacterState {
+  id: EntityId;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  kind: CharacterKind;
+  name: string;
+  description: string;
+  avatar?: string;
+  classId?: EntityId;
+  raceId?: EntityId;
+  level: number;
+  experience: number;
+  /** 基础值（升级分配） */
+  baseAttributes: Record<EntityId, number>;
+  /** 装备加成 */
+  equipmentBonuses: Record<EntityId, number>;
+  /** 临时效果加成 */
+  temporaryBonuses: Record<EntityId, number>;
+  /** 最终属性（attribute-calculator 计算，禁止重复叠加） */
+  finalAttributes: Record<EntityId, number>;
+  hp: number;
+  maxHp: number;
+  mp: number;
+  maxMp: number;
+  stamina: number;
+  maxStamina: number;
+  skills: CharacterSkill[];
+  /** 按 equipSlot 索引 */
+  equipment: Record<string, string | null>;
+  inventory: InventorySlot[];
+  statusEffects: StatusEffectInstance[];
+  currencies: Record<EntityId, number>;
+  factionReputations: Record<EntityId, number>;
+  /** key = 对方角色 ID */
+  relationships: Record<EntityId, RelationshipState>;
+  knowledge: KnowledgeRecord[];
+  locationId: EntityId;
+  actionState: ActionState;
+  alive: boolean;
+  deathInfo?: { cause: string; occurredAt: number; eventId: EventId };
+  schedule?: NpcScheduleEntry[];
+  updatedAt: number;
+}
+
+/** 物品实例（背包/装备/地面掉落共用） */
+export interface ItemInstance {
+  id: string;
+  itemId: EntityId;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  /** 持有者角色 ID，null = 地面上/容器中 */
+  ownerId: EntityId | null;
+  containerId?: EntityId;
+  locationId?: EntityId;
+  quantity: number;
+  durability?: number;
+  /** 来源事件（可追溯） */
+  sourceEventId: EventId;
+  acquiredAt: number;
+  history: Array<{ eventId: EventId; note: string; at: number }>;
+}
+
+/** 地点运行时状态 */
+export interface LocationRuntime {
+  id: EntityId;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  locationId: EntityId;
+  discovered: boolean;
+  visitedCount: number;
+  lastVisitedAt?: number;
+  occurredEventIds: EventId[];
+}
+
+export interface PromiseRecord {
+  id: string;
+  npcId: EntityId;
+  description: string;
+  madeAt: number;
+  dueBy?: number;
+  status: "pending" | "fulfilled" | "broken";
+  sourceEventId: EventId;
+  importance: Importance;
+}

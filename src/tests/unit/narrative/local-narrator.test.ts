@@ -1,0 +1,62 @@
+import { describe, expect, it } from "vitest";
+import { narrateLocally, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
+import { createEmptyState } from "@/modules/engine/game-state";
+import { createPlayerCharacter } from "@/modules/engine/character-factory";
+import { testWorld } from "@/tests/helpers/engine-test-utils";
+import type { GameEvent } from "@/types";
+
+function event(type: string, payload: Record<string, unknown>, seq: number, actorId?: string): GameEvent {
+  return {
+    id: `e${seq}`,
+    timelineId: "main",
+    turnId: "t",
+    seq,
+    type,
+    actorId,
+    targetIds: [],
+    payload,
+    occurredAt: seq,
+    sourceActionId: "a",
+    rulesetVersion: 1,
+    importance: "B",
+  };
+}
+
+function makeState() {
+  const world = testWorld();
+  const state = createEmptyState(world, "main");
+  const player = createPlayerCharacter(world, { name: "旅者", startLocationId: world.locations[0].id });
+  player.timelineId = "main";
+  state.characters.set(player.id, player);
+  return { world, state, player };
+}
+
+describe("本地叙事生成器", () => {
+  it("移动事件生成包含目标地点的叙述", () => {
+    const { world, state, player } = makeState();
+    const dest = world.locations[1].id;
+    const narration = narrateLocally(
+      [event("PLAYER_MOVED", { fromLocationId: world.locations[0].id, toLocationId: dest }, 2, player.id)],
+      state,
+    );
+    expect(narration.narration).toContain(world.locations[1].name);
+    expect(narration.sceneTitle).toBe(world.locations[1].name);
+  });
+
+  it("对话事件产生对话条目", () => {
+    const { state, player } = makeState();
+    const npcId = "npc-1";
+    const narration = narrateLocally([event("CHARACTER_TALKED", { characterId: npcId, topic: "失踪的渔民" }, 3, player.id)], state);
+    expect(narration.dialogue.length).toBe(1);
+    expect(narration.dialogue[0].text).toContain("失踪的渔民");
+  });
+
+  it("无事件时回退到默认叙述；buildNarrativeEntry 带 seq 与事件引用", () => {
+    const { state, player } = makeState();
+    expect(narrateLocally([], state).narration).toBeTruthy();
+    const entry = buildNarrativeEntry("w", "main", "turn-1", [event("GOLD_CHANGED", { currencyId: "gold", delta: -10 }, 5, player.id)], state);
+    expect(entry.seq).toBe(5);
+    expect(entry.eventIds).toEqual(["e5"]);
+    expect(entry.narration).toContain("10");
+  });
+});

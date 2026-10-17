@@ -1,0 +1,267 @@
+/**
+ * 阶段 6 验收：快照、回档、分支、完整性、导出导入。
+ */
+
+import { describe, expect, it, beforeEach } from "vitest";
+import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { createNpcCharacter } from "@/modules/engine/character-factory";
+import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { eventsRepository } from "@/db/repositories/events-repository";
+import { memoriesRepository } from "@/db/repositories/memories-repository";
+import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { memoryService } from "@/modules/memory/memory-service";
+import {
+  attachSnapshotPolicy,
+  checkTimelineIntegrity,
+  createBranch,
+  exportSaveJson,
+  importSaveFile,
+  listSnapshots,
+  repairTimeline,
+  rollbackTimeline,
+  saveService,
+  validateSaveFile,
+} from "@/modules/save";
+import type { WorldDefinition } from "@/types";
+import type { AiConfig } from "@/types/ai";
+
+let world: WorldDefinition;
+let runtime: GameRuntime;
+let playerId: string;
+let worldId: string;
+let timelineId: string;
+const gold = () => world.currencies[0].id;
+
+async function setup(turns = 0): Promise<void> {
+  await resetDatabase();
+  world = testWorld();
+  await worldsRepository.put(world);
+  runtime = await GameRuntime.startNewGame(world, {
+    name: "旅行者",
+    startLocationId: world.locations[0].id,
+    startingGold: 100,
+  });
+  playerId = runtime.getPlayer()!.id;
+  worldId = world.id;
+  timelineId = runtime.timelineId;
+  for (let i = 0; i < turns; i++) {
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+  }
+}
+
+describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", () => {
+  beforeEach(async () => {
+    await setup(0);
+  });
+
+  it("快照策略：每 25 回合周期性快照 + 手动快照", async () => {
+    await setup(24);
+    attachSnapshotPolicy(runtime);
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }); // 第 25 回合
+    const snaps = await listSnapshots(timelineId);
+    expect(snaps.some((s) => s.trigger === "periodic")).toBe(true);
+    expect(snaps[0].seq).toBe(runtime.getState().lastEventSeq);
+
+    // 手动快照
+    const manual = await saveService.createManualSnapshot(worldId, timelineId);
+    expect(manual?.trigger).toBe("manual");
+  });
+
+  it("损坏快照被加载时跳过（回退到事件回放）", async () => {
+    await setup(3);
+    const snapshot = await saveService.createManualSnapshot(worldId, timelineId);
+    expect(snapshot).not.toBeNull();
+    // 篡改快照摘要
+    await snapshotsRepository.put({ ...snapshot!, checksum: "corrupted" });
+    const reloaded = await GameRuntime.load(worldId, timelineId);
+    expect(reloaded).not.toBeNull();
+    expect(reloaded!.getState().turnCount).toBe(3);
+  });
+
+  it("回档：状态与 NPC 认知恢复到目标 seq，其后事件被删除", async () => {
+    await setup(1); // turn 1
+    const npc = createNpcCharacter(world, timelineId, { name: "知情者", locationId: world.locations[0].id });
+    npc.knowledge = [{ factId: "secret_fact", sourceEventId: "evt-placeholder", knowledgeKind: "certain", learnedAt: 0 }];
+    await runtime.spawnCharacter(npc); // 系统行动，不计回合
+    const targetSeq = runtime.getState().lastEventSeq;
+    const turnAtTarget = runtime.getState().turnCount;
+    const locationAtTarget = runtime.getPlayer()!.locationId;
+
+    // 继续：移动 + 休息
+    await runtime.submit({ type: "move", actorId: playerId, parameters: { toLocationId: world.locations[1].id } });
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 2 } });
+    expect(runtime.getPlayer()!.locationId).toBe(world.locations[1].id);
+
+    const result = await rollbackTimeline(worldId, timelineId, targetSeq);
+    expect(result.removedEvents).toBeGreaterThan(0);
+    expect(result.restoredSeq).toBe(targetSeq);
+
+    const reloaded = (await GameRuntime.load(worldId, timelineId))!;
+    expect(reloaded.getState().lastEventSeq).toBe(targetSeq);
+    expect(reloaded.getState().turnCount).toBe(turnAtTarget);
+    expect(reloaded.getPlayer()!.locationId).toBe(locationAtTarget);
+    const restoredNpc = reloaded.getState().characters.get(npc.id)!;
+    expect(restoredNpc).toBeTruthy();
+    expect(restoredNpc.knowledge.some((k) => k.factId === "secret_fact")).toBe(true);
+  });
+
+  it("回档：引用被删事件的记忆被移除，保留记忆的来源事件均存在", async () => {
+    await setup(0);
+    memoryService.index.clear();
+    await memoryService.load(worldId, timelineId);
+    runtime.onAfterCommit(async (events) => {
+      await memoryService.onEventsCommitted(worldId, timelineId, events);
+    });
+    const seqBeforeItem = runtime.getState().lastEventSeq; // 玩家 spawn 之后
+    const potion = world.items.find((i) => i.name === "治疗药水")!;
+    await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId: potion.id, quantity: 1 } });
+    expect(memoryService.allMemories().length).toBeGreaterThan(0);
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+
+    await rollbackTimeline(worldId, timelineId, seqBeforeItem);
+    const remaining = await memoriesRepository.byTimeline(timelineId);
+    expect(remaining.length).toBe(0);
+
+    // 回档后运行时与记忆索引均已被重建：重新加载并重新挂载记忆抽取
+    runtime = (await GameRuntime.load(worldId, timelineId))!;
+    memoryService.index.clear();
+    await memoryService.load(worldId, timelineId);
+    runtime.onAfterCommit(async (events) => {
+      await memoryService.onEventsCommitted(worldId, timelineId, events);
+    });
+    // 再制造一条记忆并确认保留来源有效
+    await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId: potion.id, quantity: 1 } });
+    const after = await memoriesRepository.byTimeline(timelineId);
+    expect(after.length).toBeGreaterThan(0);
+    const eventIds = new Set((await eventsRepository.byTimeline(timelineId)).map((e) => e.id));
+    for (const memory of after) {
+      for (const eventId of memory.sourceEventIds) expect(eventIds.has(eventId)).toBe(true);
+    }
+  });
+
+  it("分支：互不污染、不泄漏未来事件", async () => {
+    await setup(3);
+    const parentBefore = await eventsRepository.byTimeline(timelineId);
+    const maxSeq = parentBefore.reduce((max, e) => Math.max(max, e.seq), 0);
+    const branchSeq = Math.max(1, Math.floor(maxSeq / 2));
+
+    const branch = await createBranch(worldId, timelineId, branchSeq, { label: "分支 A" });
+    expect(branch.parentTimelineId).toBe(timelineId);
+    expect(branch.branchFromSeq).toBe(branchSeq);
+
+    const branchEvents = await eventsRepository.byTimeline(branch.id);
+    expect(branchEvents.every((e) => e.seq <= branchSeq)).toBe(true);
+    expect(branchEvents.length).toBe(parentBefore.filter((e) => e.seq <= branchSeq).length);
+    // 事件 ID 全新，不共享未来事件
+    const parentIds = new Set(parentBefore.map((e) => e.id));
+    expect(branchEvents.every((e) => !parentIds.has(e.id))).toBe(true);
+
+    // 父时间线不受影响
+    const parentAfter = await eventsRepository.byTimeline(timelineId);
+    expect(parentAfter.map((e) => e.id).sort()).toEqual(parentBefore.map((e) => e.id).sort());
+
+    // 在分支上继续行动：只写入分支
+    const branchRuntime = (await GameRuntime.load(worldId, branch.id))!;
+    expect(branchRuntime).not.toBeNull();
+    await branchRuntime.submit({ type: "rest", actorId: branchRuntime.getPlayer()!.id, parameters: { hours: 1 } });
+    const branchEvents2 = await eventsRepository.byTimeline(branch.id);
+    expect(branchEvents2.some((e) => e.seq === branchSeq + 1)).toBe(true);
+    const parentFinal = await eventsRepository.byTimeline(timelineId);
+    expect(parentFinal.length).toBe(parentBefore.length);
+  });
+
+  it("导出不含 API 密钥；八步校验；篡改被拒；导入为新副本且状态一致", async () => {
+    await setup(2);
+    memoryService.index.clear();
+    await memoryService.load(worldId, timelineId);
+    runtime.onAfterCommit(async (events) => {
+      await memoryService.onEventsCommitted(worldId, timelineId, events);
+    });
+    const potion = world.items.find((i) => i.name === "治疗药水")!;
+    await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId: potion.id, quantity: 1 } });
+
+    const aiConfig: AiConfig = {
+      id: "ai-1",
+      providerName: "openai",
+      apiBaseUrl: "https://example.com",
+      apiKey: "sk-SECRET-LEAK-123",
+      apiKeyStorage: "local",
+      modelName: "gpt-x",
+      requestTimeoutMs: 1000,
+      maxOutputTokens: 100,
+      temperature: 0.7,
+      topP: 1,
+      streaming: false,
+      jsonMode: true,
+      customHeaders: {},
+      extraParams: {},
+      modelProfile: {
+        id: "m1",
+        providerId: "openai",
+        modelName: "gpt-x",
+        supportsJsonMode: true,
+        supportsPromptCaching: "unknown",
+        supportsStreaming: false,
+        currency: "USD",
+      },
+      cacheConfig: { supportsCaching: "unknown" },
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    await aiConfigsRepository.put(aiConfig);
+
+    const json = await exportSaveJson(worldId, timelineId);
+    expect(json.includes("sk-SECRET-LEAK-123")).toBe(false);
+    expect(json.includes("aiConfigs")).toBe(false);
+
+    const validation = await validateSaveFile(json);
+    expect(validation.validation.ok).toBe(true);
+    expect(validation.validation.preview?.eventCount).toBeGreaterThan(0);
+
+    // 篡改 → 校验失败
+    const tampered = JSON.parse(json) as Record<string, unknown>;
+    (tampered.gameState as Record<string, unknown>).turnCount = 999;
+    const bad = await validateSaveFile(tampered);
+    expect(bad.validation.ok).toBe(false);
+
+    // 损坏文件被拒且不影响现有存档
+    await expect(importSaveFile('{ "formatVersion": 1, "world": {} }')).rejects.toThrow();
+    expect(await GameRuntime.load(worldId, timelineId)).not.toBeNull();
+
+    // 导入（世界 ID 冲突 → 副本）
+    const before = runtime.getState();
+    const imported = await importSaveFile(json);
+    expect(imported.renamed).toBe(true);
+    expect(imported.worldId).not.toBe(worldId);
+
+    const importedRuntime = (await GameRuntime.load(imported.worldId, imported.timelineId))!;
+    expect(importedRuntime.getState().turnCount).toBe(before.turnCount);
+    expect(importedRuntime.getPlayer()!.locationId).toBe(runtime.getPlayer()!.locationId);
+    expect(importedRuntime.getPlayer()!.currencies[gold()]).toBe(runtime.getPlayer()!.currencies[gold()]);
+    const importedMemories = await memoriesRepository.byTimeline(imported.timelineId);
+    expect(importedMemories.length).toBeGreaterThan(0);
+  });
+
+  it("完整性校验与修复：seq 断裂被定位并截断到连续前缀", async () => {
+    await setup(3);
+    const report = await checkTimelineIntegrity(worldId, timelineId);
+    expect(report.ok).toBe(true);
+
+    const events = await eventsRepository.byTimeline(timelineId);
+    const victim = events.find((e) => e.seq === 2)!;
+    await eventsRepository.delete(victim.id);
+
+    const broken = await checkTimelineIntegrity(worldId, timelineId);
+    expect(broken.ok).toBe(false);
+    expect(broken.problems.some((p) => p.code === "seq_gap")).toBe(true);
+
+    const repaired = await repairTimeline(worldId, timelineId);
+    expect(repaired.ok).toBe(true);
+    expect(repaired.repaired!.removedEvents).toBeGreaterThan(0);
+
+    const after = await eventsRepository.byTimeline(timelineId);
+    expect(after.map((e) => e.seq).sort((a, b) => a - b)).toEqual([1]);
+  });
+});

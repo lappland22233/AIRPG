@@ -1,0 +1,84 @@
+# 测试与性能记录
+
+> 本文记录测试方法、覆盖范围与实测性能结果。阈值宽松以避免 CI 抖动。
+
+## 运行方式
+
+```bash
+npm run typecheck      # vue-tsc strict
+npm run test           # vitest run（单元 + 集成 + 性能）
+npm run build          # 类型检查 + Vite 生产构建
+npx playwright test    # E2E（需先 npx playwright install chromium）
+```
+
+沙箱提示：node/npm 的 stdout 可能被过滤，可用 `npm run test > report.txt 2>&1` 后读文件判断。
+
+## 测试分层
+
+| 层 | 位置 | 说明 |
+| --- | --- | --- |
+| 单元 | `src/tests/unit/**` | 纯逻辑：公式、属性、Schema、记忆、叙事（含本地叙事器）、缓存、AI 输出校验、存档格式迁移、插件 manifest/权限 |
+| 集成 | `src/tests/integration/**` | 事件溯源完整冒险、存档系统（快照/回档/分支/导入导出/完整性）、插件子系统、导出密钥扫描 |
+| 性能 | `src/tests/performance/**` | 长历史检索与状态提交 P95 |
+| E2E | `tests/e2e/**` | Playwright：世界持久化、AI 配置流程、游戏三栏界面与子页面（离线本地叙事） |
+
+## E2E 清单（4）
+
+1. `ai-settings.spec.ts` — AI 配置新建 → 保存 → 列表显示。
+2. `world-persistence.spec.ts` — 模板创建 → 编辑保存 → 刷新恢复；导出 JSON → 删除 → 导入恢复。
+3. `game-flow.spec.ts` — 进入冒险（三栏界面）→ 休息产生本地叙事 → 子页面导航 → 返回冒险 → 刷新后叙事与状态恢复。
+4. `guidance.spec.ts` — 新游戏第一屏同时呈现开场旁白 / 当前目标卡 / 推荐行动 / 教程卡 / 顶栏目标 chip；点推荐行动推进教程步骤；跳过教程后刷新仍不出现；任务面板主线置顶、当前阶段高亮、进度条可见。
+
+## 阶段 6 性能实测（2026-10-14）
+
+测量环境：Windows 11 + Node.js v24（vitest，`environment: node`），IndexedDB 使用 `fake-indexeddb` 内存实现。
+
+| 指标 | 方法 | 阈值 | 实测 |
+| --- | --- | --- | --- |
+| 长历史检索 P95 | 5000 回合合成历史（`generateSyntheticHistory`）抽取记忆入 `MemoryIndex`，200 次 `retrieve`（topK=12） | < 200ms | 记忆 157 条，P50 = 0.02–0.03ms，**P95 = 0.05–0.08ms** |
+| 状态提交 P95 | 真实 `GameRuntime`（灰鸦港世界）连续提交 30 个 `rest` 行动，含 IndexedDB 写入 | < 100ms | P50 = 0.87–1.68ms，**P95 = 1.84–2.53ms** |
+
+说明：
+- 合成历史中的普通事件多为 C 级（`CHARACTER_TALKED`），仅 S/A 级产生结构化记忆，因此 5000 回合对应 157 条记忆，属预期。
+- 状态提交在 `fake-indexeddb`（内存）下测量，真实浏览器磁盘写入会更高；阈值仍留有充足冗余。
+- 检索测试断言命中数 ≤ topK，验证候选集有界。
+
+## 阶段 6 覆盖要点（对应验收）
+
+- 回档后状态与 NPC 认知一致（含被回档保留的 NPC 知识）。
+- 回档移除引用被删事件的记忆，保留记忆来源事件均存在。
+- 分支事件日志只含 ≤ 分支点事件、事件 ID 全新、父时间线不受影响、分支新事件不写入父时间线。
+- 导出不含 API 密钥（`aiConfigs` 从不进入 SaveFile）；八步校验；篡改校验摘要被拒；损坏文件被拒且不影响现有存档。
+- 导入 ID 冲突时重命名为副本，且重建状态与导出时一致。
+- 完整性诊断定位 seq 断裂；修复截断到最后一个连续前缀。
+- 损坏快照在加载时被跳过，回退到事件回放。
+
+## 阶段 7（插件子系统）覆盖要点
+
+- manifest 解析/校验与 semver 范围、引擎兼容性；未知权限/扩展点被拒。
+- 未授权调用抛 `PluginPermissionError`；授权后注册，`dispose` 干净回滚。
+- 生命周期：安装→启用（扩展点生效）→停用（回滚）→卸载（数据删除）。
+- 示例插件「炼金扩展包」新行动类型走统一管道，产出核心事件 + `PLUGIN:ELIXIR_BREWED`，归约器写入角色状态效果；刷新后事件溯源恢复。
+- 敏感权限未授权时 setup 失败并标记 error；插件归约器抛异常被隔离，不影响游戏状态。
+- 插件数据随存档导出/导入；缺插件数据保留并警告。
+
+## 阶段 10（目标指示 / 新手教程 / 周任务）覆盖要点
+
+- **目标推导**（`unit/guidance/goal-guidance.test.ts`）：主线优先于周任务与支线、`hidden` 永不进入指引、当前阶段第一个未完成目标、阶段全完成回退任务级目标、全完成 `wrap_up`、无任务 `explore`、结局 `ending` 终态、顶栏摘要 20 字截断、`questStageObjectives` 对扁平 objectives 表的阶段对齐、`matchTutorialCompletion` 四分支（含 `manual` 恒 false）。
+- **推荐行动**（`unit/guidance/action-suggester.test.ts`）：`reach` 相邻单条 / 不相邻两段式前置路径、`talk` 在场与不在场、`kill` 伏击链、`collect` 不足的两种兜底、`custom`→`investigate`、无任务时兜底非空、去重、上限 5 条与优先级排序、`pathToward` 双向与单向边。
+- **教程**（`unit/guidance/tutorial-store.test.ts`）：事件映射推进、同批事件批量推进、`manual` 只能手动完成、`skip` 后不再显示（含重新 load）、跨会话保持进度、步骤表变短视为全部完成、老存档（`turnCount > 0`）自动视为已跳过、localStorage 内容损坏降级不抛错、`reset` 清进度、`objectiveCompleted` 按任务状态判定。
+- **回归（本阶段实测抓到的静默失败）**：`accept_quest` 推荐行动曾把**任务 id** 放进 `targetIds`，被 `action-validator` 第 4 步（只接受角色/地点 id）以 `target_not_found` 静默拒绝——「接受任务」按钮点了没反应、教程永远停在第 1 步。已修（任务 id 改走 `parameters.questId`）并加两条回归断言：所有推荐行动的 `targetIds` 只含角色/地点 id；`id` 唯一性不依赖 `targetIds`。
+- **周任务**（`unit/engine/weekly-*.test.ts` + `integration/weekly-quests.test.ts`）：FNV-1a 稳定向量、`weekIndexAt` 边界（epoch 当刻 / 恰好周界 / 可配周期 / 负值钳制）、**同 world + 同 weekIndex 两次生成深相等**（确定性）、池小于抽取数时裁剪不重复、派生兜底目标指向真实实体、奖励公式、`enabled:false` 恒空、归约器三事件、到期作废落 `abandoned` 且**不产出 `QUEST_FAILED`**、周任务不被 `checkQuestTimeouts` 误伤、老存档缺新字段兼容。
+- **结局**（`unit/engine/ending-engine-weekly.test.ts`）：`first_match` 与旧行为逐位一致（用旧算法做 oracle 比对）、`influence_weighted` 加权与同分声明顺序、全零分退化、`questCount`/`questObjectivesCompleted`/`weeklyStreak` 各分支、`currentEndingId` 幂等。
+- **AI 提议落地**（`unit/engine/proposal-*.test.ts` + `integration/ai-proposal-landing.test.ts`）：`submitProposals` 落地后 **`turnCount` 不变**、幂等键重复提交 no-op、schema/归约失败整批拒绝且状态与 `lastEventSeq` 不变、`deriveAll` 不收敛整批拒绝、`load()` 重建快照与落地后状态**全等**、失败隔离（玩家回合与叙事条目不受影响）、confirm 流转（确认落地 / 重复确认幂等 / 下一回合标 stale）、`transaction.commit` 合并写入不丢 `lastSnapshotId`。
+
+## 阶段 8/9（UI 与交付）覆盖要点
+
+- 本地叙事器：移动/对话/任务/战斗/时间等事件生成可读叙述与对话（单元）。
+- E2E：三栏游戏界面可玩（休息 → 叙事），子页面导航与顶部返回入口，刷新后叙事持久化。
+- 导出密钥扫描：埋入 API Key 与 `Authorization: Bearer` 头后，导出 JSON 不含密钥、认证头或 `aiConfigs` 区块。
+
+## 当前规模（2026-10-15）
+
+- `npm run typecheck` 通过；`npm run test` **328 通过**（41 个测试文件）；`npm run build` 通过；Playwright E2E **7 通过**（4 个 spec）。
+

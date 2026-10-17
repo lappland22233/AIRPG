@@ -1,0 +1,412 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } from "@lucide/vue";
+import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
+import { useToast } from "@/app/composables/useToast";
+import type { AiConfig } from "@/types";
+
+const store = useAiConfigStore();
+const { showError, showSuccess } = useToast();
+
+const editing = ref<AiConfig | null>(null);
+const keyInput = ref("");
+const showKey = ref(false);
+const storeLocally = ref(false);
+const testing = ref(false);
+const testResult = ref<ConnectionTestResult | null>(null);
+const pendingDelete = ref<AiConfig | null>(null);
+
+const configs = computed(() => store.configs);
+
+onMounted(() => {
+  void store.loadConfigs();
+});
+
+function startNew(): void {
+  editing.value = store.createDraft();
+  keyInput.value = "";
+  storeLocally.value = false;
+  testResult.value = null;
+}
+
+function startEdit(config: AiConfig): void {
+  editing.value = JSON.parse(JSON.stringify(config)) as AiConfig;
+  keyInput.value = "";
+  storeLocally.value = config.apiKeyStorage === "local";
+  testResult.value = null;
+}
+
+function cancelEdit(): void {
+  editing.value = null;
+  keyInput.value = "";
+}
+
+async function save(): Promise<void> {
+  if (!editing.value) return;
+  try {
+    await store.saveConfig(editing.value, keyInput.value || undefined, storeLocally.value);
+    showSuccess("AI 配置已保存");
+    editing.value = null;
+    keyInput.value = "";
+  } catch (e) {
+    showError(`保存失败：${(e as Error).message}`);
+  }
+}
+
+async function runTest(): Promise<void> {
+  if (!editing.value) return;
+  testing.value = true;
+  testResult.value = null;
+  try {
+    testResult.value = await store.testConnection(editing.value, keyInput.value || undefined);
+  } finally {
+    testing.value = false;
+  }
+}
+
+async function confirmDelete(): Promise<void> {
+  const config = pendingDelete.value;
+  pendingDelete.value = null;
+  if (!config) return;
+  try {
+    await store.deleteConfig(config.id);
+    showSuccess("配置已删除");
+  } catch (e) {
+    showError((e as Error).message);
+  }
+}
+</script>
+
+<template>
+  <div class="ai-settings">
+    <header class="page-header">
+      <h1>AI 服务与模型配置</h1>
+      <p class="hint">兼容 OpenAI 风格 Chat Completions API。可配置多个服务商并随时切换；切换模型不会改变游戏状态、历史记忆与规则。</p>
+    </header>
+
+    <section class="panel security-note">
+      <h2><ShieldAlert :size="18" /> 密钥安全</h2>
+      <ul>
+        <li>浏览器内的 API Key <strong>无法对使用者本人保密</strong>，请勿在共享设备上保存。</li>
+        <li>密钥默认仅保存在当前会话内存中（刷新页面即失效）；只有勾选"本地保存"才会写入浏览器本地存储。</li>
+        <li>密钥不会写入源码、日志或导出的存档文件；供应商错误信息会脱敏。</li>
+        <li>部分服务商限制浏览器跨域（CORS）调用，连接测试会明确提示。</li>
+      </ul>
+    </section>
+
+    <section class="panel config-list">
+      <div class="list-header">
+        <h2>已保存的配置</h2>
+        <button class="btn btn-primary btn-sm" @click="startNew"><Plus :size="14" /> 新建配置</button>
+      </div>
+      <div v-if="configs.length === 0" class="hint">尚无配置。点击"新建配置"添加第一个服务商。</div>
+      <table v-else class="config-table">
+        <thead>
+          <tr><th>服务商</th><th>模型</th><th>接口地址</th><th>密钥</th><th>流式</th><th></th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="config in configs" :key="config.id">
+            <td>{{ config.providerName }}</td>
+            <td><code>{{ config.modelName }}</code></td>
+            <td class="url-cell">{{ config.apiBaseUrl }}</td>
+            <td>{{ store.keyDisplay(config) }}</td>
+            <td>{{ config.streaming ? "是" : "否" }}</td>
+            <td class="actions">
+              <button class="btn btn-sm" @click="startEdit(config)">编辑</button>
+              <button class="btn btn-sm btn-icon btn-danger" title="删除" @click="pendingDelete = config">
+                <Trash2 :size="14" />
+              </button>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section v-if="editing" class="panel editor">
+      <h2>{{ configs.some((c) => c.id === editing!.id) ? "编辑配置" : "新建配置" }}</h2>
+
+      <div class="form-grid">
+        <div class="field">
+          <label class="label" for="cfg-provider">服务商名称（适配器 ID）</label>
+          <input id="cfg-provider" v-model="editing.providerName" class="input" type="text" placeholder="openai-compatible" />
+          <p class="hint">默认 openai-compatible；其他接口形态需注册适配器（阶段 7 插件）。</p>
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-model">模型名称</label>
+          <input id="cfg-model" v-model="editing.modelName" class="input" type="text" placeholder="gpt-4o-mini" />
+        </div>
+        <div class="field field-wide">
+          <label class="label" for="cfg-base">API Base URL</label>
+          <input id="cfg-base" v-model="editing.apiBaseUrl" class="input" type="url" placeholder="https://api.openai.com/v1" />
+          <p class="hint warning-text">自定义 Base URL 存在风险：请求（含密钥）将发送至该地址，请确认服务商可信。</p>
+        </div>
+        <div class="field field-wide">
+          <label class="label" for="cfg-key"><Key :size="13" /> API Key</label>
+          <div class="key-row">
+            <input id="cfg-key" v-model="keyInput" class="input" :type="showKey ? 'text' : 'password'" placeholder="留空则不更改已保存的密钥" autocomplete="off" />
+            <button class="btn btn-icon" :aria-label="showKey ? '隐藏密钥' : '显示密钥'" @click="showKey = !showKey">
+              <Eye v-if="!showKey" :size="16" /><EyeOff v-else :size="16" />
+            </button>
+          </div>
+          <label class="check"><input v-model="storeLocally" type="checkbox" /> 本地保存（写入浏览器存储；不推荐共享设备使用）</label>
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-timeout">请求超时（毫秒）</label>
+          <input id="cfg-timeout" v-model.number="editing.requestTimeoutMs" class="input" type="number" min="1000" step="1000" />
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-maxout">最大输出 Token</label>
+          <input id="cfg-maxout" v-model.number="editing.maxOutputTokens" class="input" type="number" min="100" step="100" />
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-temp">Temperature（{{ editing.temperature }}）</label>
+          <input id="cfg-temp" v-model.number="editing.temperature" type="range" min="0" max="2" step="0.05" />
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-topp">Top P（{{ editing.topP }}）</label>
+          <input id="cfg-topp" v-model.number="editing.topP" type="range" min="0" max="1" step="0.05" />
+        </div>
+        <div class="field checks">
+          <label class="check"><input v-model="editing.streaming" type="checkbox" /> 流式输出</label>
+          <label class="check"><input v-model="editing.jsonMode" type="checkbox" /> JSON 输出模式</label>
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-ctx">上下文窗口（可选）</label>
+          <input id="cfg-ctx" v-model.number="editing.modelProfile.contextWindow" class="input" type="number" min="1000" step="1000" placeholder="未知" />
+        </div>
+        <div class="field">
+          <label class="label" for="cfg-cache">Prompt 缓存能力</label>
+          <select id="cfg-cache" v-model="editing.cacheConfig.supportsCaching" class="select">
+            <option value="unknown">未知</option>
+            <option value="true">支持</option>
+            <option value="false">不支持</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="editor-actions">
+        <button class="btn" :disabled="testing" @click="runTest">
+          {{ testing ? "测试中…" : "测试连接" }}
+        </button>
+        <div class="spacer"></div>
+        <button class="btn" @click="cancelEdit">取消</button>
+        <button class="btn btn-primary" @click="save">保存配置</button>
+      </div>
+
+      <div v-if="testResult" class="test-result" :class="testResult.ok ? 'ok' : 'fail'">
+        <CheckCircle2 v-if="testResult.ok" :size="16" />
+        <XCircle v-else :size="16" />
+        <span>{{ testResult.message }}（{{ testResult.latencyMs }}ms）</span>
+      </div>
+    </section>
+
+    <transition name="fade">
+      <div v-if="pendingDelete" class="modal-mask" @click.self="pendingDelete = null">
+        <div class="modal panel" role="dialog" aria-modal="true">
+          <h3>删除配置</h3>
+          <p>确定删除服务商配置「{{ pendingDelete.providerName }} / {{ pendingDelete.modelName }}」？本地保存的密钥也会一并清除。</p>
+          <div class="modal-actions">
+            <button class="btn" @click="pendingDelete = null">取消</button>
+            <button class="btn btn-danger" @click="confirmDelete">确认删除</button>
+          </div>
+        </div>
+      </div>
+    </transition>
+  </div>
+</template>
+
+<style scoped>
+.ai-settings {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: var(--space-6) var(--space-5) var(--space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.page-header h1 {
+  font-size: var(--text-2xl);
+  margin-bottom: var(--space-2);
+}
+
+.security-note {
+  padding: var(--space-5);
+  border-color: rgba(229, 180, 92, 0.35);
+}
+
+.security-note h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-lg);
+  color: var(--warning);
+  margin-bottom: var(--space-3);
+}
+
+.security-note ul {
+  margin: 0;
+  padding-left: var(--space-5);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.config-list,
+.editor {
+  padding: var(--space-5);
+}
+
+.list-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-4);
+}
+
+.list-header h2,
+.editor h2 {
+  font-size: var(--text-lg);
+}
+
+.config-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.config-table th {
+  text-align: left;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.config-table td {
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.config-table code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--accent);
+}
+
+.url-cell {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-4);
+}
+
+.field-wide {
+  grid-column: 1 / -1;
+}
+
+.checks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  justify-content: center;
+}
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.key-row {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.warning-text {
+  color: var(--warning);
+}
+
+.editor-actions {
+  display: flex;
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+  align-items: center;
+}
+
+.spacer {
+  flex: 1;
+}
+
+.test-result {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.test-result.ok {
+  color: var(--success);
+  background: var(--success-dim);
+}
+
+.test-result.fail {
+  color: var(--danger);
+  background: var(--danger-dim);
+}
+
+.modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  background: rgba(0, 0, 0, 0.6);
+  display: grid;
+  place-items: center;
+  padding: var(--space-4);
+}
+
+.modal {
+  max-width: 440px;
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.modal p {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  margin: 0;
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

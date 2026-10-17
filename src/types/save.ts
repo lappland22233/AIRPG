@@ -1,0 +1,216 @@
+/**
+ * 存档系统：时间线、快照、序列化状态、存档槽、导出格式、叙事历史。
+ */
+
+import type { ActionId, EntityId, EventId, QualityScore, TimelineId, TurnId, WorldId } from "./common";
+
+export type { WorldId, TimelineId };
+import type { CharacterState, ItemInstance, LocationRuntime, PromiseRecord } from "./character";
+import type { GameEvent, ProposedEvent } from "./events";
+import type { EventPermissionTier } from "./ai";
+import type { MemoryRecord, SummaryRecord } from "./memory";
+import type { QuestState } from "./quests";
+import type { WorldDefinition } from "./world";
+
+export interface TimelineMeta {
+  id: TimelineId;
+  worldId: WorldId;
+  parentTimelineId?: TimelineId;
+  /** 从父时间线哪个 seq 分叉 */
+  branchFromSeq?: number;
+  branchReason?: "rollback" | "manual" | "import";
+  createdAt: number;
+  label?: string;
+}
+
+/** 权威状态全量序列化（快照内容） */
+export interface SerializedGameState {
+  characters: CharacterState[];
+  quests: QuestState[];
+  items: ItemInstance[];
+  locations: LocationRuntime[];
+  worldTime: number;
+  turnCount: number;
+  lastEventSeq: number;
+  rulesetVersion: number;
+  factionRelations: Record<EntityId, number>;
+  promises: PromiseRecord[];
+  /** 已触发的结局（ENDING_TRIGGERED 事件归约结果） */
+  currentEndingId?: EntityId;
+  /** 最近一次刷新周任务的周序号（幂等标记；缺省 = 尚未刷新） */
+  weeklyWeekIndex?: number;
+}
+
+export interface Snapshot {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  seq: number;
+  turnCount: number;
+  rulesetVersion: number;
+  memoryIndexVersion: number;
+  state: SerializedGameState;
+  /** SHA-256（Web Crypto） */
+  checksum: string;
+  createdAt: number;
+  trigger: "periodic" | "quest_major" | "character_death" | "ruleset_change" | "faction_change" | "manual";
+}
+
+export interface SaveSlot {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  slotType: "auto" | "manual";
+  name: string;
+  turnCount: number;
+  currentLocationId?: EntityId;
+  currentQuestIds: EntityId[];
+  lastPlayedAt: number;
+  createdAt: number;
+  sizeBytes?: number;
+  integrity: "ok" | "suspect" | "corrupt";
+  lastCheckedAt?: number;
+}
+
+/** 游戏状态头信息（gameStates 仓库记录，指向快照与最后事件） */
+export interface GameStateHead {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  turnCount: number;
+  lastEventSeq: number;
+  lastSnapshotId?: string;
+  worldTime: number;
+  rulesetVersion: number;
+  memoryIndexVersion: number;
+  /** 回合管道状态机（刷新恢复用） */
+  pendingTurn?: {
+    turnId: TurnId;
+    actionId: string;
+    stage: "awaiting_ai" | "ai_returned" | "validated" | "committing" | "committed" | "narrated";
+    aiResponseRaw?: string;
+  };
+  updatedAt: number;
+}
+
+export interface NarrativeEntry {
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  turnId: TurnId;
+  seq: number;
+  sceneTitle?: string;
+  narration: string;
+  dialogue: Array<{ characterId: EntityId; text: string; emotion?: string }>;
+  eventIds: EventId[];
+  qualityScore?: QualityScore;
+  createdAt: number;
+  /** AI 建议的下一步选项（仅 UI 建议，不是已发生事实；最多 4 条，随条目持久化以便刷新后带回） */
+  suggestedChoices?: Array<{
+    id: string;
+    text: string;
+    actionType: string;
+    parameters: Record<string, unknown>;
+    targetIds: EntityId[];
+  }>;
+}
+
+/** AI 提议事件记录（confirm 级：待玩家确认后才落地；auto/conditional 直接落地不入库） */
+export interface AiProposalRecord {
+  /** 去重键：`prop-${turnId}-${index}-${hash8}` */
+  id: string;
+  worldId: WorldId;
+  timelineId: TimelineId;
+  /** 来源玩家回合 */
+  turnId: TurnId;
+  /** 该回合自动批的幂等键 `ai-prop-${turnId}` */
+  batchActionId: ActionId;
+  /** AI 返回 proposedEvents 中的下标 */
+  index: number;
+  /** 待落地事件 */
+  event: ProposedEvent;
+  /** 本仓库只存 "confirm" */
+  tier: Extract<EventPermissionTier, "confirm">;
+  /** 确认卡片文案 */
+  confirmPrompt: string;
+  status: "pending" | "landed" | "rejected" | "stale";
+  createdAt: number;
+  resolvedAt?: number;
+}
+
+/** 导出文件格式 */
+export interface SaveFile {
+  formatVersion: number;
+  exportedAt: number;
+  meta: { engineVersion: string; slotName?: string; turnCount: number };
+  world: WorldDefinition;
+  timelines: TimelineMeta[];
+  activeTimelineId: TimelineId;
+  events: GameEvent[];
+  memories: MemoryRecord[];
+  summaries: SummaryRecord[];
+  snapshots: Snapshot[];
+  narrativeHistory: NarrativeEntry[];
+  gameState: SerializedGameState;
+  /** 按插件 saveData 策略处理 */
+  pluginData?: Record<string, unknown>;
+  /** 对以上内容的 SHA-256 */
+  checksum: string;
+}
+
+/** 导入校验结果 */
+export interface ImportValidation {
+  ok: boolean;
+  errors: string[];
+  warnings: string[];
+  preview?: {
+    worldName: string;
+    turnCount: number;
+    eventCount: number;
+    timelineCount: number;
+    formatVersion: number;
+  };
+}
+
+/** 分支创建参数 */
+export interface BranchOptions {
+  label?: string;
+  /** 分支原因：手动分支 / 从回档点派生 */
+  reason?: "manual" | "rollback";
+}
+
+/** 回档结果 */
+export interface RollbackResult {
+  timelineId: TimelineId;
+  restoredSeq: number;
+  removedEvents: number;
+  removedSnapshots: number;
+  removedMemories: number;
+  turnCount: number;
+}
+
+/** 存档诊断结果（完整性 + 损坏定位 + 修复记录） */
+export interface SaveDiagnostics {
+  timelineId: TimelineId;
+  ok: boolean;
+  problems: Array<{ severity: "error" | "warning"; code: string; detail: string }>;
+  repaired?: { removedEvents: number; removedMemories: number; removedSnapshots: number };
+  checkedAt: number;
+}
+
+/** 导入参数（分块与进度回调） */
+export interface ImportOptions {
+  /** 每批写入条数（默认 500） */
+  chunkSize?: number;
+  onProgress?: (stage: string, done: number, total: number) => void;
+}
+
+/** 导入结果 */
+export interface SaveImportResult {
+  worldId: WorldId;
+  timelineId: TimelineId;
+  /** 因 ID 冲突而重命名为副本 */
+  renamed: boolean;
+  warnings: string[];
+  preview?: ImportValidation["preview"];
+}

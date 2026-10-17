@@ -249,7 +249,7 @@ export const useGameStore = defineStore("game", () => {
     if (record.status === "landed") return { ok: true };
     if (record.status !== "pending") return { ok: false, error: "提议已失效，无法确认" };
 
-    const check = verifyProposalEvent(record.event, runtime.getState(), "full");
+    const check = verifyProposalEvent(record.event, runtime.getState());
     if (!check.ok) {
       await aiProposalsRepository.put({ ...record, status: "stale", resolvedAt: Date.now() });
       await refreshProposals();

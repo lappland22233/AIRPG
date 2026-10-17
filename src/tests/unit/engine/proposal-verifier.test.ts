@@ -3,17 +3,19 @@
  *
  * 覆盖：引用失效剔除（角色已亡 / 地点不存在）、GOLD_CHANGED 超限与余额不符剔除、
  * QUEST_* 状态机非法迁移剔除、maxAiProposedEventsPerTurn 批量截断、
- * auto（light 仅引用）/ conditional（full 全量）分级分流、隐藏类提议禁令。
+ * 统一复核强度（auto 层级同样过类型守卫，见 docs/review-2026-10-18.md P0-1）、
+ * 世界时间/等级/经验/目标进度守卫与归约层钳制、系统事件禁用、隐藏类提议禁令。
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
+import { uuid } from "@/db/uuid";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
-import type { GameState } from "@/modules/engine/game-state";
+import { applyEvent, type GameState } from "@/modules/engine/game-state";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { resetDatabase, startTemplateWorld } from "@/tests/helpers/engine-test-utils";
-import type { ProposedEvent, WorldDefinition } from "@/types";
+import type { GameEvent, ProposedEvent, WorldDefinition } from "@/types";
 
 let world: WorldDefinition;
 let runtime: GameRuntime;
@@ -49,6 +51,24 @@ function talkEvent(actorId: string, topic = "提议"): ProposedEvent {
   };
 }
 
+/** 构造完整 GameEvent（直接调归约层 applyEvent 时使用） */
+function reducerEvent(type: string, payload: Record<string, unknown>, actorId?: string): GameEvent {
+  return {
+    id: uuid(),
+    timelineId: runtime.timelineId,
+    turnId: "turn-test",
+    seq: 1,
+    type,
+    actorId,
+    targetIds: [],
+    payload,
+    occurredAt: state().worldTime,
+    sourceActionId: "action-test",
+    rulesetVersion: 1,
+    importance: "A",
+  };
+}
+
 describe("proposal-verifier 引用与前置复核", () => {
   beforeEach(async () => {
     await resetDatabase();
@@ -59,19 +79,16 @@ describe("proposal-verifier 引用与前置复核", () => {
     potionId = world.items.find((i) => i.name === "治疗药水")!.id;
   });
 
-  it("引用失效剔除：角色已亡（full 剔除、light 仅引用仍通过）", async () => {
+  it("引用失效剔除：角色已亡 → 剔除（统一强度，不存在只查引用的降级路径）", async () => {
     const deadNpcId = await spawnDeadNpc();
     const event = talkEvent(deadNpcId);
 
-    // light 只做引用存在性：角色仍在状态中 → 通过
-    expect(verifyProposalEvent(event, state(), "light").ok).toBe(true);
-    // full 追加角色可行动校验：已亡 → 剔除
-    const full = verifyProposalEvent(event, state(), "full");
-    expect(full.ok).toBe(false);
-    expect(!full.ok && full.reason).toMatch(/已死亡|无法行动/);
+    const result = verifyProposalEvent(event, state());
+    expect(result.ok).toBe(false);
+    expect(!result.ok && result.reason).toMatch(/已死亡|无法行动/);
   });
 
-  it("引用失效剔除：地点不存在（light / full 均剔除）", () => {
+  it("引用失效剔除：地点不存在 / 角色不存在", () => {
     const event: ProposedEvent = {
       type: "PLAYER_MOVED",
       actorId: playerId,
@@ -79,14 +96,13 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议移动",
       importance: "B",
     };
-    const light = verifyProposalEvent(event, state(), "light");
-    expect(light.ok).toBe(false);
-    expect(!light.ok && light.reason).toMatch(/地点/);
-    expect(verifyProposalEvent(event, state(), "full").ok).toBe(false);
+    const refResult = verifyProposalEvent(event, state());
+    expect(refResult.ok).toBe(false);
+    expect(!refResult.ok && refResult.reason).toMatch(/地点/);
 
     // 引用已不存在的角色同理
     const ghostTalk = talkEvent("ghost-character");
-    expect(verifyProposalEvent(ghostTalk, state(), "light").ok).toBe(false);
+    expect(verifyProposalEvent(ghostTalk, state()).ok).toBe(false);
   });
 
   it("GOLD_CHANGED：|delta| 超限与 balanceAfter 不符剔除，正常小额通过", () => {
@@ -97,7 +113,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    const r1 = verifyProposalEvent(over, state(), "full");
+    const r1 = verifyProposalEvent(over, state());
     expect(r1.ok).toBe(false);
     expect(!r1.ok && r1.reason).toMatch(/金币变动超出/);
 
@@ -109,7 +125,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    const r2 = verifyProposalEvent(badBalance, state(), "full");
+    const r2 = verifyProposalEvent(badBalance, state());
     expect(r2.ok).toBe(false);
     expect(!r2.ok && r2.reason).toMatch(/余额/);
 
@@ -121,7 +137,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    expect(verifyProposalEvent(ok, state(), "full").ok).toBe(true);
+    expect(verifyProposalEvent(ok, state()).ok).toBe(true);
   });
 
   it("QUEST_*：状态机非法迁移剔除，合法迁移通过", () => {
@@ -133,7 +149,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议完成任务",
       importance: "S",
     };
-    const bad = verifyProposalEvent(complete, state(), "full");
+    const bad = verifyProposalEvent(complete, state());
     expect(bad.ok).toBe(false);
     expect(!bad.ok && bad.reason).toMatch(/任务状态不允许完成/);
 
@@ -144,7 +160,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议跳阶段",
       importance: "A",
     };
-    expect(verifyProposalEvent(stage, state(), "full").ok).toBe(false);
+    expect(verifyProposalEvent(stage, state()).ok).toBe(false);
 
     // 合法迁移：available → active
     const accept: ProposedEvent = {
@@ -153,7 +169,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议接任务",
       importance: "A",
     };
-    expect(verifyProposalEvent(accept, state(), "full").ok).toBe(true);
+    expect(verifyProposalEvent(accept, state()).ok).toBe(true);
   });
 
   it("maxAiProposedEventsPerTurn：超出批量上限的尾部进 rejected", () => {
@@ -165,12 +181,12 @@ describe("proposal-verifier 引用与前置复核", () => {
     expect(rejected[0].reason).toMatch(/上限/);
   });
 
-  it("分级分流：auto 跑 light（已亡角色仍通过）/ conditional 跑 full（已亡角色剔除）", async () => {
+  it("统一强度：auto 层级事件与 conditional 同样受可行动性守卫约束（不再按层级降级）", async () => {
     const deadNpcId = await spawnDeadNpc();
     const stateNow = state();
-    // CHARACTER_TALKED = auto → light：仅引用，通过
+    // CHARACTER_TALKED = auto：行动角色已亡 → 剔除（修前该层级只查引用，会放行）
     const autoEvent = talkEvent(deadNpcId);
-    // ITEM_ACQUIRED = conditional → full：行动角色已亡，剔除
+    // ITEM_ACQUIRED = conditional：行动角色已亡 → 剔除
     const conditionalEvent: ProposedEvent = {
       type: "ITEM_ACQUIRED",
       actorId: deadNpcId,
@@ -180,10 +196,130 @@ describe("proposal-verifier 引用与前置复核", () => {
     };
 
     const { accepted, rejected } = verifyProposalEvents([autoEvent, conditionalEvent], stateNow);
-    expect(accepted.map((e) => e.type)).toEqual(["CHARACTER_TALKED"]);
-    expect(rejected).toHaveLength(1);
-    expect(rejected[0].event.type).toBe("ITEM_ACQUIRED");
-    expect(rejected[0].reason).toMatch(/已死亡|无法行动/);
+    expect(accepted).toHaveLength(0);
+    expect(rejected.map((r) => r.event.type)).toEqual(["CHARACTER_TALKED", "ITEM_ACQUIRED"]);
+    for (const r of rejected) expect(r.reason).toMatch(/已死亡|无法行动/);
+  });
+
+  it("P0 回归：auto 层级的权威状态事件（世界时间 / 等级）同样过类型守卫", () => {
+    const stateNow = state();
+    // 先把时间推进到可回退的位置（走归约层的合法推进，避开起始时间为 0 的边界）
+    const base = stateNow.worldTime + 600;
+    applyEvent(
+      stateNow,
+      reducerEvent("WORLD_TIME_ADVANCED", { from: stateNow.worldTime, to: base, minutes: 600, reason: "setup" }),
+    );
+    expect(stateNow.worldTime).toBe(base);
+
+    const player = stateNow.characters.get(playerId)!;
+    const jumpTime: ProposedEvent = {
+      type: "WORLD_TIME_ADVANCED", // auto 层级
+      payload: { from: base, to: base + 999_999, minutes: 999_999, reason: "AI 让时间飞逝" },
+      reason: "AI 提议",
+      importance: "B",
+    };
+    const jumpLevel: ProposedEvent = {
+      type: "LEVEL_UP", // auto 层级
+      actorId: playerId,
+      payload: { characterId: playerId, fromLevel: player.level, toLevel: 9999 },
+      reason: "AI 提议升级",
+      importance: "A",
+    };
+    const rewind: ProposedEvent = {
+      type: "WORLD_TIME_ADVANCED",
+      payload: { from: base, to: base - 500, minutes: -500, reason: "AI 让时间倒流" },
+      reason: "AI 提议",
+      importance: "B",
+    };
+
+    const { accepted, rejected } = verifyProposalEvents([jumpTime, jumpLevel, rewind], stateNow);
+    expect(accepted).toHaveLength(0);
+    expect(rejected).toHaveLength(3);
+    expect(rejected[0].reason).toMatch(/时间推进超限/);
+    expect(rejected[1].reason).toMatch(/超过世界上限/);
+    expect(rejected[2].reason).toMatch(/不能回退/);
+  });
+
+  it("P0 回归：合法的时间推进与升级提议不被误伤", () => {
+    const stateNow = state();
+    // 给足经验（经验门槛由世界 expRequired 公式决定）
+    const player = stateNow.characters.get(playerId)!;
+    player.experience = 1_000_000;
+    const okTime: ProposedEvent = {
+      type: "WORLD_TIME_ADVANCED",
+      payload: { from: stateNow.worldTime, to: stateNow.worldTime + 120, minutes: 120, reason: "休息两小时" },
+      reason: "AI 提议",
+      importance: "B",
+    };
+    const okLevel: ProposedEvent = {
+      type: "LEVEL_UP",
+      actorId: playerId,
+      payload: { characterId: playerId, fromLevel: player.level, toLevel: player.level + 1 },
+      reason: "AI 提议升级",
+      importance: "A",
+    };
+    const { accepted, rejected } = verifyProposalEvents([okTime, okLevel], stateNow);
+    expect(rejected).toHaveLength(0);
+    expect(accepted.map((e) => e.type)).toEqual(["WORLD_TIME_ADVANCED", "LEVEL_UP"]);
+  });
+
+  it("P0 回归：系统内部事件（周任务刷新/接取/到期）一律拒绝 AI 提议", () => {
+    const questId = world.quests[0].id; // 引用真实任务，确保走的是「系统事件」守卫而非引用检查
+    const events: ProposedEvent[] = [
+      { type: "WEEKLY_QUESTS_ROLLED", payload: { weekIndex: 1, fromWeekIndex: 0, expiresAtWorldTime: 9999, questIds: [], expiredIds: [] }, reason: "AI 提议", importance: "A" },
+      { type: "WEEKLY_QUEST_ASSIGNED", payload: { questId, weekIndex: 1, expiresAtWorldTime: 9999, definition: {} }, reason: "AI 提议", importance: "A" },
+      { type: "WEEKLY_QUEST_EXPIRED", payload: { questId, weekIndex: 1, reason: "x" }, reason: "AI 提议", importance: "B" },
+    ];
+    const { accepted, rejected } = verifyProposalEvents(events, state());
+    expect(accepted).toHaveLength(0);
+    expect(rejected).toHaveLength(3);
+    for (const r of rejected) expect(r.reason).toMatch(/系统事件不可由 AI 提议/);
+  });
+
+  it("P0 回归：任务目标进度不可回退、不可超过所需", () => {
+    const stateNow = state();
+    const questId = world.quests[0].id;
+    applyEvent(stateNow, reducerEvent("QUEST_ACCEPTED", { questId }));
+    const quest = stateNow.quests.get(questId)!;
+    const objective = quest.objectives[0];
+    expect(objective).toBeDefined();
+    const overshoot: ProposedEvent = {
+      type: "QUEST_OBJECTIVE_PROGRESS",
+      payload: { questId, objectiveId: objective.objectiveId, current: objective.required + 99 },
+      reason: "AI 直接推满",
+      importance: "B",
+    };
+    const back: ProposedEvent = {
+      type: "QUEST_OBJECTIVE_PROGRESS",
+      payload: { questId, objectiveId: objective.objectiveId, current: -1 },
+      reason: "AI 乱填",
+      importance: "B",
+    };
+    const ok: ProposedEvent = {
+      type: "QUEST_OBJECTIVE_PROGRESS",
+      payload: { questId, objectiveId: objective.objectiveId, current: objective.required },
+      reason: "AI 推进目标",
+      importance: "B",
+    };
+    expect(verifyProposalEvent(overshoot, stateNow).ok).toBe(false);
+    expect(verifyProposalEvent(back, stateNow).ok).toBe(false);
+    expect(verifyProposalEvent(ok, stateNow).ok).toBe(true);
+  });
+
+  it("P0 回归：归约层钳制——世界时间不回退、等级不超上限", () => {
+    const stateNow = state();
+    const before = stateNow.worldTime;
+    const player = stateNow.characters.get(playerId)!;
+    const cap = stateNow.world.ruleset.formulas.levelCap;
+
+    applyEvent(
+      stateNow,
+      reducerEvent("WORLD_TIME_ADVANCED", { from: before, to: Math.max(0, before - 500), minutes: -500, reason: "伪造" }),
+    );
+    expect(stateNow.worldTime).toBe(before);
+
+    applyEvent(stateNow, reducerEvent("LEVEL_UP", { characterId: playerId, toLevel: 9999 }, playerId));
+    expect(stateNow.characters.get(playerId)!.level).toBe(cap);
   });
 
   it("隐藏类提议：aiMayProposeHiddenEvents === false 时拒绝 NPC_LEARNED_FACT", () => {
@@ -194,10 +330,10 @@ describe("proposal-verifier 引用与前置复核", () => {
       importance: "A",
     };
     // 默认允许 → 通过
-    expect(verifyProposalEvent(hidden, state(), "full").ok).toBe(true);
+    expect(verifyProposalEvent(hidden, state()).ok).toBe(true);
     // 世界规则关闭后 → 剔除
     state().world.ruleset.eventLegality.aiMayProposeHiddenEvents = false;
-    const result = verifyProposalEvent(hidden, state(), "full");
+    const result = verifyProposalEvent(hidden, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/隐藏/);
   });
@@ -214,7 +350,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    expect(verifyProposalEvent(hitDead, stateNow, "full").ok).toBe(false);
+    expect(verifyProposalEvent(hitDead, stateNow).ok).toBe(false);
 
     // 伤害超过上限（maxHp 比例上限与攻击公式上界取大）→ 剔除
     const target = stateNow.characters.get(playerId)!;
@@ -226,7 +362,7 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    const over = verifyProposalEvent(nuke, stateNow, "full");
+    const over = verifyProposalEvent(nuke, stateNow);
     expect(over.ok).toBe(false);
     expect(!over.ok && over.reason).toMatch(/伤害超过上限/);
   });
@@ -248,7 +384,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 一步刷满信任",
       importance: "A",
     };
-    const result = verifyProposalEvent(over, state(), "full");
+    const result = verifyProposalEvent(over, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/上限/);
   });
@@ -260,7 +396,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 编造维度",
       importance: "A",
     };
-    const result = verifyProposalEvent(bad, state(), "full");
+    const result = verifyProposalEvent(bad, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/维度非法/);
   });
@@ -272,7 +408,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 自我信任",
       importance: "A",
     };
-    const result = verifyProposalEvent(self, state(), "full");
+    const result = verifyProposalEvent(self, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/指向自己/);
   });
@@ -284,7 +420,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 判定敌意下降",
       importance: "A",
     };
-    expect(verifyProposalEvent(ok, state(), "full").ok).toBe(true);
+    expect(verifyProposalEvent(ok, state()).ok).toBe(true);
   });
 
   it("FAVORABILITY_CHANGED：delta 超出单条上限被拒", () => {
@@ -294,7 +430,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 一步打崩好感",
       importance: "A",
     };
-    const result = verifyProposalEvent(over, state(), "full");
+    const result = verifyProposalEvent(over, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/上限/);
   });
@@ -306,7 +442,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 幻觉数值",
       importance: "A",
     };
-    const result = verifyProposalEvent(bad, state(), "full");
+    const result = verifyProposalEvent(bad, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/好感度变动/);
   });
@@ -318,7 +454,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 自恋",
       importance: "A",
     };
-    const result = verifyProposalEvent(self, state(), "full");
+    const result = verifyProposalEvent(self, state());
     expect(result.ok).toBe(false);
     expect(!result.ok && result.reason).toMatch(/指向自己/);
   });
@@ -330,6 +466,6 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       reason: "AI 判定好感上升",
       importance: "A",
     };
-    expect(verifyProposalEvent(ok, state(), "full").ok).toBe(true);
+    expect(verifyProposalEvent(ok, state()).ok).toBe(true);
   });
 });

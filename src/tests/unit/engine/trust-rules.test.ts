@@ -167,7 +167,7 @@ describe("信任规则：任务与对话", () => {
       importance: "A",
     };
     // 复核通过（40 之上仍放行——上限只约束幅度，不约束绝对值）
-    const verdict = verifyProposalEvent(proposal, state(), "full");
+    const verdict = verifyProposalEvent(proposal, state());
     expect(verdict.ok).toBe(true);
 
     await runtime.submitProposals({

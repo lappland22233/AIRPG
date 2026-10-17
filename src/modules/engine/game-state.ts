@@ -150,6 +150,12 @@ function requireCharacter(state: GameState, id: string): CharacterState {
   return c;
 }
 
+/** 世界等级上限（规则非法时退化为 1；归约层钳制的唯一口径） */
+function levelCapOf(state: GameState): number {
+  const raw = Number(state.world.ruleset.formulas.levelCap);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
+}
+
 /**
  * 游戏状态深拷贝（保留 Map 结构）。
  * 注意：不能直接用 JSON 往返——Map 会被序列化为普通对象。
@@ -352,7 +358,10 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     }
     case "LEVEL_UP": {
       const c = requireCharacter(state, String(p.characterId));
-      c.level = Number(p.toLevel);
+      // 防御纵深（P2-17）：等级钳制到 [1, ruleset.formulas.levelCap]，不信任上游校验
+      const cap = levelCapOf(state);
+      const toLevel = Math.floor(Number(p.toLevel));
+      c.level = Number.isFinite(toLevel) ? Math.min(cap, Math.max(1, toLevel)) : c.level;
       recalc(state, c);
       c.hp = c.maxHp;
       break;
@@ -410,7 +419,9 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       break;
     }
     case "WORLD_TIME_ADVANCED": {
-      state.worldTime = Number(p.to);
+      // 防御纵深：时间只能向前推进（单调不回退），且拒绝非有限数（NaN 会污染整个时钟与定时事件）
+      const to = Math.floor(Number(p.to));
+      if (Number.isFinite(to)) state.worldTime = Math.max(state.worldTime, to);
       break;
     }
     case "QUEST_ACCEPTED": {

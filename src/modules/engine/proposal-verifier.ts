@@ -4,10 +4,12 @@
  * 以**落地时刻的权威状态**为校验基准——AI 响应时的状态可能已经过期（玩家又走了几步、
  * 角色已死亡、物品已消耗），所以复核必须在落地前一刻重跑，不能拿 AI 响应时的快照作数。
  *
- * 分级执行（见 verifyProposalEvents）：
- * - `auto` 跑 light：只做引用存在性校验（复用 output-validator 导出的 checkReferences）；
- * - `conditional` 跑 full：引用再校验 + 角色可行动 + 类型级守卫 + 隐藏类禁令，逐条剔除、不阻断批；
- * - `confirm` 在玩家点确认时跑 full（见 stores/game.confirmProposal）。
+ * 复核强度与权限层级**解耦**：所有提议一律跑同一套完整复核
+ * （引用存在性 → 载荷地点引用 → 角色可行动 → 类型级守卫 → 隐藏类禁令）。
+ * 四级权限（auto / conditional / confirm / restricted）只决定**落地方式**
+ * （自动落地 / 玩家确认 / 拒绝），不再降低复核强度——`auto` 层级里混有改权威状态的事件
+ * （世界时间、等级、伤害、移动、任务进度），按层级降级会让类型守卫永远不可达
+ * （见 docs/review-2026-10-18.md P0-1）。
  *
  * 失败隔离：复核失败只剔除单条（或超出上限的尾部）提议，绝不回滚玩家回合与叙事。
  */
@@ -18,16 +20,12 @@ import { checkReferences } from "@/modules/ai/output-validator";
 import { computeDerivedStats } from "./attribute-calculator";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import type { GameState } from "./game-state";
-import { eventTypeRegistry } from "./event-type-registry";
 import { canTransition } from "./quest-transitions";
 import { evaluateCondition } from "./quest-engine";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 
 /** 关系维度白名单（RELATION_CHANGED 的 dimension 只允许四类） */
 const RELATION_DIMENSIONS = new Set(["trust", "hostility", "respect", "affection"]);
-
-/** 复核强度：light 只查引用；full 追加角色可行动 / 类型级守卫 / 隐藏类禁令 */
-export type VerifyLevel = "light" | "full";
 
 export type VerifyResult = { ok: true } | { ok: false; reason: string };
 
@@ -40,8 +38,27 @@ export const MAX_AI_GOLD_DELTA = 1000;
 /** AI 伤害提议上限：目标 maxHp 的比例上限（与攻击公式上界取大后生效） */
 export const MAX_DAMAGE_HP_RATIO = 1;
 
+/** AI 单条世界时间推进上限（分钟，7 天）：防一次提议把时间推到极远并触发全部定时事件 */
+export const MAX_AI_TIME_ADVANCE_MINUTES = 7 * 24 * 60;
+
+/** AI 单条经验授予上限（与 MAX_AI_GOLD_DELTA 同级的保守常量，防一次授予天文数字经验） */
+export const MAX_AI_EXP_GAIN = 10000;
+
+/** AI 单条状态效果持续回合上限（remainingTurns） */
+export const MAX_AI_STATUS_EFFECT_TURNS = 1000;
+
 /** 计算攻击公式上界时假设的技能倍率上限（含暴击系数） */
 const MAX_SKILL_MULTIPLIER = 2;
+
+/**
+ * 系统内部事件：只允许引擎自身产生，AI 提议一律拒绝。
+ * （这些事件的载荷含内联定义快照/索引，落地等价于让 AI 直接写权威状态）
+ */
+const SYSTEM_ONLY_EVENT_TYPES = new Set([
+  "WEEKLY_QUESTS_ROLLED",
+  "WEEKLY_QUEST_ASSIGNED",
+  "WEEKLY_QUEST_EXPIRED",
+]);
 
 /**
  * 隐藏类提议：玩家不可见的幕后事实。
@@ -142,6 +159,62 @@ function attackUpperBound(state: GameState, attackerId: string | undefined): num
   }
 }
 
+/** 世界等级上限（规则非法时退化为 1，保证钳制方向始终存在） */
+function levelCapOf(state: GameState): number {
+  const raw = Number(state.world.ruleset.formulas.levelCap);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
+}
+
+/** 升到 level 所需的累计经验（世界公式不可用时返回 undefined：跳过该检查、保留等级上限约束） */
+function expThresholdForLevel(state: GameState, level: number): number | undefined {
+  try {
+    const value = formulaEvaluator.evaluate(state.world.ruleset.formulas.expRequired, { level });
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * CHARACTER_SPAWNED 快照守卫：AI 提议「引入新 NPC」时必须给出结构合法且数值在界内的角色。
+ * 载荷里的 character 会被归约器**原样写入**权威状态，等价于直接改状态，故必须逐字段核对。
+ */
+function verifySpawnSnapshot(event: ProposedEvent, state: GameState): VerifyResult {
+  const raw = event.payload.character;
+  if (!raw || typeof raw !== "object") return fail("生成角色载荷缺失 character 快照");
+  const spawned = raw as Record<string, unknown>;
+  const id = String(spawned.id ?? "");
+  const kind = String(spawned.kind ?? "");
+  const locationId = String(spawned.locationId ?? "");
+  if (!id) return fail("生成角色缺少 id");
+  if (state.characters.has(id)) return fail(`角色 id 已存在，不能重复生成：${id}`);
+  if (kind !== "npc") return fail(`AI 只能提议生成 NPC（kind=${kind || "缺失"}）`);
+  if (!state.world.locations.some((l) => l.id === locationId)) {
+    return fail(`生成角色的地点不存在：${locationId}`);
+  }
+  const level = Number(spawned.level ?? 1);
+  const cap = levelCapOf(state);
+  if (!Number.isInteger(level) || level < 1 || level > cap) {
+    return fail(`生成角色等级越界（${String(spawned.level)}，允许 1~${cap}）`);
+  }
+  for (const key of ["experience", "hp", "mp", "stamina"]) {
+    const value = Number(spawned[key] ?? 0);
+    if (!Number.isFinite(value) || value < 0) {
+      return fail(`生成角色的 ${key} 非法：${String(spawned[key])}`);
+    }
+  }
+  const currencies = spawned.currencies;
+  if (currencies && typeof currencies === "object") {
+    for (const [currencyId, value] of Object.entries(currencies as Record<string, unknown>)) {
+      const amount = Number(value);
+      if (!Number.isFinite(amount) || amount < 0) {
+        return fail(`生成角色的货币非法（${currencyId}）：${String(value)}`);
+      }
+    }
+  }
+  return OK;
+}
+
 /** 类型级守卫（full）：按事件类型核对落地时刻状态的前置条件，逐条剔除 */
 function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
   const p = event.payload;
@@ -225,6 +298,17 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       }
       const objective = quest.objectives.find((o) => o.objectiveId === String(p.objectiveId ?? ""));
       if (!objective) return fail(`任务目标不存在：${String(p.objectiveId)}`);
+      // 进度必须单调向前且不超过所需（防 AI 一次把目标推到完成）
+      const current = Number(p.current);
+      if (!Number.isInteger(current) || current < 0) {
+        return fail(`任务目标进度非法：${String(p.current)}`);
+      }
+      if (current < objective.current) {
+        return fail(`任务目标进度不能回退（${objective.current} → ${current}）：${quest.title}`);
+      }
+      if (current > objective.required) {
+        return fail(`任务目标进度超过所需（${current} > ${objective.required}）：${quest.title}`);
+      }
       return OK;
     }
     case "PLAYER_MOVED": {
@@ -280,17 +364,100 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       }
       return OK;
     }
+    case "CHARACTER_SPAWNED":
+      return verifySpawnSnapshot(event, state);
+    case "WORLD_TIME_ADVANCED": {
+      const to = Number(p.to);
+      if (!Number.isFinite(to) || !Number.isInteger(to)) return fail(`世界时间非法：${String(p.to)}`);
+      if (to < state.worldTime) {
+        return fail(`世界时间不能回退（${state.worldTime} → ${to}）`);
+      }
+      const advance = to - state.worldTime;
+      if (advance > MAX_AI_TIME_ADVANCE_MINUTES) {
+        return fail(`单条提议的时间推进超限（${advance} > ${MAX_AI_TIME_ADVANCE_MINUTES} 分钟）`);
+      }
+      return OK;
+    }
+    case "EXPERIENCE_GAINED": {
+      const c = state.characters.get(String(p.characterId ?? ""));
+      if (!c) return OK; // 引用校验已剔除
+      const amount = Number(p.amount);
+      if (!Number.isFinite(amount) || amount <= 0) return fail(`经验数值非法：${String(p.amount)}`);
+      if (amount > MAX_AI_EXP_GAIN) {
+        return fail(`单条经验授予超限（${amount} > ${MAX_AI_EXP_GAIN}）`);
+      }
+      // totalAfter 与当前经验不符则剔除（AI 常见幻觉：凭空声明显著跃迁后的总量）
+      if (p.totalAfter !== undefined && Number(p.totalAfter) !== c.experience + Math.floor(amount)) {
+        return fail(`totalAfter（${String(p.totalAfter)}）与当前经验 + amount（${c.experience + Math.floor(amount)}）不符`);
+      }
+      return OK;
+    }
+    case "LEVEL_UP": {
+      const c = state.characters.get(String(p.characterId ?? ""));
+      if (!c) return OK; // 引用校验已剔除
+      const toLevel = Number(p.toLevel);
+      const cap = levelCapOf(state);
+      if (!Number.isInteger(toLevel) || toLevel < 1) return fail(`升级目标等级非法：${String(p.toLevel)}`);
+      if (toLevel <= c.level) return fail(`等级只能提升（${c.level} → ${toLevel}）`);
+      if (toLevel > cap) return fail(`等级超过世界上限（${toLevel} > ${cap}）`);
+      const required = expThresholdForLevel(state, toLevel);
+      if (required !== undefined && c.experience < required) {
+        return fail(`经验不足，无法升到 ${toLevel} 级（需要 ${required}，当前 ${c.experience}）`);
+      }
+      return OK;
+    }
+    case "CHARACTER_HEALED": {
+      const target = state.characters.get(String(p.targetId ?? ""));
+      if (!target) return OK; // 引用校验已剔除
+      if (!target.alive) return fail(`目标已死亡，无法治疗：${target.name}`);
+      const amount = Number(p.amount);
+      if (!Number.isFinite(amount) || amount <= 0) return fail(`治疗数值非法：${String(p.amount)}`);
+      if (amount > target.maxHp) return fail(`治疗量超过目标生命上限（${amount} > ${target.maxHp}）：${target.name}`);
+      if (p.hpAfter !== undefined && Number(p.hpAfter) !== Math.min(target.maxHp, target.hp + Math.floor(amount))) {
+        return fail(`hpAfter（${String(p.hpAfter)}）与当前生命 + amount 不符`);
+      }
+      return OK;
+    }
+    case "RESOURCE_RESTORED": {
+      const target = state.characters.get(String(p.targetId ?? ""));
+      if (!target) return OK; // 引用校验已剔除
+      const resource = String(p.resource ?? "");
+      const upper = resource === "mp" ? target.maxMp : resource === "stamina" ? target.maxStamina : undefined;
+      if (upper === undefined) return fail(`资源类型非法：${resource}（仅允许 mp/stamina）`);
+      const amount = Number(p.amount);
+      if (!Number.isFinite(amount) || amount <= 0) return fail(`恢复数值非法：${String(p.amount)}`);
+      if (amount > upper) return fail(`恢复量超过上限（${amount} > ${upper}）：${target.name}`);
+      return OK;
+    }
+    case "STATUS_EFFECT_ADDED": {
+      const effectId = String(p.effectId ?? "");
+      if (!effectId) return fail("状态效果缺少 effectId");
+      if (p.remainingTurns === undefined) return OK;
+      const turns = Number(p.remainingTurns);
+      if (!Number.isInteger(turns) || turns < 1 || turns > MAX_AI_STATUS_EFFECT_TURNS) {
+        return fail(`状态效果持续回合非法（${String(p.remainingTurns)}，允许 1~${MAX_AI_STATUS_EFFECT_TURNS}）`);
+      }
+      return OK;
+    }
+    case "STATUS_EFFECT_REMOVED": {
+      if (!String(p.effectId ?? "")) return fail("状态效果缺少 effectId");
+      return OK;
+    }
     default:
+      // 系统内部事件：AI 提议一律拒绝（这些事件只能由引擎自身产生）
+      if (SYSTEM_ONLY_EVENT_TYPES.has(event.type)) {
+        return fail(`系统事件不可由 AI 提议：${event.type}`);
+      }
       return OK;
   }
 }
 
 /**
- * 单条复核。level = "light" 只查引用；level = "full" 追加角色可行动 / 类型级守卫 / 隐藏类禁令。
+ * 单条复核（唯一强度）：引用存在性 → 载荷地点引用 → 角色可行动 → 类型级守卫 → 隐藏类禁令。
  * 任何失败只拒绝该条，不触碰权威状态。
  */
-export function verifyProposalEvent(event: ProposedEvent, state: GameState, level: VerifyLevel): VerifyResult {
-  // 1. 引用再校验（light / full 都跑）：以落地时刻状态为准，AI 响应时的引用可能已失效
+export function verifyProposalEvent(event: ProposedEvent, state: GameState): VerifyResult {
+  // 1. 引用再校验：以落地时刻状态为准，AI 响应时的引用可能已失效
   const refError = checkReferences(event, state);
   if (refError) return fail(refError);
   for (const key of LOCATION_PAYLOAD_KEYS) {
@@ -300,9 +467,6 @@ export function verifyProposalEvent(event: ProposedEvent, state: GameState, leve
       return fail(`载荷引用了不存在的地点（${key}）：${value}`);
     }
   }
-  if (level === "light") return OK;
-
-  // ---- full 复核 ----
   // 2. 角色 alive / actionState 可行动
   const actorCheck = actorActionable(event, state);
   if (!actorCheck.ok) return actorCheck;
@@ -317,8 +481,7 @@ export function verifyProposalEvent(event: ProposedEvent, state: GameState, leve
 }
 
 /**
- * 批量复核（落地前的分级分流）：
- * - `auto` 跑 light（仅引用），其余层级（conditional / confirm / restricted）跑 full；
+ * 批量复核（落地前统一跑单条全量复核，不再按权限层级降级）：
  * - 逐条剔除、不阻断批：失败的进 rejected，其余照常 accepted；
  * - 批量上限 `ruleset.eventLegality.maxAiProposedEventsPerTurn`：超出部分进 rejected（不消耗配额的是被剔除项）。
  */
@@ -330,8 +493,7 @@ export function verifyProposalEvents(
   const accepted: ProposedEvent[] = [];
   const rejected: Array<{ event: ProposedEvent; reason: string }> = [];
   for (const event of events) {
-    const level: VerifyLevel = eventTypeRegistry.tierOf(event.type) === "auto" ? "light" : "full";
-    const result = verifyProposalEvent(event, state, level);
+    const result = verifyProposalEvent(event, state);
     if (!result.ok) {
       rejected.push({ event, reason: result.reason });
       continue;

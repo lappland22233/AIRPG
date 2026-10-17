@@ -19,6 +19,7 @@ import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/ga
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
+import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
@@ -97,6 +98,10 @@ export async function rollbackTimeline(
   );
   if (staleSummaries.length > 0) await summariesRepository.deleteMany(staleSummaries.map((s) => s.id));
 
+  // P1-8：待确认的 AI 提议断言的是「回档点之前那个未来」的状态，回档后必须整批清理。
+  // 否则玩家不做任何行动就能直接确认旧卡片，把它落进已回档的时间线（引用了不存在的事件）。
+  const removedProposals = await aiProposalsRepository.deleteByTimeline(timelineId);
+
   const turnCount = deriveTurnCount(kept);
   const lastSeq = kept.reduce((max, e) => Math.max(max, e.seq), 0);
   const world = await worldsRepository.get(worldId);
@@ -126,6 +131,7 @@ export async function rollbackTimeline(
     removedEvents: removed.length,
     removedSnapshots,
     removedMemories: staleMemories.length,
+    removedProposals,
     turnCount,
   };
 }

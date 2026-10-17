@@ -1,6 +1,7 @@
 /**
  * AI 配置 Store：供应商配置 CRUD + 密钥安全管理 + 连接测试。
- * 密钥策略：默认仅会话内存；用户显式选择"本地保存"才写入 localStorage。
+ * 密钥策略（P1-7）：默认仅会话内存；用户显式选择「本地保存」时写入
+ * **IndexedDB 的 AI 配置记录**（`AiConfig.apiKey`）——不存在 localStorage 副本。
  */
 
 import { defineStore } from "pinia";
@@ -9,12 +10,8 @@ import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { uuid } from "@/db/uuid";
 import {
   clearKeyEverywhere,
-  clearKeyLocally,
-  getMemoryKey,
-  loadKeyLocally,
   maskKey,
   resolveApiKey,
-  saveKeyLocally,
   setMemoryKey,
   stripSecrets,
 } from "@/modules/ai/secure-config";
@@ -83,18 +80,17 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     };
   }
 
-  /** 保存配置（密钥按策略处理；配置本体不含本地保存的密钥） */
+  /** 保存配置（密钥按策略处理：local = 写入本记录（IndexedDB）；memory = 仅会话内存） */
   async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
     const toSave = stripSecrets(config);
     if (storeLocally && keyInput) {
       toSave.apiKeyStorage = "local";
       toSave.apiKey = keyInput;
-      saveKeyLocally(config.id, keyInput);
+      // 已落 IDB，会话内不再留副本（避免「清空数据后内存里还有」）
     } else {
       toSave.apiKeyStorage = "memory";
       delete toSave.apiKey;
       if (keyInput) setMemoryKey(config.id, keyInput);
-      clearKeyLocally(config.id);
     }
     await aiConfigsRepository.put(toSave);
     const index = configs.value.findIndex((c) => c.id === config.id);

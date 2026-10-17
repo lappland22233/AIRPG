@@ -88,7 +88,7 @@ async function confirmDelete(): Promise<void> {
       <h2><ShieldAlert :size="18" /> 密钥安全</h2>
       <ul>
         <li>浏览器内的 API Key <strong>无法对使用者本人保密</strong>，请勿在共享设备上保存。</li>
-        <li>密钥默认仅保存在当前会话内存中（刷新页面即失效）；只有勾选"本地保存"才会写入浏览器本地存储。</li>
+        <li>密钥默认仅保存在当前会话内存中（刷新页面即失效）；只有勾选"本地保存"才会<strong>以明文写入浏览器 IndexedDB</strong>（随 AI 配置文件同库保存，不写 localStorage），"清空所有本地数据"会一并清除。</li>
         <li>密钥不会写入源码、日志或导出的存档文件；供应商错误信息会脱敏。</li>
         <li>部分服务商限制浏览器跨域（CORS）调用，连接测试会明确提示。</li>
       </ul>
@@ -148,7 +148,7 @@ async function confirmDelete(): Promise<void> {
               <Eye v-if="!showKey" :size="16" /><EyeOff v-else :size="16" />
             </button>
           </div>
-          <label class="check"><input v-model="storeLocally" type="checkbox" /> 本地保存（写入浏览器存储；不推荐共享设备使用）</label>
+          <label class="check"><input v-model="storeLocally" type="checkbox" /> 本地保存（以明文写入浏览器 IndexedDB；不推荐共享设备使用）</label>
         </div>
         <div class="field">
           <label class="label" for="cfg-timeout">请求超时（毫秒）</label>
@@ -204,7 +204,7 @@ async function confirmDelete(): Promise<void> {
       <div v-if="pendingDelete" class="modal-mask" @click.self="pendingDelete = null">
         <div class="modal panel" role="dialog" aria-modal="true">
           <h3>删除配置</h3>
-          <p>确定删除服务商配置「{{ pendingDelete.providerName }} / {{ pendingDelete.modelName }}」？本地保存的密钥也会一并清除。</p>
+          <p>确定删除服务商配置「{{ pendingDelete.providerName }} / {{ pendingDelete.modelName }}」？IndexedDB 中本地保存的密钥会随配置一并删除。</p>
           <div class="modal-actions">
             <button class="btn" @click="pendingDelete = null">取消</button>
             <button class="btn btn-danger" @click="confirmDelete">确认删除</button>

@@ -186,6 +186,8 @@ export interface RollbackResult {
   removedEvents: number;
   removedSnapshots: number;
   removedMemories: number;
+  /** 一并清理的待确认 AI 提议数（P1-8：其断言的回合已被删除，不得再落地） */
+  removedProposals?: number;
   turnCount: number;
 }
 

@@ -106,6 +106,101 @@ async function writeChunks<T>(items: T[], size: number, write: (batch: T[]) => P
   }
 }
 
+/** 导入写入的已落库主键（失败时按此清单回滚，P1-2） */
+interface WrittenRecords {
+  worlds: string[];
+  timelines: string[];
+  events: string[];
+  memories: string[];
+  summaries: string[];
+  snapshots: string[];
+  narrative: string[];
+  pluginData: string[];
+  heads: string[];
+  slots: string[];
+}
+
+function emptyWritten(): WrittenRecords {
+  return { worlds: [], timelines: [], events: [], memories: [], summaries: [], snapshots: [], narrative: [], pluginData: [], heads: [], slots: [] };
+}
+
+/** 导入失败回滚：按清单删除本次会话写入的记录（倒序：先叶子后主体） */
+async function rollbackWritten(written: WrittenRecords): Promise<void> {
+  try {
+    await eventsRepository.deleteMany(written.events);
+    await memoriesRepository.deleteMany(written.memories);
+    await summariesRepository.deleteMany(written.summaries);
+    await snapshotsRepository.deleteMany(written.snapshots);
+    await narrativeHistoryRepository.deleteMany(written.narrative);
+    await pluginDataRepository.deleteMany(written.pluginData);
+    await gameStatesRepository.deleteMany(written.heads);
+    await saveSlotsRepository.deleteMany(written.slots);
+    await timelinesRepository.deleteMany(written.timelines);
+    await worldsRepository.deleteMany(written.worlds);
+  } catch (error) {
+    console.error("[lappland] 导入回滚未完成，可能残留部分数据：", error);
+  }
+}
+
+/** 插件数据导入限额（P2-12）：防跨插件覆盖、巨量写入撑爆 IndexedDB */
+const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const PLUGIN_DATA_LIMITS = {
+  maxPlugins: 50,
+  maxKeysPerPlugin: 200,
+  maxTotalKeys: 2000,
+  maxKeyLength: 128,
+  maxValueBytes: 64 * 1024,
+  maxTotalBytes: 2 * 1024 * 1024,
+};
+
+/** 校验并展开插件的命名空间数据（键为主键拼接片段，非法即抛错，导入整体回滚） */
+function collectPluginRecords(
+  pluginDataObj: Record<string, Record<string, unknown>>,
+): Array<{ id: string; pluginId: string; key: string; value: unknown; updatedAt: number }> {
+  const pluginIds = Object.keys(pluginDataObj);
+  if (pluginIds.length > PLUGIN_DATA_LIMITS.maxPlugins) {
+    throw new Error(`插件数据包含 ${pluginIds.length} 个插件命名空间，超过上限 ${PLUGIN_DATA_LIMITS.maxPlugins}`);
+  }
+  const records = [];
+  let totalKeys = 0;
+  let totalBytes = 0;
+  for (const pluginId of pluginIds) {
+    if (!PLUGIN_ID_RE.test(pluginId)) {
+      throw new Error(`插件数据包含非法的插件标识：${pluginId}（仅允许字母数字与 . _ -，最长 64）`);
+    }
+    const rawKv = pluginDataObj[pluginId];
+    if (rawKv !== undefined && rawKv !== null && (typeof rawKv !== "object" || Array.isArray(rawKv))) {
+      throw new Error(`插件 ${pluginId} 的数据格式非法（应为键值对象）`);
+    }
+    const kv = (rawKv ?? {}) as Record<string, unknown>;
+    const keys = Object.keys(kv);
+    if (keys.length > PLUGIN_DATA_LIMITS.maxKeysPerPlugin) {
+      throw new Error(`插件 ${pluginId} 的数据条目 ${keys.length} 个，超过单插件上限 ${PLUGIN_DATA_LIMITS.maxKeysPerPlugin}`);
+    }
+    totalKeys += keys.length;
+    for (const key of keys) {
+      // 主键为 `${pluginId}:${key}` 朴素拼接：键内不允许冒号，避免跨插件 / 跨条目覆盖
+      if (!key || key.length > PLUGIN_DATA_LIMITS.maxKeyLength || key.includes(":")) {
+        throw new Error(`插件 ${pluginId} 的键非法：${key || "(空)"}（不允许空、含冒号或超过 ${PLUGIN_DATA_LIMITS.maxKeyLength} 字符）`);
+      }
+      const serialized = JSON.stringify(kv[key] ?? null);
+      const bytes = serialized ? serialized.length : 0;
+      if (bytes > PLUGIN_DATA_LIMITS.maxValueBytes) {
+        throw new Error(`插件 ${pluginId} 的键 ${key} 数据过大（${bytes} 字节 > ${PLUGIN_DATA_LIMITS.maxValueBytes}）`);
+      }
+      totalBytes += bytes;
+      if (totalBytes > PLUGIN_DATA_LIMITS.maxTotalBytes) {
+        throw new Error(`插件数据总量超过上限 ${PLUGIN_DATA_LIMITS.maxTotalBytes} 字节`);
+      }
+      records.push({ id: pluginDataId(pluginId, key), pluginId, key, value: kv[key], updatedAt: Date.now() });
+    }
+  }
+  if (totalKeys > PLUGIN_DATA_LIMITS.maxTotalKeys) {
+    throw new Error(`插件数据总条目 ${totalKeys} 个，超过上限 ${PLUGIN_DATA_LIMITS.maxTotalKeys}`);
+  }
+  return records;
+}
+
 /** 导入 SaveFile（已通过八步校验）：分块写入并重建权威状态 */
 export async function importSaveFile(input: string | unknown, options: ImportOptions = {}): Promise<SaveImportResult> {
   const { validation, save } = await validateSaveFile(input);
@@ -179,32 +274,54 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     eventIds: remapEventIds(n.eventIds),
   }));
 
-  await worldsRepository.put(world);
-  progress("world", 1, 1);
-  await timelinesRepository.putMany(timelines);
-  progress("timelines", timelines.length, timelines.length);
-
-  const totalEvents = events.length;
-  let writtenEvents = 0;
-  await writeChunks(events, chunkSize, async (batch) => {
-    await eventsRepository.putMany(batch);
-    writtenEvents += batch.length;
-    progress("events", writtenEvents, totalEvents);
-  });
-  await writeChunks(memories, chunkSize, async (batch) => memoriesRepository.putMany(batch));
-  await writeChunks(summaries, chunkSize, async (batch) => summariesRepository.putMany(batch));
-  await writeChunks(snapshots, chunkSize, async (batch) => snapshotsRepository.putMany(batch));
-  await writeChunks(narrativeHistory, chunkSize, async (batch) => narrativeHistoryRepository.putMany(batch));
-
-  // 插件数据：写回命名空间；缺少插件的数据保留并提示
+  // 插件数据先校验（P2-12）：非法标识 / 键碰撞 / 超限 → 抛错，此时尚未写入任何内容
   const pluginDataObj = (save.pluginData ?? {}) as Record<string, Record<string, unknown>>;
-  const pluginRecords = [];
-  for (const [pluginId, kv] of Object.entries(pluginDataObj)) {
-    for (const [key, value] of Object.entries(kv ?? {})) {
-      pluginRecords.push({ id: pluginDataId(pluginId, key), pluginId, key, value, updatedAt: Date.now() });
-    }
+  const pluginRecords = collectPluginRecords(pluginDataObj);
+
+  const written = emptyWritten();
+  try {
+    await worldsRepository.put(world);
+    written.worlds.push(world.id);
+    progress("world", 1, 1);
+    await timelinesRepository.putMany(timelines);
+    written.timelines.push(...timelines.map((t) => t.id));
+    progress("timelines", timelines.length, timelines.length);
+
+    const totalEvents = events.length;
+    let writtenEvents = 0;
+    await writeChunks(events, chunkSize, async (batch) => {
+      await eventsRepository.putMany(batch);
+      written.events.push(...batch.map((e) => e.id));
+      writtenEvents += batch.length;
+      progress("events", writtenEvents, totalEvents);
+    });
+    await writeChunks(memories, chunkSize, async (batch) => {
+      await memoriesRepository.putMany(batch);
+      written.memories.push(...batch.map((m) => m.id));
+    });
+    await writeChunks(summaries, chunkSize, async (batch) => {
+      await summariesRepository.putMany(batch);
+      written.summaries.push(...batch.map((s) => s.id));
+    });
+    await writeChunks(snapshots, chunkSize, async (batch) => {
+      await snapshotsRepository.putMany(batch);
+      written.snapshots.push(...batch.map((s) => s.id));
+    });
+    await writeChunks(narrativeHistory, chunkSize, async (batch) => {
+      await narrativeHistoryRepository.putMany(batch);
+      written.narrative.push(...batch.map((n) => n.id));
+    });
+
+    // 插件数据：写回命名空间；缺少插件的数据保留并提示
+    await writeChunks(pluginRecords, chunkSize, async (batch) => {
+      await pluginDataRepository.putMany(batch);
+      written.pluginData.push(...batch.map((r) => r.id));
+    });
+  } catch (error) {
+    await rollbackWritten(written);
+    throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`);
   }
-  await writeChunks(pluginRecords, chunkSize, async (batch) => pluginDataRepository.putMany(batch));
+
   const installedPlugins = new Set((await pluginInstancesRepository.getAll()).map((i) => i.id));
   for (const pluginId of Object.keys(pluginDataObj)) {
     if (!installedPlugins.has(pluginId)) {
@@ -238,24 +355,38 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
       updatedAt: Date.now(),
     };
   });
-  await gameStatesRepository.putMany(heads);
-
   const activeTimelineId = mapTimeline(save.activeTimelineId);
-  const runtime = await GameRuntime.load(newWorldId, activeTimelineId);
-  if (runtime) await persistState(runtime);
-
-  await saveSlotsRepository.put({
+  const slot = {
     id: uuid(),
     worldId: newWorldId,
     timelineId: activeTimelineId,
-    slotType: "manual",
+    slotType: "manual" as const,
     name: save.meta.slotName ?? `${world.name}（导入）`,
-    turnCount: runtime?.getState().turnCount ?? 0,
-    currentQuestIds: runtime ? [...runtime.getState().quests.values()].filter((q) => q.status === "active").map((q) => q.id) : [],
+    turnCount: 0,
+    currentQuestIds: [] as string[],
     lastPlayedAt: Date.now(),
     createdAt: Date.now(),
-    integrity: "ok",
-  });
+    integrity: "ok" as const,
+  };
+
+  try {
+    await gameStatesRepository.putMany(heads);
+    written.heads.push(...heads.map((h) => h.id));
+
+    const runtime = await GameRuntime.load(newWorldId, activeTimelineId);
+    if (runtime) await persistState(runtime);
+
+    slot.turnCount = runtime?.getState().turnCount ?? 0;
+    slot.currentQuestIds = runtime
+      ? [...runtime.getState().quests.values()].filter((q) => q.status === "active").map((q) => q.id)
+      : [];
+    await saveSlotsRepository.put(slot);
+    written.slots.push(slot.id);
+  } catch (error) {
+    // 收尾失败同样回滚：否则会留下「有事件、无状态头」的合法前缀存档（静默丢尾部）
+    await rollbackWritten(written);
+    throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`);
+  }
 
   return { worldId: newWorldId, timelineId: activeTimelineId, renamed, warnings, preview: validation.preview };
 }

@@ -7,6 +7,7 @@ import { useToast } from "@/app/composables/useToast";
 import { estimateStorage } from "@/db/indexed-db";
 import { runInTransaction } from "@/db/indexed-db";
 import { STORE_NAMES } from "@/db/schema";
+import { clearLegacyLocalKeys } from "@/modules/ai/secure-config";
 
 const settings = useSettingsStore();
 const worldStore = useWorldStore();
@@ -52,9 +53,11 @@ async function clearAllData(): Promise<void> {
         tx.objectStore(name).clear();
       }
     });
+    // P2-1：密钥只存 IndexedDB，但旧版本双写可能留下 localStorage 明文键，一并清理
+    const purgedKeys = clearLegacyLocalKeys();
     await worldStore.loadWorlds();
     await refreshStorage();
-    showSuccess("本地数据已清空");
+    showSuccess(purgedKeys > 0 ? `本地数据已清空（另清理 ${purgedKeys} 个遗留明文密钥）` : "本地数据已清空");
   } catch (e) {
     showError(`清空失败：${(e as Error).message}`);
   } finally {

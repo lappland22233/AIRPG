@@ -23,7 +23,7 @@ describe("ai-config store", () => {
     expect(store.keyDisplay(saved)).toBe("sk-s…3456");
   });
 
-  it("本地保存策略：密钥写入 localStorage 并可清除", async () => {
+  it("本地保存策略：密钥只写 IndexedDB（不落 localStorage），删除配置即清除（P1-7）", async () => {
     const store = useAiConfigStore();
     const draft = store.createDraft();
     await store.saveConfig(draft, "sk-local-key-abcdef", true);
@@ -31,8 +31,23 @@ describe("ai-config store", () => {
     expect(saved.apiKeyStorage).toBe("local");
     expect(saved.apiKey).toBe("sk-local-key-abcdef");
     expect(store.effectiveKey(saved)).toBe("sk-local-key-abcdef");
-    await store.deleteConfig(draft.id);
+    // 双写已消除：localStorage 不再有任何密钥副本
     expect(localStorage.getItem(`lappland:ai-key:${draft.id}`)).toBeNull();
+    expect(Object.keys(localStorage).filter((k) => k.startsWith("lappland:ai-key:"))).toHaveLength(0);
+
+    await store.deleteConfig(draft.id);
+    const { aiConfigsRepository } = await import("@/db/repositories/ai-configs-repository");
+    expect(await aiConfigsRepository.get(draft.id)).toBeUndefined();
+  });
+
+  it("P1-7 遗留明文键清理：clearLegacyLocalKeys 清空旧前缀", async () => {
+    const { clearLegacyLocalKeys } = await import("@/modules/ai/secure-config");
+    localStorage.setItem("lappland:ai-key:legacy-1", "sk-legacy-plain");
+    localStorage.setItem("lappland:tutorial:w1", "{}");
+    expect(clearLegacyLocalKeys()).toBe(1);
+    expect(localStorage.getItem("lappland:ai-key:legacy-1")).toBeNull();
+    // 非密钥键不受影响
+    expect(localStorage.getItem("lappland:tutorial:w1")).toBe("{}");
   });
 
   it("连接测试：未设置密钥时明确失败", async () => {

@@ -1,12 +1,18 @@
 /**
  * 安全配置：API Key 的保存策略与脱敏。
- * 铁律：密钥默认仅会话内存；只有用户明确选择"本地保存"才写入 IndexedDB；
+ *
+ * 存储位置只有两处（P1-7）：
+ * - **会话内存**（默认；刷新即失效）；
+ * - **IndexedDB 中的 AI 配置记录**（用户显式选择「本地保存」时写入 `AiConfig.apiKey`）——
+ *   localStorage 路径已移除，历史遗留的 `lappland:ai-key:*` 明文键会被一次性清理。
+ *
  * 导出存档、日志、错误信息一律不含完整密钥。
  */
 
 import type { AiConfig } from "@/types/ai";
 
-const KEY_STORAGE_PREFIX = "lappland:ai-key:";
+/** 旧版本双写时使用的 localStorage 前缀（仅用于清理遗留数据） */
+const LEGACY_KEY_PREFIX = "lappland:ai-key:";
 
 /** 会话内存密钥表（刷新即失效） */
 const memoryKeys = new Map<string, string>();
@@ -23,43 +29,42 @@ export function clearMemoryKey(configId: string): void {
   memoryKeys.delete(configId);
 }
 
-/** 本地保存（用户显式选择；仍提示风险） */
-export function saveKeyLocally(configId: string, key: string): void {
+/**
+ * 清理历史遗留的 localStorage 明文密钥（P1-7 / P2-1）。
+ * 返回清理条数；localStorage 不可用时静默忽略。
+ */
+export function clearLegacyLocalKeys(): number {
   try {
-    localStorage.setItem(KEY_STORAGE_PREFIX + configId, key);
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(LEGACY_KEY_PREFIX)) keys.push(key);
+    }
+    for (const key of keys) localStorage.removeItem(key);
+    return keys.length;
   } catch {
-    /* 存储不可用时退化为内存 */
-    memoryKeys.set(configId, key);
+    return 0;
   }
 }
 
-export function loadKeyLocally(configId: string): string | undefined {
-  try {
-    return localStorage.getItem(KEY_STORAGE_PREFIX + configId) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** 清除本地保存的密钥（仅 localStorage；不清除会话内存密钥） */
-export function clearKeyLocally(configId: string): void {
-  try {
-    localStorage.removeItem(KEY_STORAGE_PREFIX + configId);
-  } catch {
-    /* 忽略 */
-  }
-}
-
-/** 同时清除本地与内存密钥（删除配置时使用） */
+/** 同时清除会话内存密钥与遗留本地键（删除配置 / 清空本地数据时使用） */
 export function clearKeyEverywhere(configId: string): void {
-  clearKeyLocally(configId);
   memoryKeys.delete(configId);
+  try {
+    localStorage.removeItem(LEGACY_KEY_PREFIX + configId);
+  } catch {
+    /* localStorage 不可用时忽略 */
+  }
 }
 
-/** 解析生效密钥：本地保存 > 会话内存 */
+/**
+ * 解析生效密钥：
+ * - `local` 策略 → IndexedDB 记录内的 `apiKey`（会话内回退到内存密钥）；
+ * - `memory` 策略 → 仅会话内存。
+ */
 export function resolveApiKey(config: AiConfig): string {
   if (config.apiKeyStorage === "local") {
-    return config.apiKey ?? loadKeyLocally(config.id) ?? "";
+    return config.apiKey ?? getMemoryKey(config.id) ?? "";
   }
   return getMemoryKey(config.id) ?? "";
 }

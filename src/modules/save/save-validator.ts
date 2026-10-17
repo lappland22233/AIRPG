@@ -1,5 +1,5 @@
 /**
- * SaveFile 八步校验：
+ * SaveFile 九步校验：
  * 1. JSON 可解析
  * 2. 顶层结构与 formatVersion（必要时迁移）
  * 3. 必需区块存在且类型正确
@@ -8,13 +8,17 @@
  * 6. 事件链完整性（seq 连续、ID 唯一、时间线归属）
  * 7. 记忆/摘要引用事件存在
  * 8. 权威状态可反序列化且内部一致
+ * 9. 事件载荷 Schema 校验 + 内存试重放（P1-2：畸形载荷不得等到导入后的 load() 才炸）
  */
 
 import type { GameEvent } from "@/types/events";
 import type { ImportValidation, SaveFile } from "@/types/save";
 import { checksumOf } from "@/db/checksum";
 import { validateWorld } from "@/modules/world";
-import { deserializeState } from "@/modules/engine/game-state";
+import { applyEvents, createEmptyState, deserializeState } from "@/modules/engine/game-state";
+import { instantiateQuests } from "@/modules/engine/quest-engine";
+import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
+import { validateAgainstSchema } from "@/modules/engine/schema-validator";
 import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
 import { migrateSave, SAVE_FORMAT_VERSION } from "./save-format";
 
@@ -154,6 +158,45 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
       }
     } catch (error) {
       errors.push(`状态反序列化失败：${(error as Error).message}`);
+    }
+  }
+
+  // ---- 步骤 9：事件载荷 Schema 校验 + 内存试重放 ----
+  // 修前只做「状态可反序列化」：畸形载荷（如 ITEM_ACQUIRED.quantity: "x"）能过校验，
+  // 直到导入后的 load() 才抛错 → 世界永久打不开且已落库无法回滚。
+  if (errors.length === 0) {
+    let unknownTypes = 0;
+    let reported = 0;
+    for (const event of events) {
+      const schema = eventTypeRegistry.schemaOf(event.type);
+      if (!schema) {
+        // 未登记类型 = 插件事件：未安装插件时归约层降级忽略，不算错误
+        unknownTypes += 1;
+        continue;
+      }
+      const check = validateAgainstSchema(event.payload, schema);
+      if (!check.ok) {
+        if (reported < 5) {
+          errors.push(`事件 ${event.type}（seq ${event.seq}）载荷不合法：${check.errors.join("；")}`);
+          reported += 1;
+        }
+      }
+    }
+    if (reported >= 5) errors.push("（更多载荷错误已省略）");
+    if (unknownTypes > 0) {
+      warnings.push(`${unknownTypes} 个事件类型未登记（可能来自未安装的插件），导入后将被忽略`);
+    }
+    if (errors.length === 0) {
+      try {
+        const replayState = createEmptyState(save.world, save.activeTimelineId);
+        instantiateQuests(replayState);
+        const activeEvents = events
+          .filter((e) => e.timelineId === save.activeTimelineId)
+          .sort((a, b) => a.seq - b.seq);
+        applyEvents(replayState, activeEvents);
+      } catch (error) {
+        errors.push(`事件重放失败（导入后该世界将无法打开）：${(error as Error).message}`);
+      }
     }
   }
 

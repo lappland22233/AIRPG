@@ -238,7 +238,8 @@ async function confirmRollback(): Promise<void> {
   if (seq === null || !selectedWorldId.value || !selectedTimelineId.value) return;
   await run(async () => {
     const result = await saveService.rollback(selectedWorldId.value!, selectedTimelineId.value!, seq);
-    return `已回档到 seq ${result.restoredSeq}（删除 ${result.removedEvents} 个事件）`;
+    const proposals = result.removedProposals ?? 0;
+    return `已回档到 seq ${result.restoredSeq}（删除 ${result.removedEvents} 个事件${proposals > 0 ? `、清理 ${proposals} 条待确认提议` : ""}）`;
   });
 }
 

@@ -265,6 +265,30 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     expect(after.map((e) => e.seq).sort((a, b) => a - b)).toEqual([1]);
   });
 
+  it("P1-8：回档清理待确认 AI 提议（防旧卡片落进已回档的时间线）", async () => {
+    await setup(3);
+    const { aiProposalsRepository } = await import("@/db/repositories/ai-proposals-repository");
+    const record = {
+      id: "prop-rollback-1",
+      worldId,
+      timelineId,
+      turnId: "turn-3",
+      batchActionId: "ai-prop-turn-3",
+      index: 0,
+      event: { type: "GOLD_CHANGED", payload: { currencyId: gold(), delta: 10, reason: "测试" }, reason: "测试", importance: "B" as const },
+      tier: "confirm" as const,
+      confirmPrompt: "确认执行？",
+      status: "pending" as const,
+      createdAt: Date.now(),
+    };
+    await aiProposalsRepository.put(record);
+    expect((await aiProposalsRepository.pendingByTimeline(timelineId)).length).toBe(1);
+
+    const result = await rollbackTimeline(worldId, timelineId, 1);
+    expect(result.removedProposals).toBe(1);
+    expect((await aiProposalsRepository.pendingByTimeline(timelineId)).length).toBe(0);
+  });
+
   it("P1-3 修复计划：只读、区分跳号与内容损坏、说明将删除的数据", async () => {
     await setup(3);
     const events = await eventsRepository.byTimeline(timelineId);

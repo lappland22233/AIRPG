@@ -229,7 +229,8 @@ export class GameRuntime {
     const playerCharacter = createPlayerCharacter(world, player);
     playerCharacter.timelineId = timeline.id;
     await runtime.spawnCharacter(playerCharacter);
-    // 世界名册中的初始 NPC：同样走 CHARACTER_SPAWNED 事件，事件溯源重建后依然存在
+    // 世界名册中的初始 NPC：同样走 CHARACTER_SPAWNED 事件，事件溯源重建后依然存在。
+    // 初始关系随角色快照落地（无需额外关系事件、不受单条关系变动上限约束）。
     for (const npc of world.npcs ?? []) {
       await runtime.spawnCharacter(
         createNpcCharacter(world, timeline.id, {
@@ -240,8 +241,27 @@ export class GameRuntime {
           factionId: npc.factionId,
           level: npc.level,
           attributeBonus: npc.attributeBonus,
+          initialRelationship: npc.initialRelationship
+            ? { towardsId: playerCharacter.id, ...npc.initialRelationship }
+            : undefined,
         }),
       );
+    }
+    // 初始队友：名册里勾了 isCompanion 的角色开局即入队（走 COMPANION_RECRUITED 事件）
+    const companions = (world.npcs ?? []).filter((npc) => npc.isCompanion);
+    if (companions.length > 0) {
+      await runtime.submitProposals({
+        actionId: "world-roster-companions",
+        turnId: "startup",
+        events: companions.map((npc) => ({
+          type: "COMPANION_RECRUITED",
+          actorId: playerCharacter.id,
+          targetIds: [npc.id],
+          payload: { characterId: npc.id, role: "初始队友", reason: "开局即同行" },
+          reason: "初始队友",
+          importance: "A" as const,
+        })),
+      });
     }
     return runtime;
   }

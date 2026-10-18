@@ -162,7 +162,20 @@ export function buildStateSceneText(state: GameState): string {
       .map((l) => `${l.name}(${l.id})${l.id === player?.locationId ? "·当前" : ""}`)
       .join("；")}`,
   );
-  lines.push(`【在场角色】${npcsHere.map((n) => `${n.name}（${n.description || "无描述"}）`).join("；") || "无"}`);
+  // 个性提示词（名册 `personality`）：让同一角色在长篇叙事里保持一致的说话风格与价值观
+  const personalityOf = (id: string): string =>
+    (state.world.npcs ?? []).find((n) => n.id === id)?.personality?.trim() ?? "";
+  lines.push(
+    `【在场角色】${
+      npcsHere
+        .map((n) => {
+          const personality = personalityOf(n.id);
+          const base = n.description || "无描述";
+          return `${n.name}（${base}${personality ? `；个性：${personality.slice(0, 80)}` : ""}）`;
+        })
+        .join("；") || "无"
+    }`,
+  );
   // 队伍：队友是有独立意志的角色（不是道具），其位置决定是否「在你身边」
   const partyMembers = state.party
     .map((id) => state.characters.get(id))
@@ -170,7 +183,10 @@ export function buildStateSceneText(state: GameState): string {
   if (partyMembers.length > 0) {
     lines.push(
       `【队伍】${partyMembers
-        .map((m) => `${m.name}（${m.locationId === player?.locationId ? "在你身边" : "在别处"}）`)
+        .map((m) => {
+          const personality = (state.world.npcs ?? []).find((n) => n.id === m.id)?.personality?.trim();
+          return `${m.name}（${m.locationId === player?.locationId ? "在你身边" : "在别处"}${personality ? `；个性：${personality.slice(0, 40)}` : ""}）`;
+        })
         .join("；")}`,
     );
   }

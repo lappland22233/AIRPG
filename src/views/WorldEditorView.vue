@@ -14,6 +14,7 @@ import {
   MAX_LOCATION_COUNT,
   MAX_NPC_COUNT,
   MAX_QUEST_COUNT,
+  generateCompanions,
   generateLocations,
   generateNpcs,
   generateWorldFromBrief,
@@ -55,6 +56,8 @@ const dirty = ref(false);
 const locationCount = ref(DEFAULT_LOCATION_COUNT);
 const npcCount = ref(DEFAULT_NPC_COUNT);
 const questCount = ref(DEFAULT_QUEST_COUNT);
+/** 初始队友生成数量（默认 2） */
+const companionCount = ref(2);
 const generating = ref<"world" | "locations" | "npcs" | null>(null);
 /** 快捷建世界的提示词（可长可短：一句话或整段世界观设定） */
 const worldBrief = ref("");
@@ -129,6 +132,35 @@ async function runQuickWorld(): Promise<void> {
       notes: result.notes,
     };
     showSuccess("AI 已生成世界草稿：请审阅「校验」分区后点「保存」");
+  } catch (e) {
+    showError((e as Error).message);
+  } finally {
+    generating.value = null;
+  }
+}
+
+/** 生成初始队友：含个性提示词与初始关系，全部标记为 isCompanion（开局即入队） */
+async function runGenerateCompanions(): Promise<void> {
+  if (!draft.value) return;
+  generating.value = "npcs";
+  genReport.value = null;
+  try {
+    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
+    const result = await generateCompanions({ world: draft.value, config, count: companionCount.value });
+    draft.value.npcs = [...(draft.value.npcs ?? []), ...result.npcs];
+    const nameOf = (locationId: string): string =>
+      draft.value!.locations.find((l) => l.id === locationId)?.name ?? locationId;
+    genReport.value = {
+      title: `生成初始队友：${result.npcs.length} 人`,
+      lines: result.npcs.map(
+        (n) =>
+          `${n.name}（${nameOf(n.locationId)} · 信任 ${n.initialRelationship?.trust ?? 0} · 好感 ${n.initialRelationship?.favorability ?? 0}）${n.personality ? `：${n.personality}` : ""}`,
+      ),
+      dropped: result.dropped,
+      notes: result.notes,
+    };
+    if (result.npcs.length === 0) showError("AI 没有返回可用队友：请看下方丢弃原因后重试");
+    else showSuccess(`已生成 ${result.npcs.length} 名初始队友（记得点「保存」）`);
   } catch (e) {
     showError((e as Error).message);
   } finally {
@@ -397,6 +429,20 @@ function exportJson(): void {
             <button class="btn btn-primary" :disabled="generating !== null || draft.locations.length === 0" @click="runGenerateNpcs">
               <Sparkles :size="14" /> {{ generating === "npcs" ? "生成中…" : "AI 生成 NPC" }}
             </button>
+          </div>
+          <div class="ai-actions">
+            <label class="field">
+              <span class="label"><Users :size="13" /> 初始队友（1-{{ MAX_NPC_COUNT }}）</span>
+              <input v-model.number="companionCount" class="input" type="number" min="1" :max="MAX_NPC_COUNT" />
+            </label>
+            <button
+              class="btn btn-primary"
+              :disabled="generating !== null || draft.locations.length === 0"
+              @click="runGenerateCompanions"
+            >
+              <Sparkles :size="14" /> {{ generating === "npcs" ? "生成中…" : "AI 生成初始队友" }}
+            </button>
+            <span class="hint">含个性提示词与初始关系（信任/敌意/尊重/好感），生成后开局即在队伍中</span>
           </div>
           <p v-if="draft.locations.length === 0" class="hint">先生成/添加地点，NPC 必须落在某个地点上。</p>
 

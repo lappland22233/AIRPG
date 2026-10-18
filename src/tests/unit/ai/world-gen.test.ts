@@ -7,6 +7,7 @@
 
 import { beforeEach, describe, expect, it, afterEach, vi } from "vitest";
 import {
+  generateCompanions,
   generateLocations,
   generateWorldFromBrief,
   normalizeGeneratedLocations,
@@ -199,6 +200,53 @@ describe("NPC 生成结果的本地校验", () => {
     expect(result.dropped.join("；")).toMatch(/id 非法/);
     expect(result.dropped.join("；")).toMatch(/所在地点不存在/);
     expect(result.dropped.join("；")).toMatch(/名称过长/);
+  });
+
+  it("NPC 扩展字段：个性提示词截断、初始关系钳制、初始队友标记与统计", () => {
+    const result = normalizeGeneratedNpcs(
+      {
+        npcs: [
+          {
+            id: "npc-ally",
+            name: "阿岚",
+            description: "被捡回的猫娘",
+            locationId: homeId(),
+            level: 2,
+            personality: "话".repeat(260),
+            initialRelationship: { trust: 999, hostility: -999, respect: 5, favorability: "高" },
+            isCompanion: true,
+          },
+          { id: "npc-other", name: "摊主", description: "", locationId: homeId(), personality: "爱打听消息" },
+        ],
+      },
+      world,
+      6,
+    );
+    expect(result.npcs).toHaveLength(2);
+    const ally = result.npcs[0];
+    expect(ally.personality?.length).toBe(200); // 截断
+    expect(ally.initialRelationship).toEqual({ trust: 100, hostility: -100, respect: 5, favorability: undefined });
+    expect(ally.isCompanion).toBe(true);
+    // 未给 isCompanion 的角色不会被动变成队友
+    expect(result.npcs[1].isCompanion).toBeUndefined();
+    expect(result.npcs[1].initialRelationship).toBeUndefined();
+    expect(result.notes.join("；")).toMatch(/个性提示词过长/);
+    expect(result.notes.join("；")).toMatch(/其中 1 人被设为初始队友/);
+  });
+
+  it("专属入口：生成初始队友时即使模型漏勾 isCompanion 也会补上", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({
+          npcs: [{ id: "npc-shy", name: "沉默的同伴", description: "话少", locationId: homeId(), level: 2, personality: "只在必要时开口。" }],
+        }) } }],
+      }), { status: 200, headers: { "Content-Type": "application/json" } })),
+    );
+
+    const result = await generateCompanions({ world, config: config(), count: 2 });
+    expect(result.npcs).toHaveLength(1);
+    expect(result.npcs[0].isCompanion).toBe(true);
   });
 
   it("世界里没有地点时全部拒绝并给出可执行提示", () => {

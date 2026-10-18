@@ -42,6 +42,8 @@ const MAX_LOCATION_DESCRIPTION_LENGTH = 400;
 const MAX_TRAVEL_MINUTES = 1440;
 const MAX_NPC_NAME_LENGTH = 20;
 const MAX_NPC_DESCRIPTION_LENGTH = 200;
+/** 个性提示词长度上限（与世界校验和提示词截断同一口径） */
+const MAX_PERSONALITY_LENGTH = 200;
 
 export const DEFAULT_LOCATION_COUNT = 5;
 export const MAX_LOCATION_COUNT = 12;
@@ -186,10 +188,13 @@ export function buildNpcPrompt(world: WorldDefinition, count: number): { system:
       "3. locationId 必须是【已有地点】里的 id；level 为 1-10 的整数；",
       "4. factionId 只能取【阵营】里的 id，没有合适阵营就省略该字段；",
       "5. 至少 1 个 NPC 是「线索 / 委托提供者」（能给出目标或任务方向），确保剧情可以推进；",
-      "6. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
+      "6. personality：每个 NPC 一句个性提示词（≤60 字，写给模型看：说话风格、价值观、忌讳、习惯），用于长篇叙事中保持人格一致；",
+      "7. initialRelationship：对玩家的初始关系，给出 trust/hostility/respect/favorability（-100..100，陌生人全 0；同行者一般为 trust 10-40、favorability 5-30）；",
+      "8. 其中 **1-2 个设为开局队友**（isCompanion: true），并说明他们为什么愿意跟着玩家（同行理由写进 description）；",
+      "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
       "",
       "【输出格式】只输出：",
-      '{"npcs":[{"id":"npc-xxx","name":"…","description":"…","locationId":"loc-yyy","level":2}]}',
+      '{"npcs":[{"id":"npc-xxx","name":"…","description":"…","locationId":"loc-yyy","level":2,"personality":"…","initialRelationship":{"trust":20,"hostility":0,"respect":5,"favorability":10},"isCompanion":true}]}',
     ]
       .filter((line) => line !== "")
       .join("\n"),
@@ -361,9 +366,39 @@ export function normalizeGeneratedNpcs(raw: unknown, world: WorldDefinition, lim
     if (factionId && factionIds.has(factionId)) npc.factionId = factionId;
     else if (factionId) result.notes.push(`NPC「${name}」的阵营不存在，已忽略：${factionId}`);
 
+    // 个性提示词（太长会被提示词截断，这里先截断并记一条说明）
+    const personality = text(item.personality);
+    if (personality) {
+      npc.personality = personality.slice(0, MAX_PERSONALITY_LENGTH);
+      if (personality.length > MAX_PERSONALITY_LENGTH) {
+        result.notes.push(`NPC「${name}」个性提示词过长，已截断到 ${MAX_PERSONALITY_LENGTH} 字`);
+      }
+    }
+
+    // 初始关系：只取有效数值并钳制到 -100..100
+    const relRaw = asRecord(item.initialRelationship);
+    const axis = (key: string): number | undefined => {
+      const value = Number(relRaw[key]);
+      return Number.isFinite(value) ? Math.max(-100, Math.min(100, Math.trunc(value))) : undefined;
+    };
+    const initialRelationship = {
+      trust: axis("trust"),
+      hostility: axis("hostility"),
+      respect: axis("respect"),
+      favorability: axis("favorability"),
+    };
+    if (Object.values(initialRelationship).some((value) => value !== undefined)) {
+      npc.initialRelationship = initialRelationship;
+    }
+
+    if (item.isCompanion === true) npc.isCompanion = true;
+
     result.npcs.push(npc);
     knownNpcIds.add(id);
   }
+
+  const companionCount = result.npcs.filter((npc) => npc.isCompanion).length;
+  if (companionCount > 0) result.notes.push(`其中 ${companionCount} 人被设为初始队友（开局即在队伍中）`);
   return result;
 }
 
@@ -466,6 +501,27 @@ export async function generateLocations(options: {
   return { ...normalizeGeneratedLocations(payload, options.world, count), usage };
 }
 
+/**
+ * 生成初始队友（专注版）：只要愿意跟着玩家的角色，且必须给出个性提示词与初始关系。
+ * 与 `generateNpcs` 的区别：提示词聚焦「同行理由 + 人格 + 初始态度」，并要求全部 isCompanion。
+ */
+export function buildCompanionPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
+  const base = buildNpcPrompt(world, count);
+  return {
+    system: base.system,
+    user: base.user
+      .replace("【任务】请生成", "【任务】请生成可作为**开局队友**的角色（all isCompanion: true）：共")
+      .replace(
+        "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
+        [
+          "9. 每个角色都必须写清「为什么愿意跟着玩家」（救命之恩、共同目标、交易、被驯养、契约、无处可去等），并体现在 description 里；",
+          "10. 队友之间要有差异与摩擦点（性格冲突、立场不同），不要做成一队同质工具人；",
+          "11. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
+        ].join("\n"),
+      ),
+  };
+}
+
 /** 生成 NPC 名册（必须落在已有地点上） */
 export async function generateNpcs(options: {
   world: WorldDefinition;
@@ -482,6 +538,27 @@ export async function generateNpcs(options: {
     options.signal,
   );
   return { ...normalizeGeneratedNpcs(payload, options.world, count), usage };
+}
+
+/** 生成初始队友（含个性提示词与初始关系；全部标记 isCompanion） */
+export async function generateCompanions(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  count?: number;
+  signal?: AbortSignal;
+}): Promise<GeneratedNpcs> {
+  const count = clampCount(options.count, 2, MAX_NPC_COUNT);
+  const { payload, usage } = await callGenerationModel(
+    options.config,
+    buildCompanionPrompt(options.world, count),
+    options.world.id,
+    "生成初始队友",
+    options.signal,
+  );
+  const normalized = normalizeGeneratedNpcs(payload, options.world, count);
+  // 兜底：模型没勾 isCompanion 时按本入口的语义补齐（否则「生成初始队友」却没入队）
+  const companions = normalized.npcs.map((npc) => ({ ...npc, isCompanion: true }));
+  return { ...normalized, npcs: companions, usage };
 }
 
 // ---------------------------------------------------------------------------

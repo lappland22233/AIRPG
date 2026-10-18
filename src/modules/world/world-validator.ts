@@ -151,6 +151,24 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
         err(`npcs.${npc.id}`, `所属势力不存在：${npc.factionId}`);
       }
       if ((npc.level ?? 1) < 1) err(`npcs.${npc.id}`, "NPC 等级必须 ≥ 1");
+      // 个性提示词：进入提示词，写成小作文会挤占上下文（截断是兜底，作者应当自己控制）
+      if (npc.personality && npc.personality.length > MAX_PERSONALITY_LENGTH) {
+        warn(`npcs.${npc.id}`, `个性提示词过长（${npc.personality.length} > ${MAX_PERSONALITY_LENGTH} 字），提示词里会被截断`);
+      }
+      // 初始关系：四维与好感度的取值范围
+      const rel = npc.initialRelationship;
+      if (rel) {
+        for (const [key, value] of Object.entries(rel)) {
+          if (value === undefined) continue;
+          if (!Number.isFinite(value) || value < -100 || value > 100) {
+            err(`npcs.${npc.id}.initialRelationship.${key}`, `初始关系必须在 -100..100：${String(value)}`);
+          }
+        }
+      }
+    }
+    const companions = npcs.filter((npc) => npc.isCompanion);
+    if (companions.length > MAX_INITIAL_COMPANIONS) {
+      warn("npcs", `初始队友 ${companions.length} 人超过建议上限 ${MAX_INITIAL_COMPANIONS} 人（运行时队伍上限为 8）`);
     }
   }
 
@@ -253,6 +271,11 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
 
   return { ok: errors.length === 0, errors, warnings };
 }
+
+/** 个性提示词的建议长度上限（与 prompt-builder 的截断一致） */
+const MAX_PERSONALITY_LENGTH = 200;
+/** 初始队友的建议上限（运行时队伍上限为 8） */
+const MAX_INITIAL_COMPANIONS = 6;
 
 /** 启动检查：世界是否可以开始游戏 */
 export function checkWorldLaunchable(world: WorldDefinition): ValidationResult {

@@ -295,6 +295,18 @@ export interface WeeklyQuestTemplate {
   rewardGiverNpcId?: EntityId;
 }
 
+/** NPC 对玩家的初始关系（四维与好感度；缺省 = 全 0，即陌生人） */
+export interface NpcInitialRelationship {
+  /** 信任（-100..100）：靠做事积累 */
+  trust?: number;
+  /** 敌意（-100..100） */
+  hostility?: number;
+  /** 尊重（-100..100） */
+  respect?: number;
+  /** 好感度（-100..100）：NPC 对玩家，独立于四维 */
+  favorability?: number;
+}
+
 /** 世界 NPC 名册条目（开局按名册生成角色，走 CHARACTER_SPAWNED 事件） */
 export interface NpcDefinition {
   id: EntityId;
@@ -304,6 +316,15 @@ export interface NpcDefinition {
   factionId?: EntityId;
   level?: number;
   attributeBonus?: Record<EntityId, number>;
+  /**
+   * 人物个性提示词：写给模型看的说话风格 / 价值观 / 忌讳 / 习惯（≤200 字）。
+   * 会随【在场角色】与【队伍】一起进入提示词，让该角色在长篇叙事里保持一致的人格。
+   */
+  personality?: string;
+  /** 对玩家的初始关系（开局即写入角色关系表，之后只能由事件推进） */
+  initialRelationship?: NpcInitialRelationship;
+  /** 初始队友：开局即加入队伍（随玩家移动、同地点参战、可被召唤） */
+  isCompanion?: boolean;
 }
 
 export interface NarrativeConfig {

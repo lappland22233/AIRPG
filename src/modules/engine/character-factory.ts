@@ -79,6 +79,18 @@ export interface NpcOptions {
   level?: number;
   attributeBonus?: Record<string, number>;
   dialogueHints?: string[];
+  /**
+   * 初始关系：开局时写入该角色对 `towardsId`（通常是玩家）的四维与好感度。
+   * 走角色快照（CHARACTER_SPAWNED 载荷）落地，因此不需要额外的关系事件、也不受单条关系变动上限约束。
+   */
+  initialRelationship?: {
+    towardsId: string;
+    trust?: number;
+    hostility?: number;
+    respect?: number;
+    affection?: number;
+    favorability?: number;
+  };
 }
 
 export function createNpcCharacter(world: WorldDefinition, timelineId: string, options: NpcOptions): CharacterState {
@@ -121,6 +133,23 @@ export function createNpcCharacter(world: WorldDefinition, timelineId: string, o
     alive: true,
     updatedAt: Date.now(),
   };
+  // 初始关系（四维 + 好感度）：随角色快照落地，重放一致
+  const rel = options.initialRelationship;
+  if (rel) {
+    const clampDim = (value: number | undefined): number =>
+      Math.max(-100, Math.min(100, Math.trunc(value ?? 0)));
+    character.relationships[rel.towardsId] = {
+      dimensions: {
+        trust: clampDim(rel.trust),
+        hostility: clampDim(rel.hostility),
+        respect: clampDim(rel.respect),
+        affection: clampDim(rel.affection),
+      },
+      favorability: clampDim(rel.favorability),
+      updatedAt: Date.now(),
+      sourceEventIds: [],
+    };
+  }
   void options.dialogueHints;
   return character;
 }

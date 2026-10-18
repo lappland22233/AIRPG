@@ -2,15 +2,27 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
+import { Bot, Layers, Sparkles, Users } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { deepClone } from "@/utils/clone";
 import { validateWorld, checkWorldLaunchable } from "@/modules/world";
+import {
+  DEFAULT_LOCATION_COUNT,
+  DEFAULT_NPC_COUNT,
+  MAX_LOCATION_COUNT,
+  MAX_NPC_COUNT,
+  generateLocations,
+  generateNpcs,
+  resolveGenerationConfig,
+} from "@/modules/ai/world-gen-service";
+import type { AiConfig } from "@/types/ai";
 import type { WorldDefinition } from "@/types";
 import WorldBasicSection from "@/components/world/WorldBasicSection.vue";
 import WorldLoreSection from "@/components/world/WorldLoreSection.vue";
 import WorldAttributesSection from "@/components/world/WorldAttributesSection.vue";
 import WorldLocationsSection from "@/components/world/WorldLocationsSection.vue";
+import WorldNpcsSection from "@/components/world/WorldNpcsSection.vue";
 import WorldNarrativeSection from "@/components/world/WorldNarrativeSection.vue";
 
 const route = useRoute();
@@ -23,6 +35,8 @@ const sections = [
   { key: "lore", label: "世界观" },
   { key: "attributes", label: "属性" },
   { key: "locations", label: "地点与连接" },
+  { key: "npcs", label: "NPC 名册" },
+  { key: "ai", label: "AI 生成" },
   { key: "narrative", label: "叙事" },
   { key: "validate", label: "校验" },
 ] as const;
@@ -33,6 +47,77 @@ const activeSection = ref<SectionKey>("basic");
 const draft = ref<WorldDefinition | null>(null);
 const loaded = ref(false);
 const dirty = ref(false);
+
+// ---- AI 生成（地点 / NPC）----
+const locationCount = ref(DEFAULT_LOCATION_COUNT);
+const npcCount = ref(DEFAULT_NPC_COUNT);
+const generating = ref<"locations" | "npcs" | null>(null);
+/** 最近一次生成的结果报告（逐条含丢弃原因与规范化说明） */
+const genReport = ref<{ title: string; lines: string[]; dropped: string[]; notes: string[] } | null>(null);
+const genConfig = ref<AiConfig | null>(null);
+const genConfigError = ref<string | null>(null);
+
+async function detectConfig(): Promise<void> {
+  if (!draft.value) return;
+  try {
+    genConfig.value = await resolveGenerationConfig(draft.value.id);
+    genConfigError.value = null;
+  } catch (e) {
+    genConfig.value = null;
+    genConfigError.value = (e as Error).message;
+  }
+}
+
+/** 生成地点：结果只是候选，作者审阅后自行保存 */
+async function runGenerateLocations(): Promise<void> {
+  if (!draft.value) return;
+  generating.value = "locations";
+  genReport.value = null;
+  try {
+    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
+    const result = await generateLocations({ world: draft.value, config, count: locationCount.value });
+    draft.value.locations.push(...result.locations);
+    draft.value.connections.push(...result.connections);
+    genReport.value = {
+      title: `生成地点：采用 ${result.locations.length} 个、路线 ${result.connections.length} 条`,
+      lines: result.locations.map((l) => `${l.name}（${l.id} · ${l.type} · 危险度 ${l.dangerLevel}${l.discoveredByDefault ? " · 开局起点" : ""}）`),
+      dropped: result.dropped,
+      notes: result.notes,
+    };
+    if (result.locations.length === 0) showError("AI 没有返回可用地点：请看下方丢弃原因后重试");
+    else showSuccess(`已生成 ${result.locations.length} 个地点（记得点「保存」）`);
+  } catch (e) {
+    showError((e as Error).message);
+  } finally {
+    generating.value = null;
+  }
+}
+
+/** 生成 NPC：必须落在已有地点上，因此建议先生成地点 */
+async function runGenerateNpcs(): Promise<void> {
+  if (!draft.value) return;
+  generating.value = "npcs";
+  genReport.value = null;
+  try {
+    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
+    const result = await generateNpcs({ world: draft.value, config, count: npcCount.value });
+    draft.value.npcs = [...(draft.value.npcs ?? []), ...result.npcs];
+    const nameOf = (locationId: string): string =>
+      draft.value!.locations.find((l) => l.id === locationId)?.name ?? locationId;
+    genReport.value = {
+      title: `生成 NPC：采用 ${result.npcs.length} 个`,
+      lines: result.npcs.map((n) => `${n.name}（${n.id} · ${nameOf(n.locationId)} · Lv${n.level}）`),
+      dropped: result.dropped,
+      notes: result.notes,
+    };
+    if (result.npcs.length === 0) showError("AI 没有返回可用 NPC：请看下方丢弃原因后重试");
+    else showSuccess(`已生成 ${result.npcs.length} 个 NPC（记得点「保存」）`);
+  } catch (e) {
+    showError((e as Error).message);
+  } finally {
+    generating.value = null;
+  }
+}
 
 const validation = computed(() => (draft.value ? validateWorld(draft.value) : null));
 const launchable = computed(() => (draft.value ? checkWorldLaunchable(draft.value) : null));
@@ -70,6 +155,8 @@ onMounted(async () => {
     }
   }
   loaded.value = true;
+  // AI 配置探测：没有配置时在「AI 生成」页给出可执行提示（而不是点了按钮才失败）
+  await detectConfig();
 });
 
 watch(draft, () => {
@@ -149,7 +236,68 @@ function exportJson(): void {
         <WorldLoreSection v-else-if="activeSection === 'lore'" v-model="draft" />
         <WorldAttributesSection v-else-if="activeSection === 'attributes'" v-model="draft" />
         <WorldLocationsSection v-else-if="activeSection === 'locations'" v-model="draft" />
+        <WorldNpcsSection v-else-if="activeSection === 'npcs'" v-model="draft" />
         <WorldNarrativeSection v-else-if="activeSection === 'narrative'" v-model="draft" />
+
+        <div v-else-if="activeSection === 'ai'" class="ai-gen">
+          <h3 class="sub-title"><Bot :size="16" /> 用 AI 按世界观生成内容</h3>
+          <p class="hint">
+            读取本世界的「世界观 / 地理 / 社会结构 / 科技与超自然规则」等文本，生成<strong>地点（含旅行路线）</strong>与
+            <strong>NPC 名册</strong>。结果全部经本地校验后才加入草稿：id 唯一性与格式、名称与描述长度、类型白名单、
+            危险度范围、连接必须指向已有地点（不产生孤立地点）、NPC 必须落在已有地点上——不合规的条目会被丢弃并列出原因。
+            生成调用同样计入 AI 用量（token 面板可见）。
+          </p>
+
+          <div v-if="genConfigError" class="ai-warn">
+            <AlertTriangle :size="15" />
+            <span>{{ genConfigError }}</span>
+            <RouterLink class="btn btn-sm" to="/settings/ai">去配置 AI</RouterLink>
+          </div>
+          <p v-else-if="genConfig" class="hint">
+            使用配置：{{ genConfig.modelName }}（{{ genConfig.providerName }}）· 密钥存储：
+            {{ genConfig.apiKeyStorage === "local" ? "本地 IndexedDB（明文）" : "仅本次会话内存" }}
+          </p>
+
+          <div class="ai-actions">
+            <label class="field">
+              <span class="label"><Layers :size="13" /> 地点数量（1-{{ MAX_LOCATION_COUNT }}）</span>
+              <input v-model.number="locationCount" class="input" type="number" min="1" :max="MAX_LOCATION_COUNT" />
+            </label>
+            <button class="btn btn-primary" :disabled="generating !== null" @click="runGenerateLocations">
+              <Sparkles :size="14" /> {{ generating === "locations" ? "生成中…" : "AI 生成地点" }}
+            </button>
+          </div>
+
+          <div class="ai-actions">
+            <label class="field">
+              <span class="label"><Users :size="13" /> NPC 数量（1-{{ MAX_NPC_COUNT }}）</span>
+              <input v-model.number="npcCount" class="input" type="number" min="1" :max="MAX_NPC_COUNT" />
+            </label>
+            <button class="btn btn-primary" :disabled="generating !== null || draft.locations.length === 0" @click="runGenerateNpcs">
+              <Sparkles :size="14" /> {{ generating === "npcs" ? "生成中…" : "AI 生成 NPC" }}
+            </button>
+          </div>
+          <p v-if="draft.locations.length === 0" class="hint">先生成/添加地点，NPC 必须落在某个地点上。</p>
+
+          <div v-if="genReport" class="ai-report" role="status">
+            <strong>{{ genReport.title }}</strong>
+            <ul>
+              <li v-for="(line, i) in genReport.lines" :key="`ok-${i}`">{{ line }}</li>
+            </ul>
+            <template v-if="genReport.notes.length > 0">
+              <p class="hint">规范化处理：</p>
+              <ul class="warn-list">
+                <li v-for="(note, i) in genReport.notes" :key="`note-${i}`">{{ note }}</li>
+              </ul>
+            </template>
+            <template v-if="genReport.dropped.length > 0">
+              <p class="hint">已丢弃（{{ genReport.dropped.length }}）：</p>
+              <ul class="warn-list">
+                <li v-for="(reason, i) in genReport.dropped" :key="`drop-${i}`">{{ reason }}</li>
+              </ul>
+            </template>
+          </div>
+        </div>
 
         <div v-else class="validate-panel">
           <div v-if="launchable?.ok" class="validate-ok">
@@ -324,6 +472,70 @@ function exportJson(): void {
   font-size: var(--text-xs);
   color: var(--accent);
   margin-right: var(--space-2);
+}
+
+/* ---- AI 生成分区 ---- */
+.ai-gen {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.sub-title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-base);
+  color: var(--text-secondary);
+}
+
+.ai-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+
+.ai-actions .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-actions .field .input {
+  width: 120px;
+}
+
+.ai-warn {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: var(--space-3);
+  border: 1px solid var(--warning, #b8860b);
+  border-radius: var(--radius-md, 8px);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.ai-report {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 8px);
+  font-size: var(--text-sm);
+}
+
+.ai-report ul {
+  margin: 0;
+  padding-left: var(--space-5);
+  color: var(--text-secondary);
+}
+
+.ai-report .warn-list {
+  color: var(--text-muted);
 }
 
 @media (max-width: 860px) {

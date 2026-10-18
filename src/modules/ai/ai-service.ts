@@ -19,6 +19,7 @@ import { memoryService } from "@/modules/memory/memory-service";
 import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-checker";
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
+import { writeRequestLog } from "./request-log";
 import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
 import {
   computeNarrativeState,
@@ -304,18 +305,7 @@ export class AiService {
   }
 
   private async writeLog(entry: Omit<RequestLog, "id" | "requestId" | "createdAt">): Promise<RequestLog> {
-    const log: RequestLog = {
-      ...entry,
-      id: `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      requestId: `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-      createdAt: Date.now(),
-    };
-    try {
-      await requestLogsRepository.put(log);
-    } catch {
-      console.warn("[lappland] 请求日志写入失败");
-    }
-    return log;
+    return writeRequestLog(entry);
   }
 }
 

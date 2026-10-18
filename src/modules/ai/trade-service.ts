@@ -32,6 +32,10 @@ export interface TradeTerms {
   receiveGold?: number;
   /** 玩家收到的物品 */
   receiveItems?: TradeItemTerm[];
+  /** 玩家收到的人（成交后加入队伍） */
+  receiveCharacters?: string[];
+  /** 玩家交出的人（成交后离队，随对方离开） */
+  giveCharacters?: string[];
 }
 
 export type TradeDecision = "accept" | "counter" | "refuse";
@@ -46,11 +50,41 @@ export interface TradeDeal {
   terms: TradeTerms;
   /** 任务换物：需要玩家先做出的承诺（成交时写一条 PROMISE_MADE） */
   promise?: { description: string };
+  /** 玩家想要的是「自定义物品」时，AI 现场给出的定义（成交时先 ITEM_ADDED 再交易） */
+  itemDraft?: TradeItemDraft;
+  /** 玩家想要的是「自定义的人」时，AI 现场给出的角色定义（成交时先 NPC_ADDED 再交易） */
+  characterDraft?: TradeCharacterDraft;
 }
 
 export interface TradeWant {
-  itemId: string;
+  /** 已有物品的 id（从世界列表选） */
+  itemId?: string;
+  /** 自定义描述（直接打字，如「半截麻绳」「能撬锁的铁片」）：由 AI 判定世界里是否有这种东西 */
+  description?: string;
+  /** 想要的是「人」：角色 id（现场 NPC 或名册角色） */
+  characterId?: string;
+  /** 想要的是「人」，但用描述表达（如「你们这儿那个猫娘」） */
+  characterDescription?: string;
   quantity: number;
+}
+
+/** AI 为「自定义想要的人」现场给出的角色定义（成交时先走 NPC_ADDED 落地） */
+export interface TradeCharacterDraft {
+  newNpcId: string;
+  name: string;
+  description: string;
+  personality?: string;
+  level?: number;
+}
+
+/** AI 为「自定义想要的东西」现场给出的物品定义（成交时先走 ITEM_ADDED 落地） */
+export interface TradeItemDraft {
+  itemId: string;
+  name: string;
+  description: string;
+  category?: string;
+  rarity?: string;
+  consumable?: boolean;
 }
 
 export interface TradeOffer {
@@ -94,7 +128,16 @@ export function buildTradePrompt(
       `对玩家好感度：${favor}（-100..100）`,
       "",
       "【玩家想要】",
-      itemLine(state, want.itemId) + ` ×${want.quantity}`,
+      want.characterId
+        ? (() => {
+            const target = state.characters.get(want.characterId!);
+            return `一个「人」：${target?.name ?? want.characterId}（${target?.description || "无描述"}）——若愿意，把这个人交给玩家（成为玩家的人/随从）`;
+          })()
+        : want.characterDescription
+          ? `一个「人」：玩家描述为「${want.characterDescription}」（世界里可能没有现成角色，可在 characterDraft 里定义）`
+          : want.itemId
+            ? itemLine(state, want.itemId) + ` ×${want.quantity}`
+            : `玩家自己描述的物品：「${want.description ?? ""}」 ×${want.quantity}（世界物品表里可能没有现成定义）`,
       "",
       "【玩家愿意付出】",
       `金币：${offer.gold ?? 0}`,
@@ -107,9 +150,16 @@ export function buildTradePrompt(
       "3. 玩家只是「愿意去做一件事」时，可用 promise 写一句**可验收**的承诺（如「把北仓库的门锁修好」），并给 items 作为预付或事后交付；",
       "4. 价值参考 buyPrice/sellPrice 与设定里的稀缺度；态度差可以加价，态度好可以抹零；",
       "5. 台词（line）要像这个角色说话，不超过 60 字；reason 一句话说明你为什么这么定价。",
+      "6. 如果玩家想要的东西世界上没有现成定义（或玩家是自定义描述的），你需要在 itemDraft 里给出它的定义：" +
+        "itemId（3-64 位小写字母/数字/连字符/下划线）、name（≤30 字）、description（≤300 字）、" +
+        "可选 category / rarity(common|uncommon|rare|epic|legendary) / consumable；" +
+        "terms.receiveItems 里引用这个 itemId。物品必须符合世界设定（荒地里不会有微芯片）。",
+      "7. 交易标的也可以是「人」：玩家想换一个角色时，用 terms.receiveCharacters 填角色 id（必须是对方有权交出的角色，且符合世界的社会结构——财产、契约仆役、被俘者之类；不能把自由民当货物卖）；" +
+        "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
+        "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
       "",
       "【输出格式】只输出：",
-      '{"decision":"counter","line":"…","reason":"…","terms":{"giveGold":0,"giveItems":[],"receiveGold":0,"receiveItems":[{"itemId":"item-x","quantity":1}]},"promise":{"description":"…"}}',
+      '{"decision":"counter","line":"…","reason":"…","terms":{"giveGold":0,"giveItems":[],"receiveGold":0,"receiveItems":[{"itemId":"item-x","quantity":1}]},"promise":{"description":"…"},"itemDraft":{"itemId":"item-x","name":"…","description":"…","category":"材料","rarity":"common"}}',
     ]
       .filter((line) => line !== "")
       .join("\n"),
@@ -122,6 +172,7 @@ export function normalizeTradeDeal(
   state: GameState,
   want: TradeWant,
   offer: TradeOffer,
+  counterpartyId = "",
 ): { deal: TradeDeal; dropped: string[] } {
   const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const text = (v: unknown, max: number): string => (typeof v === "string" ? v.trim().slice(0, max) : "");
@@ -135,6 +186,77 @@ export function normalizeTradeDeal(
   const playerGold = player ? (player.currencies[state.world.currencies[0]?.id ?? "gold"] ?? 0) : 0;
 
   const termsRaw = item.terms && typeof item.terms === "object" ? (item.terms as Record<string, unknown>) : {};
+
+  // 自定义物品定义（玩家直接打字的想要之物）：结构合法才采用，供 receiveItems 引用
+  const draftRec = item.itemDraft && typeof item.itemDraft === "object" ? (item.itemDraft as Record<string, unknown>) : {};
+  const DRAFT_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
+  const draftId = text(draftRec.itemId, 64);
+  const draftName = text(draftRec.name, 30);
+  let itemDraft: TradeItemDraft | undefined;
+  if (draftId && draftName) {
+    if (!DRAFT_ID_RE.test(draftId)) dropped.push(`自定义物品 id 非法：${draftId}`);
+    else if (state.world.items.some((i) => i.id === draftId)) dropped.push(`自定义物品 id 与已有物品重复：${draftId}`);
+    else {
+      const rarityRaw = text(draftRec.rarity, 20);
+      itemDraft = {
+        itemId: draftId,
+        name: draftName,
+        description: text(draftRec.description, 300),
+        category: text(draftRec.category, 20) || undefined,
+        rarity: ["common", "uncommon", "rare", "epic", "legendary", "unique"].includes(rarityRaw) ? rarityRaw : undefined,
+        consumable: draftRec.consumable === true,
+      };
+    }
+  }
+  const itemExists = (id: string): boolean =>
+    state.world.items.some((i) => i.id === id) || (!!itemDraft && itemDraft.itemId === id);
+
+  // 自定义角色定义（玩家想换「人」但世界没有现成角色）
+  const charRec = item.characterDraft && typeof item.characterDraft === "object" ? (item.characterDraft as Record<string, unknown>) : {};
+  const charDraftId = text(charRec.newNpcId, 64);
+  const charDraftName = text(charRec.name, 20);
+  let characterDraft: TradeCharacterDraft | undefined;
+  if (charDraftId && charDraftName) {
+    if (!DRAFT_ID_RE.test(charDraftId)) dropped.push(`自定义角色 id 非法：${charDraftId}`);
+    else if (state.characters.has(charDraftId)) dropped.push(`自定义角色 id 已存在：${charDraftId}`);
+    else {
+      const levelRaw = Number(charRec.level);
+      characterDraft = {
+        newNpcId: charDraftId,
+        name: charDraftName,
+        description: text(charRec.description, 200),
+        personality: text(charRec.personality, 200) || undefined,
+        level: Number.isFinite(levelRaw) ? Math.min(10, Math.max(1, Math.floor(levelRaw))) : 1,
+      };
+    }
+  }
+  /** 角色引用校验：必须是真实角色（或本次现场定义的角色），不能是玩家自己/谈判对手 */
+  const readCharacters = (value: unknown, side: "give" | "receive", counterpartyId: string): string[] => {
+    const list = Array.isArray(value) ? value : [];
+    const out: string[] = [];
+    for (const entry of list.slice(0, 3)) {
+      const id = text(entry, 64);
+      const exists = state.characters.has(id) || (!!characterDraft && characterDraft.newNpcId === id);
+      if (!id || !exists) {
+        dropped.push(`条款引用了不存在的角色：${id || "(空)"}`);
+        continue;
+      }
+      if (id === counterpartyId) {
+        dropped.push("不能把谈判对手本人作为交易标的");
+        continue;
+      }
+      if (side === "give" && !state.party.includes(id)) {
+        dropped.push(`角色 ${id} 不在你的队伍里，无法交出`);
+        continue;
+      }
+      if (side === "receive" && state.party.includes(id)) {
+        dropped.push(`角色 ${id} 已经在你的队伍里`);
+        continue;
+      }
+      out.push(id);
+    }
+    return out;
+  };
   const readItems = (value: unknown, side: "give" | "receive"): TradeItemTerm[] => {
     const list = Array.isArray(value) ? value : [];
     const out: TradeItemTerm[] = [];
@@ -142,7 +264,7 @@ export function normalizeTradeDeal(
       const rec = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {};
       const itemId = text(rec.itemId, 64);
       const quantity = Math.max(1, Math.min(99, Math.floor(Number(rec.quantity) || 1)));
-      if (!itemId || !state.world.items.some((i) => i.id === itemId)) {
+      if (!itemId || !itemExists(itemId)) {
         dropped.push(`条款引用了不存在的物品：${itemId || "(空)"}`);
         continue;
       }
@@ -178,6 +300,14 @@ export function normalizeTradeDeal(
               const receive = readItems(termsRaw.receiveItems, "receive");
               return receive.length > 0 ? { receiveItems: receive } : {};
             })(),
+            ...(() => {
+              const given = readCharacters(termsRaw.giveCharacters, "give", counterpartyId);
+              return given.length > 0 ? { giveCharacters: given } : {};
+            })(),
+            ...(() => {
+              const received = readCharacters(termsRaw.receiveCharacters, "receive", counterpartyId);
+              return received.length > 0 ? { receiveCharacters: received } : {};
+            })(),
           },
   };
 
@@ -189,6 +319,14 @@ export function normalizeTradeDeal(
   if (deal.decision !== "refuse" && Object.keys(deal.terms).length === 0 && !deal.promise) {
     deal.decision = "refuse";
     deal.reason = deal.reason || "对方没有给出明确条款";
+  }
+  // 自定义物品只在真正交付时才带上（避免「定义了却没给」留下悬空定义）
+  if (itemDraft && (deal.terms.receiveItems ?? []).some((t) => t.itemId === itemDraft!.itemId)) {
+    deal.itemDraft = itemDraft;
+  }
+  // 自定义角色同理：只在真正交付时才带上定义
+  if (characterDraft && (deal.terms.receiveCharacters ?? []).includes(characterDraft.newNpcId)) {
+    deal.characterDraft = characterDraft;
   }
   if (!deal.line) deal.line = deal.decision === "refuse" ? "这笔买卖不划算。" : "成交。";
   void want;
@@ -248,7 +386,7 @@ export async function negotiateTrade(options: {
       status: "success",
       retryCount: response.retryCount,
     });
-    return normalizeTradeDeal(payload, options.state, options.want, options.offer);
+    return normalizeTradeDeal(payload, options.state, options.want, options.offer, options.npcId);
   } catch (error) {
     const aiError = toAiError(error, resolveApiKey(options.config) || undefined);
     await writeRequestLog({

@@ -215,7 +215,62 @@ export const useGameStore = defineStore("game", () => {
     submitting.value = true;
     try {
       const terms = deal.terms;
-      if (Object.keys(terms).length > 0) {
+      const hasGoods = !!(
+        terms.giveGold ||
+        terms.receiveGold ||
+        (terms.giveItems ?? []).length ||
+        (terms.receiveItems ?? []).length
+      );
+      // 现场定义的角色：先落地（NPC_ADDED），否则后续入队事件会引用不存在的角色
+      if (deal.characterDraft) {
+        await runtime.submitProposals({
+          actionId: `trade-npc-${turnId}` as GameAction["id"],
+          turnId,
+          events: [
+            {
+              type: "NPC_ADDED",
+              actorId: player.value.id,
+              targetIds: [],
+              payload: {
+                newNpcId: deal.characterDraft.newNpcId,
+                name: deal.characterDraft.name,
+                description: deal.characterDraft.description,
+                personality: deal.characterDraft.personality,
+                locationId: player.value.locationId,
+                level: deal.characterDraft.level,
+                reason: "交易中换来的人",
+              },
+              reason: "交易角色定义",
+              importance: "A",
+            },
+          ],
+        });
+      }
+      if (hasGoods) {
+        // 自定义物品：先把定义落地（ITEM_ADDED），否则 trade 会因为「物品不存在」被原子校验拒绝
+        if (deal.itemDraft) {
+          await runtime.submitProposals({
+            actionId: `trade-item-${turnId}` as GameAction["id"],
+            turnId,
+            events: [
+              {
+                type: "ITEM_ADDED",
+                actorId: player.value.id,
+                payload: {
+                  itemId: deal.itemDraft.itemId,
+                  name: deal.itemDraft.name,
+                  description: deal.itemDraft.description,
+                  category: deal.itemDraft.category,
+                  rarity: deal.itemDraft.rarity,
+                  consumable: deal.itemDraft.consumable,
+                  reason: "交易中现场定义的物品",
+                },
+                reason: "交易物品定义",
+                importance: "A",
+              },
+            ],
+          });
+        }
         const result = await runtime.submit({
           type: "trade",
           actorId: player.value.id,
@@ -249,25 +304,47 @@ export const useGameStore = defineStore("game", () => {
         await generateNarration(result.events, turnId);
         return { ok: true, events: result.events.map((e) => e.type) };
       }
-      // 只有承诺、没有物权转移：单独发一条承诺事件
+      // 角色转移 + 承诺（非物权的部分）：换来的人入队、交出去的人离队
+      const extraEvents: ProposedEvent[] = [];
+      for (const id of deal.terms.receiveCharacters ?? []) {
+        extraEvents.push({
+          type: "COMPANION_RECRUITED",
+          actorId: player.value.id,
+          targetIds: [id],
+          payload: { characterId: id, role: "交易得来", reason: "交易的一部分" },
+          reason: "交易换来的人",
+          importance: "A",
+        });
+      }
+      for (const id of deal.terms.giveCharacters ?? []) {
+        extraEvents.push({
+          type: "COMPANION_DISMISSED",
+          actorId: player.value.id,
+          targetIds: [id],
+          payload: { characterId: id, reason: "交易中交出的同伴" },
+          reason: "交出同伴",
+          importance: "A",
+        });
+      }
       if (deal.promise) {
-        const promiseResult = await runtime.submitProposals({
-          actionId: `trade-promise-${turnId}` as GameAction["id"],
+        extraEvents.push({
+          type: "PROMISE_MADE",
+          actorId: player.value.id,
+          targetIds: [npcId],
+          payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
+          reason: "答应替对方做事",
+          importance: "B",
+        });
+      }
+      if (extraEvents.length > 0) {
+        const extra = await runtime.submitProposals({
+          actionId: `trade-extra-${turnId}` as GameAction["id"],
           turnId,
-          events: [
-            {
-              type: "PROMISE_MADE",
-              actorId: player.value.id,
-              targetIds: [npcId],
-              payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
-              reason: "答应替对方做事",
-              importance: "B",
-            },
-          ],
+          events: extraEvents,
         });
         applySnapshot();
-        await generateNarration(promiseResult.events, turnId);
-        return { ok: true, events: promiseResult.events.map((e) => e.type) };
+        await generateNarration(extra.events, turnId);
+        return { ok: true, events: extra.events.map((e) => e.type) };
       }
       return { ok: false, error: "条款为空" };
     } catch (e) {

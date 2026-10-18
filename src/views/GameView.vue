@@ -101,6 +101,11 @@ const tradeWantId = ref<string | null>(null);
 const tradeWantQty = ref(1);
 const tradeGold = ref(0);
 const tradeService = ref("");
+/** 自定义想要的物品（直接打字，世界物品表里没有也行） */
+const tradeWantText = ref("");
+/** 想换的「人」：从在场 NPC 里选，或直接描述 */
+const tradeWantNpcId = ref<string | null>(null);
+const tradeWantCharDesc = ref("");
 const tradeDeal = ref<TradeDeal | null>(null);
 const tradeError = ref<string | null>(null);
 
@@ -117,17 +122,26 @@ const tradeTermsText = computed(() => {
 });
 
 async function negotiate(): Promise<void> {
-  if (!tradeNpcId.value || !tradeWantId.value || game.submitting) return;
+  if (!tradeNpcId.value || game.submitting) return;
   tradeError.value = null;
   tradeDeal.value = null;
-  const result = await game.negotiateTrade(
-    tradeNpcId.value,
-    { itemId: tradeWantId.value, quantity: Math.max(1, tradeWantQty.value || 1) },
-    {
-      gold: Math.max(0, tradeGold.value || 0),
-      service: tradeService.value.trim() || undefined,
-    },
-  );
+  const quantity = Math.max(1, tradeWantQty.value || 1);
+  // 交易标的优先级：指定的「人」→ 描述的人 → 选中的物品 → 描述的物品
+  const want = tradeWantNpcId.value
+    ? { characterId: tradeWantNpcId.value, quantity: 1 }
+    : tradeWantCharDesc.value.trim()
+      ? { characterDescription: tradeWantCharDesc.value.trim(), quantity: 1 }
+      : tradeWantId.value
+        ? { itemId: tradeWantId.value, quantity }
+        : { description: tradeWantText.value.trim(), quantity };
+  if (!want.itemId && !want.characterId && !("description" in want && want.description) && !("characterDescription" in want && want.characterDescription)) {
+    tradeError.value = "先说明你想要什么（物品或人）";
+    return;
+  }
+  const result = await game.negotiateTrade(tradeNpcId.value, want, {
+    gold: Math.max(0, tradeGold.value || 0),
+    service: tradeService.value.trim() || undefined,
+  });
   if (!result.ok || !result.deal) {
     tradeError.value = result.error ?? "协商失败";
     return;
@@ -433,6 +447,11 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <template v-if="tradeDeal">
             <p class="hint">「{{ tradeDeal.line }}」</p>
             <p class="hint">{{ tradeTermsText }}</p>
+            <p v-if="(tradeDeal.terms.receiveCharacters ?? []).length > 0" class="hint">
+              对方会交给你：
+              {{ tradeDeal.terms.receiveCharacters!.map((id) => game.characters.find((c) => c.id === id)?.name ?? id).join("、") }}
+              （成交后加入队伍）
+            </p>
             <p v-if="tradeDeal.promise" class="hint">对方要求：{{ tradeDeal.promise.description }}</p>
             <p v-if="tradeDeal.reason" class="hint">理由：{{ tradeDeal.reason }}</p>
             <div class="chips">
@@ -453,13 +472,21 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
               <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" />
               <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" />
               <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" />
-              <button
-                class="btn btn-sm"
-                :disabled="!tradeNpcId || !tradeWantId || game.submitting"
-                @click="negotiate"
-              >
+              <button class="btn btn-sm" :disabled="!tradeNpcId || game.submitting" @click="negotiate">
                 <Sparkles :size="13" /> 协商
               </button>
+            </div>
+            <div class="chips">
+              <input v-model="tradeWantText" class="input" placeholder="想要的物品（可直接打字，如「半截麻绳」）" />
+            </div>
+            <div class="chips">
+              <select v-model="tradeWantNpcId" class="select">
+                <option :value="null">或者，想要一个人（选在场的人）</option>
+                <option v-for="n in game.npcsHere.filter((x) => x.id !== tradeNpcId)" :key="`tn-${n.id}`" :value="n.id">
+                  {{ n.name }}
+                </option>
+              </select>
+              <input v-model="tradeWantCharDesc" class="input" placeholder="或描述这个人（如「你们这儿的猫娘」）" />
             </div>
             <p v-if="tradeError" class="error-text"><AlertTriangle :size="13" /> {{ tradeError }}</p>
             <p class="hint">AI 会按世界观与对方性格接受、还价或拒绝；条款里的物权转移仍由引擎校验（物品/金币必须真实持有）。</p>

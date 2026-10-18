@@ -170,6 +170,8 @@ describe("上下文预算与降级", () => {
 
   function fakeState(): GameState {
     return {
+      dynamicLocations: [],
+      dynamicConnections: [],
       worldId: "w1",
       timelineId: "main",
       world: {

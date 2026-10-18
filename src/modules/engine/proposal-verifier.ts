@@ -72,6 +72,18 @@ const HIDDEN_EVENT_TYPES = new Set(["NPC_LEARNED_FACT"]);
 /** 载荷中的地点引用键（checkReferences 的通用键表不含地点，这里补齐） */
 const LOCATION_PAYLOAD_KEYS = ["toLocationId", "fromLocationId", "locationId"];
 
+/**
+ * 动态地点守卫常量（LOCATION_ADDED）。
+ * 产品要求「随剧情自由生长、不限量」，因此这里**不做数量/频率限制**，
+ * 只对结构做硬约束：合法且未占用的 id、有界的名称与描述、类型白名单、危险度与通行时间范围、
+ * 以及**必须连接到已有地点**（否则新地点不可达，地图上会成为一个死岛）。
+ */
+const LOCATION_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
+const LOCATION_TYPES: ReadonlySet<string> = new Set(["town", "wilderness", "dungeon", "interior", "special"]);
+const MAX_LOCATION_NAME_LENGTH = 30;
+const MAX_LOCATION_DESCRIPTION_LENGTH = 400;
+const MAX_TRAVEL_MINUTES = 1440;
+
 const OK: VerifyResult = { ok: true };
 
 function fail(reason: string): VerifyResult {
@@ -225,6 +237,41 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!holder) return fail(`知识注入的目标角色不存在：${holderId}`);
       if (!holder.alive) return fail(`已死亡角色不可能获得新知识：${holder.name}`);
       if (!String(p.sourceEventId ?? "")) return fail("知识事实缺少来源事件（sourceEventId），拒绝凭空注入");
+      return OK;
+    }
+    case "LOCATION_ADDED": {
+      const newId = String(p.newLocationId ?? "");
+      if (!LOCATION_ID_RE.test(newId)) {
+        return fail(`新地点 id 非法（需 3-64 位小写字母/数字/连字符/下划线）：${newId}`);
+      }
+      if (state.world.locations.some((l) => l.id === newId)) return fail(`地点已存在：${newId}`);
+      const name = String(p.name ?? "").trim();
+      if (!name) return fail("新地点缺少名称");
+      if (name.length > MAX_LOCATION_NAME_LENGTH) {
+        return fail(`地点名称过长（上限 ${MAX_LOCATION_NAME_LENGTH} 字）：${name}`);
+      }
+      const description = String(p.description ?? "").trim();
+      if (!description) return fail(`新地点「${name}」缺少描述`);
+      if (description.length > MAX_LOCATION_DESCRIPTION_LENGTH) {
+        return fail(`地点「${name}」描述过长（上限 ${MAX_LOCATION_DESCRIPTION_LENGTH} 字）`);
+      }
+      const type = String(p.type ?? "");
+      if (!LOCATION_TYPES.has(type)) {
+        return fail(`地点类型非法：${type}（可选 town/wilderness/dungeon/interior/special）`);
+      }
+      const danger = Number(p.dangerLevel);
+      if (!Number.isFinite(danger) || danger < 0 || danger > 10) {
+        return fail(`危险度必须是 0-10 的有限数：${String(p.dangerLevel)}`);
+      }
+      const fromId = String(p.fromLocationId ?? "");
+      if (!fromId) return fail(`新地点「${name}」必须指明连接起点 fromLocationId（否则不可到达）`);
+      if (fromId === newId) return fail("新地点不能连接到自身");
+      // 存在性另有通用载荷地点引用检查（LOCATION_PAYLOAD_KEYS）覆盖，这里再兜一次给出更明确的原因
+      if (!state.world.locations.some((l) => l.id === fromId)) return fail(`连接起点不存在：${fromId}`);
+      const minutes = Number(p.travelMinutes);
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_TRAVEL_MINUTES) {
+        return fail(`通行时间必须是 1-${MAX_TRAVEL_MINUTES} 分钟之间：${String(p.travelMinutes)}`);
+      }
       return OK;
     }
     case "ITEM_CONSUMED": {

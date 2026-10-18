@@ -10,6 +10,8 @@ import type {
   EntityId,
   GameEvent,
   ItemInstance,
+  LocationConnection,
+  LocationDefinition,
   LocationRuntime,
   PromiseRecord,
   ProposedEvent,
@@ -38,6 +40,13 @@ export interface GameState {
   quests: Map<string, QuestState>;
   /** key = locationId */
   locationRuntime: Map<string, LocationRuntime>;
+  /**
+   * 运行时由 AI（`LOCATION_ADDED`）新增的地点：与 `world.locations` 双写（便于全部既有查询零改造），
+   * 额外保留一份叠加层以随快照/导出持久化——世界文档本身保持作者原始定义不变。
+   */
+  dynamicLocations: LocationDefinition[];
+  /** 与 dynamicLocations 同批新增的连接 */
+  dynamicConnections: LocationConnection[];
   factionRelations: Record<string, number>;
   promises: PromiseRecord[];
   worldTime: number;
@@ -73,6 +82,8 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     itemInstances: new Map(),
     quests: new Map(),
     locationRuntime,
+    dynamicLocations: [],
+    dynamicConnections: [],
     factionRelations,
     promises: [],
     worldTime: world.ruleset.time.startWorldTime,
@@ -89,6 +100,9 @@ export function serializeState(state: GameState): SerializedGameState {
     quests: [...state.quests.values()].map((q) => deepClone(q)),
     items: [...state.itemInstances.values()].map((i) => deepClone(i)),
     locations: [...state.locationRuntime.values()].map((l) => deepClone(l)),
+    // 动态新增地点随快照持久化（见 SerializedGameState 注释：快照之后的回放不含更早的 LOCATION_ADDED）
+    addedLocations: state.dynamicLocations.map((l) => deepClone(l)),
+    addedConnections: state.dynamicConnections.map((c) => deepClone(c)),
     worldTime: state.worldTime,
     turnCount: state.turnCount,
     lastEventSeq: state.lastEventSeq,
@@ -101,12 +115,27 @@ export function serializeState(state: GameState): SerializedGameState {
 }
 
 /** 反序列化 */
-export function deserializeState(serialized: SerializedGameState, world: WorldDefinition, timelineId: TimelineId): GameState {  const state = createEmptyState(world, timelineId);
+export function deserializeState(serialized: SerializedGameState, world: WorldDefinition, timelineId: TimelineId): GameState {
+  const state = createEmptyState(world, timelineId);
   for (const c of serialized.characters) state.characters.set(c.id, c);
   for (const q of serialized.quests) state.quests.set(q.id, q);
   for (const i of serialized.items) state.itemInstances.set(i.id, i);
+  // 动态新增地点：叠加回世界（去重：世界文档若已含同 id 则只补叠加层，避免重复地点）
+  const addedLocations = serialized.addedLocations ?? [];
+  const addedConnections = serialized.addedConnections ?? [];
+  if (addedLocations.length > 0 || addedConnections.length > 0) {
+    const known = new Set(state.world.locations.map((l) => l.id));
+    const knownConnections = new Set(state.world.connections.map((c) => c.id));
+    state.world = {
+      ...state.world,
+      locations: [...state.world.locations, ...addedLocations.filter((l) => !known.has(l.id))],
+      connections: [...state.world.connections, ...addedConnections.filter((c) => !knownConnections.has(c.id))],
+    };
+    state.dynamicLocations = addedLocations;
+    state.dynamicConnections = addedConnections;
+  }
   state.locationRuntime = new Map(serialized.locations.map((l) => [l.locationId, l]));
-  for (const loc of world.locations) {
+  for (const loc of state.world.locations) {
     if (!state.locationRuntime.has(loc.id)) {
       state.locationRuntime.set(loc.id, {
         id: uuid(),
@@ -169,6 +198,8 @@ export function cloneGameState(state: GameState): GameState {
     itemInstances: new Map([...state.itemInstances].map(([k, v]) => [k, deepClone(v)])),
     quests: new Map([...state.quests].map(([k, v]) => [k, deepClone(v)])),
     locationRuntime: new Map([...state.locationRuntime].map(([k, v]) => [k, deepClone(v)])),
+    dynamicLocations: deepClone(state.dynamicLocations),
+    dynamicConnections: deepClone(state.dynamicConnections),
     factionRelations: { ...state.factionRelations },
     promises: deepClone(state.promises),
     worldTime: state.worldTime,
@@ -193,6 +224,52 @@ function recalc(state: GameState, character: CharacterState): void {
 export function applyEvent(state: GameState, event: GameEvent): void {
   const p = event.payload;
   switch (event.type) {
+    case "LOCATION_ADDED": {
+      // AI 随剧情新增地点（auto 层级）。归约是**幂等**的：同 id 已存在则整体忽略
+      // ——重放/快照叠加都会再次遇到同一事件，重复 push 会造成地点重复与连接翻倍。
+      const newLocationId = String(p.newLocationId);
+      if (!newLocationId || state.world.locations.some((l) => l.id === newLocationId)) break;
+      const fromLocationId = String(p.fromLocationId);
+      if (!fromLocationId || !state.world.locations.some((l) => l.id === fromLocationId)) break;
+
+      const dangerRaw = Number(p.dangerLevel);
+      const location: LocationDefinition = {
+        id: newLocationId,
+        name: String(p.name),
+        description: String(p.description),
+        type: (String(p.type) as LocationDefinition["type"]) ?? "special",
+        dangerLevel: Number.isFinite(dangerRaw) ? Math.min(10, Math.max(0, Math.floor(dangerRaw))) : 1,
+        // 由剧情「走到/听说」而产生的地点，视为已发现（否则地图上永远未探索）
+        discoveredByDefault: true,
+      };
+      const minutesRaw = Number(p.travelMinutes);
+      const connection: LocationConnection = {
+        id: `conn-${fromLocationId}-${newLocationId}`,
+        fromId: fromLocationId,
+        toId: newLocationId,
+        travelMinutes: Number.isFinite(minutesRaw) ? Math.min(1440, Math.max(1, Math.floor(minutesRaw))) : 15,
+        bidirectional: p.bidirectional !== false,
+      };
+
+      // 双写：world（既有查询零改造）+ 叠加层（随快照/导出持久化）
+      state.world = {
+        ...state.world,
+        locations: [...state.world.locations, location],
+        connections: [...state.world.connections, connection],
+      };
+      state.dynamicLocations = [...state.dynamicLocations, location];
+      state.dynamicConnections = [...state.dynamicConnections, connection];
+      state.locationRuntime.set(location.id, {
+        id: uuid(),
+        worldId: state.worldId,
+        timelineId: state.timelineId,
+        locationId: location.id,
+        discovered: true,
+        visitedCount: 0,
+        occurredEventIds: [],
+      });
+      break;
+    }
     case "PLAYER_MOVED": {
       const c = requireCharacter(state, String(event.actorId));
       const to = String(p.toLocationId);

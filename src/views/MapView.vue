@@ -10,6 +10,8 @@ const worldId = computed(() => route.params.worldId as string);
 
 onMounted(() => game.ensureGame(worldId.value));
 
+const dynamicIds = computed(() => new Set(game.dynamicLocationIds));
+
 const locationRows = computed(() =>
   (game.world?.locations ?? []).map((loc) => {
     const runtime = game.locations.find((l) => l.locationId === loc.id);
@@ -18,6 +20,8 @@ const locationRows = computed(() =>
       discovered: runtime?.discovered ?? loc.discoveredByDefault,
       visited: runtime?.visitedCount ?? 0,
       current: game.player?.locationId === loc.id,
+      // AI 随剧情新增的地点（LOCATION_ADDED）单独标注，便于区分作者定义与运行时生长
+      generated: dynamicIds.value.has(loc.id),
     };
   }),
 );
@@ -42,6 +46,7 @@ const connections = computed(() => game.world?.connections ?? []);
             <span class="loc-name"><MapPin :size="13" /> {{ row.loc.name }}</span>
             <span class="chip" v-if="row.current">当前</span>
             <span class="chip" :class="row.discovered ? 'chip-success' : 'chip-warning'">{{ row.discovered ? "已发现" : "未探索" }}</span>
+            <span v-if="row.generated" class="chip chip-info" title="随剧情由 AI 生成的地点">AI 生成</span>
             <span class="hint">到访 {{ row.visited }} 次</span>
           </li>
         </ul>

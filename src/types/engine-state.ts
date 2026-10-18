@@ -11,6 +11,10 @@ export interface GameState {
   itemInstances: Map<string, import("./character").ItemInstance>;
   quests: Map<string, import("./quests").QuestState>;
   locationRuntime: Map<string, import("./character").LocationRuntime>;
+  /** 运行时动态新增的地点（LOCATION_ADDED 归约产物；对应 modules/engine/game-state.ts 的同名字段） */
+  dynamicLocations: import("./world").LocationDefinition[];
+  /** 与 dynamicLocations 同批新增的连接 */
+  dynamicConnections: import("./world").LocationConnection[];
   factionRelations: Record<string, number>;
   promises: import("./character").PromiseRecord[];
   worldTime: number;

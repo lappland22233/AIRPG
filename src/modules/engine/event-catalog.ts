@@ -25,6 +25,7 @@ const object = (properties: Record<string, JsonSchema>, required: string[] = [])
 
 const num: JsonSchema = { type: "number" };
 const str: JsonSchema = { type: "string" };
+const bool: JsonSchema = { type: "boolean" };
 const idStr: JsonSchema = { type: "string", description: "实体 ID" };
 const idArray: JsonSchema = { type: "array", items: { type: "string" } };
 
@@ -162,6 +163,30 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     payloadSchema: object({ questId: idStr }, ["questId"]),
     importance: "B",
     defaultTier: "conditional",
+  },
+  {
+    type: "LOCATION_ADDED",
+    description:
+      "随剧情新增一个地点（叙事推进到未知区域、临时场所、NPC 据点时使用）。" +
+      "必须给出唯一的新地点 id、名称（≤30 字）、描述（≤400 字）、类型（town/wilderness/dungeon/interior/special）、" +
+      "危险度 0-10、以及连接起点 fromLocationId（必须是已有地点 id，通常为玩家当前所在地点）、通行分钟 travelMinutes（1-1440）；" +
+      "bidirectional 缺省为 true（双向连通）。新地点一经落地即出现在地图上并可直接前往。",
+    payloadSchema: object(
+      {
+        newLocationId: idStr,
+        name: str,
+        description: str,
+        type: str,
+        dangerLevel: num,
+        fromLocationId: idStr,
+        travelMinutes: num,
+        bidirectional: bool,
+        reason: str,
+      },
+      ["newLocationId", "name", "description", "type", "dangerLevel", "fromLocationId", "travelMinutes"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
   },
   {
     type: "QUEST_UNLOCKED",

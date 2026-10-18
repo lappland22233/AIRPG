@@ -10,7 +10,7 @@ import type { GameEvent, ProposedEvent } from "./events";
 import type { EventPermissionTier } from "./ai";
 import type { MemoryRecord, SummaryRecord } from "./memory";
 import type { QuestState } from "./quests";
-import type { WorldDefinition } from "./world";
+import type { LocationConnection, LocationDefinition, WorldDefinition } from "./world";
 
 export interface TimelineMeta {
   id: TimelineId;
@@ -29,6 +29,13 @@ export interface SerializedGameState {
   quests: QuestState[];
   items: ItemInstance[];
   locations: LocationRuntime[];
+  /**
+   * 运行时动态新增的地点（`LOCATION_ADDED` 归约产物；世界文档保持作者原始定义，不含它们）。
+   * 快照/导出必须带上，否则「快照之后的增量回放」会丢掉这些地点（事件在快照之前已不再重放）。
+   */
+  addedLocations?: LocationDefinition[];
+  /** 动态新增的连接（与 addedLocations 同批写入） */
+  addedConnections?: LocationConnection[];
   worldTime: number;
   turnCount: number;
   lastEventSeq: number;

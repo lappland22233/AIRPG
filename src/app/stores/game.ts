@@ -63,6 +63,8 @@ export const useGameStore = defineStore("game", () => {
   const endingId = ref<string | null>(null);
   /** 待确认的 AI 提议（confirm 级；工作流状态，不进 GameState） */
   const proposals = ref<AiProposalRecord[]>([]);
+  /** 运行时由 AI 新增的地点 id（LOCATION_ADDED 归约产物；地图页据此标注「AI 生成」） */
+  const dynamicLocationIds = ref<string[]>([]);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -105,6 +107,10 @@ export const useGameStore = defineStore("game", () => {
     player.value = characters.value.find((c) => c.kind === "player") ?? null;
     quests.value = [...state.quests.values()].map((q) => deepClone(q));
     locations.value = [...state.locationRuntime.values()].map((l) => deepClone(l));
+    // 世界定义以运行时状态为准：AI 新增的地点（LOCATION_ADDED）会并入 state.world，
+    // 地图/可达地点/目标指引都读 world，故每次提交后同步一次（世界文档本身保持作者原文）
+    world.value = state.world;
+    dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     revision.value += 1;
   }
 
@@ -646,6 +652,7 @@ export const useGameStore = defineStore("game", () => {
     characters,
     quests,
     locations,
+    dynamicLocationIds,
     entries,
     worldTime,
     turnCount,

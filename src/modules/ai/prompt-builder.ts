@@ -4,7 +4,7 @@
  * 以便利用供应商 Prompt 缓存（阶段 5 完善缓存键与统计）。
  */
 
-import type { AiConfig, CharacterState, GameAction } from "@/types";
+import type { AiConfig, CharacterState, GameAction, LocationDefinition } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_STORY_RESPONSE_SCHEMA } from "./output-schema";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
@@ -155,6 +155,13 @@ export function buildStateSceneText(state: GameState): string {
     if (relations) lines.push(`关系：${relations}`);
   }
   lines.push(`【地点】${location?.name ?? "未知"}——${location?.description ?? ""}`);
+  // 已知地点清单：供 AI 选择 LOCATION_ADDED.fromLocationId（必须是已有地点 id）以及判断可达范围。
+  // 条数有上限（当前 → 可达 → 动态新增 → 其余），避免随世界规模线性增长撑爆上下文预算。
+  lines.push(
+    `【已知地点】${promptLocationList(state)
+      .map((l) => `${l.name}(${l.id})${l.id === player?.locationId ? "·当前" : ""}`)
+      .join("；")}`,
+  );
   lines.push(`【在场角色】${npcsHere.map((n) => `${n.name}（${n.description || "无描述"}）`).join("；") || "无"}`);
   if (activeQuests.length > 0) {
     lines.push("【进行中的任务】");
@@ -171,6 +178,32 @@ export function buildStateSceneText(state: GameState): string {
   }
   lines.push(`【世界时间】第 ${Math.floor(state.worldTime / (24 * 60)) + 1} 天`);
   return lines.join("\n");
+}
+
+/** 提示词中列出的地点条数上限（控制上下文预算） */
+const MAX_PROMPT_LOCATIONS = 12;
+
+/**
+ * 提示词用的已知地点清单（确定性顺序）：当前地点 → 与当前相连的地点 → 运行时动态新增的地点 → 其余。
+ * AI 需要它才能为 `LOCATION_ADDED` 指定合法的 `fromLocationId`。
+ */
+export function promptLocationList(state: GameState): LocationDefinition[] {
+  const player = findPlayer(state);
+  const current = player?.locationId;
+  const reachable = new Set<string>();
+  if (current) {
+    for (const conn of state.world.connections) {
+      if (conn.fromId === current) reachable.add(conn.toId);
+      if (conn.toId === current) reachable.add(conn.fromId);
+    }
+  }
+  const dynamicIds = new Set(state.dynamicLocations.map((l) => l.id));
+  const rank = (id: string): number => (id === current ? 0 : reachable.has(id) ? 1 : dynamicIds.has(id) ? 2 : 3);
+  return state.world.locations
+    .map((loc, index) => ({ loc, index }))
+    .sort((a, b) => rank(a.loc.id) - rank(b.loc.id) || a.index - b.index)
+    .slice(0, MAX_PROMPT_LOCATIONS)
+    .map((entry) => entry.loc);
 }
 
 /** 输出约束文本 */

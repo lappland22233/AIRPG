@@ -6,7 +6,7 @@
  * 物品存在、数量足够、货币足够），承诺走 `PROMISE_MADE` 事件，因此不会凭空造物。
  */
 
-import type { AiConfig } from "@/types/ai";
+import { AiServiceError, type AiConfig } from "@/types/ai";
 import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
@@ -334,6 +334,30 @@ export function normalizeTradeDeal(
   return { deal, dropped };
 }
 
+/** 宽容解析交易 JSON：去代码围栏 / 截取首个对象 / 修尾逗号（模型三种最常见的坏格式） */
+export function parseTradePayload(content: string): unknown {
+  const extracted = extractJsonPayload(content);
+  const attempts = [extracted, extracted.replace(/,\s*([}\]])/g, "$1")];
+  for (const text of attempts) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      /* 继续尝试 */
+    }
+  }
+  const start = content.indexOf("{");
+  const end = content.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const sliced = content.slice(start, end + 1).replace(/,\s*([}\]])/g, "$1");
+    try {
+      return JSON.parse(sliced);
+    } catch {
+      /* 失败 */
+    }
+  }
+  throw new Error("invalid json");
+}
+
 export async function negotiateTrade(options: {
   state: GameState;
   npcId: string;
@@ -355,7 +379,7 @@ export async function negotiateTrade(options: {
         ],
         temperature: 0.7,
         topP: options.config.topP,
-        maxTokens: 1200,
+        maxTokens: 1600,
         jsonMode: true,
         stream: false,
         extraParams: options.config.extraParams,
@@ -368,11 +392,15 @@ export async function negotiateTrade(options: {
       options.signal,
       { maxRetries: 2 },
     );
+    // 解析：容忍代码围栏、前后废话、尾逗号（模型最常见的三种坏格式）
+    const content = response.content ?? "";
     let payload: unknown;
     try {
-      payload = JSON.parse(extractJsonPayload(response.content));
+      payload = parseTradePayload(content);
     } catch {
-      throw new Error("协商失败：AI 返回的不是有效 JSON（可重试）");
+      throw new Error(
+        `协商失败：AI 返回的不是有效 JSON（响应 ${content.length} 字，${content.trim().startsWith("{") ? "看起来像 JSON 但解析失败" : "不是 JSON 结构"}，可重试或换个模型）`,
+      );
     }
     await writeRequestLog({
       worldId: options.state.worldId,
@@ -388,6 +416,25 @@ export async function negotiateTrade(options: {
     });
     return normalizeTradeDeal(payload, options.state, options.want, options.offer, options.npcId);
   } catch (error) {
+    // 已经是可读的业务错误（如「AI 返回的不是有效 JSON」）不要被 toAiError 脱敏成「未知错误」
+    if (!(error instanceof AiServiceError)) {
+      const message = error instanceof Error ? error.message : String(error);
+      await writeRequestLog({
+        worldId: options.state.worldId,
+        timelineId: options.state.timelineId,
+        turnId: "trade",
+        providerId: options.config.providerName,
+        modelName: options.config.modelName,
+        promptVersion: TRADE_PROMPT_VERSION,
+        usage: {},
+        durationMs: Date.now() - startedAt,
+        status: "error",
+        retryCount: 0,
+        errorType: "invalid_json",
+        errorMessageSanitized: message.slice(0, 200),
+      });
+      throw message.startsWith("协商失败") ? new Error(message) : new Error(`协商失败：${message}`);
+    }
     const aiError = toAiError(error, resolveApiKey(options.config) || undefined);
     await writeRequestLog({
       worldId: options.state.worldId,

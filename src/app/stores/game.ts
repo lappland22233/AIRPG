@@ -71,6 +71,8 @@ export const useGameStore = defineStore("game", () => {
   const dynamicLocationIds = ref<string[]>([]);
   /** 本局 AI 用量（token 口径；来源是持久化的请求日志，每次叙事生成后刷新） */
   const usage = ref<UsageReport | null>(null);
+  /** 队伍成员 id（由 COMPANION_RECRUITED / COMPANION_DISMISSED 归约写入权威状态） */
+  const partyIds = ref<string[]>([]);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -117,8 +119,28 @@ export const useGameStore = defineStore("game", () => {
     // 地图/可达地点/目标指引都读 world，故每次提交后同步一次（世界文档本身保持作者原文）
     world.value = state.world;
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
+    partyIds.value = [...state.party];
     revision.value += 1;
   }
+
+  /** 队伍成员（角色对象；按加入顺序） */
+  const partyMembers = computed(() =>
+    partyIds.value
+      .map((id) => characters.value.find((c) => c.id === id))
+      .filter((c): c is CharacterState => !!c),
+  );
+
+  /** 可招募对象：当前地点、存活、不在队伍中的 NPC */
+  const recruitableNpcs = computed(() =>
+    characters.value.filter(
+      (c) => c.kind === "npc" && c.alive && c.locationId === player.value?.locationId && !partyIds.value.includes(c.id),
+    ),
+  );
+
+  /** 可被召唤的队友：在队伍中、存活、且不在玩家身边 */
+  const summonableMembers = computed(() =>
+    partyMembers.value.filter((c) => c.alive && c.locationId !== player.value?.locationId),
+  );
 
   /**
    * 重新解析 AI 配置（无需刷新页面）。
@@ -714,6 +736,9 @@ export const useGameStore = defineStore("game", () => {
     aiEnabled,
     isReady,
     playerLocation,
+    partyMembers,
+    recruitableNpcs,
+    summonableMembers,
     npcsHere,
     reachableLocations,
     activeQuests,

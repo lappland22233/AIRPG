@@ -163,6 +163,23 @@ export function buildStateSceneText(state: GameState): string {
       .join("；")}`,
   );
   lines.push(`【在场角色】${npcsHere.map((n) => `${n.name}（${n.description || "无描述"}）`).join("；") || "无"}`);
+  // 队伍：队友是有独立意志的角色（不是道具），其位置决定是否「在你身边」
+  const partyMembers = state.party
+    .map((id) => state.characters.get(id))
+    .filter((c): c is CharacterState => !!c && c.alive);
+  if (partyMembers.length > 0) {
+    lines.push(
+      `【队伍】${partyMembers
+        .map((m) => `${m.name}（${m.locationId === player?.locationId ? "在你身边" : "在别处"}）`)
+        .join("；")}`,
+    );
+  }
+  // 招募 / 召唤的「合理用法」由世界设定决定：这句规则保证 AI 不会给无魔法的世界塞法术召唤
+  lines.push(
+    "【队伍规则】招募队友需对方在场且自愿（可用报酬、人情、救命之恩、条件交换等说服）；" +
+      "召唤随从的表现形式必须贴合世界设定——无超自然力量的世界用呼喊、哨声、传讯、信号、宠物呼唤或机械联络，" +
+      "只有设定允许超自然时才可用法术或仪式。队友保留自己的意志与好感度，不得写成绝对服从的工具。",
+  );
   if (activeQuests.length > 0) {
     lines.push("【进行中的任务】");
     for (const q of activeQuests) {

@@ -318,7 +318,15 @@ export class GameRuntime {
     const player = this.getPlayer();
     if (!player) throw new Error("没有玩家角色");
     const seed = (Date.now() ^ (this.state.turnCount * 7919)) >>> 0;
-    const { combat, events } = startCombat(this.state, [player.id], enemyIds, seed);
+    // 队伍参战：同地点的存活队友自动加入己方阵营（在别处的队友来不及赶到，可用「召唤随从」先集结）
+    const allies = [
+      player.id,
+      ...this.state.party.filter((id) => {
+        const member = this.state.characters.get(id);
+        return !!member && member.alive && member.locationId === player.locationId;
+      }),
+    ];
+    const { combat, events } = startCombat(this.state, allies, enemyIds, seed);
     const previousCombat = this.combat;
     const previousRandom = this.random;
     this.combat = combat;

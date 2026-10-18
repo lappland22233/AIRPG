@@ -15,6 +15,8 @@ export interface GameState {
   dynamicLocations: import("./world").LocationDefinition[];
   /** 与 dynamicLocations 同批新增的连接 */
   dynamicConnections: import("./world").LocationConnection[];
+  /** 队伍成员（角色 id） */
+  party: string[];
   factionRelations: Record<string, number>;
   promises: import("./character").PromiseRecord[];
   worldTime: number;

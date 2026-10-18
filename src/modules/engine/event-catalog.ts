@@ -165,6 +165,33 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "conditional",
   },
   {
+    type: "COMPANION_RECRUITED",
+    description:
+      "招募队友：让一个在场且存活的 NPC 加入玩家队伍（随玩家移动、参与战斗、可被召唤到身边）。" +
+      "**如何招募由世界设定决定**（付报酬、交换条件、救命之恩、驯服、激活契约等），reason 里写清入队理由；" +
+      "加入后该角色仍保留自己的属性与好感度，队伍关系不等于所有权。",
+    payloadSchema: object({ characterId: idStr, role: str, reason: str }, ["characterId"]),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "COMPANION_DISMISSED",
+    description: "队友离队：从队伍中移除（离开、散伙、被赶走、契约终止等），reason 里写清原因。",
+    payloadSchema: object({ characterId: idStr, reason: str }, ["characterId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
+    type: "COMPANION_SUMMONED",
+    description:
+      "召唤随从：把队伍成员唤到玩家身边（其所在地点变为玩家所在地点）。" +
+      "**表现形式必须贴合世界设定**：无超自然力量的世界走呼喊/哨声/传讯/信号弹/宠物呼唤/机械召唤，允许超自然的世界才可用法术或仪式；" +
+      "mode 写清这次是怎么召唤的，minutes 为集结所需时间（1-240，用于时间推进）。",
+    payloadSchema: object({ characterId: idStr, mode: str, minutes: num, reason: str }, ["characterId"]),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
     type: "LOCATION_ADDED",
     description:
       "随剧情新增一个地点（叙事推进到未知区域、临时场所、NPC 据点时使用）。" +

@@ -21,6 +21,9 @@ import { canTransition } from "./quest-transitions";
 import { SeedableRandom } from "./random-source";
 import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "@/modules/relations/favorability";
 
+/** 招募队友带来的信任提升（与对话同源：关系只能由事件推进；上限共用 DIALOGUE_TRUST_CEILING） */
+const RECRUIT_TRUST_GAIN = 2;
+
 /** 行动执行上下文（管道构造，含活跃战斗） */
 export interface ActionContext {
   state: GameState;
@@ -351,6 +354,123 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         const quantity = Number(input.parameters.quantity ?? 1);
         const reason = String(input.parameters.reason ?? "系统给予");
         return buildAcquireEvents(state, input.actorId, itemId, quantity, reason);
+      },
+    },
+    {
+      type: "recruit_companion",
+      label: "招募队友",
+      description: "让同地点且存活的 NPC 加入队伍（随你移动、参与战斗、可被召唤到身边）",
+      parameterSchema: {
+        type: "object",
+        properties: { characterId: { type: "string" }, role: { type: "string", maxLength: 20 } },
+        required: ["characterId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state } = ctxOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        const target = state.characters.get(requireParam(input.parameters, "characterId"));
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        if (!target) throw new Error("招募对象不存在");
+        if (target.id === actor.id) throw new Error("不能招募自己");
+        if (!target.alive) throw new Error(`${target.name} 已死亡，无法加入`);
+        if (target.locationId !== actor.locationId) throw new Error(`${target.name} 不在当前地点（先去找他）`);
+        if (state.party.includes(target.id)) throw new Error(`${target.name} 已在队伍中`);
+        const events: ProposedEvent[] = [
+          {
+            type: "COMPANION_RECRUITED",
+            actorId: actor.id,
+            targetIds: [target.id],
+            payload: {
+              characterId: target.id,
+              role: String(input.parameters.role ?? ""),
+              reason: "玩家招募",
+            },
+            reason: "招募队友",
+            importance: "A",
+          },
+        ];
+        // 并肩同行提升信任（关系只能由事件推进，故入队即写一条关系事件）
+        const currentTrust = target.relationships[actor.id]?.dimensions.trust ?? 0;
+        if (currentTrust < DIALOGUE_TRUST_CEILING) {
+          events.push({
+            type: "RELATION_CHANGED",
+            actorId: actor.id,
+            targetIds: [target.id],
+            payload: { subjectId: target.id, targetId: actor.id, dimension: "trust", delta: RECRUIT_TRUST_GAIN },
+            reason: "并肩同行增进了信任",
+            importance: "C",
+          });
+        }
+        return events;
+      },
+    },
+    {
+      type: "dismiss_companion",
+      label: "队友离队",
+      description: "让队伍成员离队（不改变其所在地点）",
+      parameterSchema: {
+        type: "object",
+        properties: { characterId: { type: "string" }, reason: { type: "string", maxLength: 100 } },
+        required: ["characterId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state } = ctxOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const target = state.characters.get(requireParam(input.parameters, "characterId"));
+        if (!target) throw new Error("队友不存在");
+        if (!state.party.includes(target.id)) throw new Error(`${target.name} 不在队伍中`);
+        return [
+          {
+            type: "COMPANION_DISMISSED",
+            actorId: actor.id,
+            targetIds: [target.id],
+            payload: { characterId: target.id, reason: String(input.parameters.reason ?? "玩家示意离队") },
+            reason: "队友离队",
+            importance: "B",
+          },
+        ];
+      },
+    },
+    {
+      type: "summon_companion",
+      label: "召唤随从",
+      description: "把队伍成员唤到身边；表现形式由世界观决定（呼喊、哨声、传讯、信号、宠物呼唤等）",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          characterId: { type: "string" },
+          minutes: { type: "number", minimum: 1, maximum: 240 },
+          mode: { type: "string", maxLength: 100 },
+        },
+        required: ["characterId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state } = ctxOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const target = state.characters.get(requireParam(input.parameters, "characterId"));
+        if (!target) throw new Error("随从不存在");
+        if (!target.alive) throw new Error(`${target.name} 已死亡，无法响应召唤`);
+        if (!state.party.includes(target.id)) throw new Error(`${target.name} 不在队伍中（先招募才能召唤）`);
+        if (target.locationId === actor.locationId) throw new Error(`${target.name} 已在你身边`);
+        const minutesRaw = Number(input.parameters.minutes ?? 15);
+        const minutes = Number.isFinite(minutesRaw) ? Math.min(240, Math.max(1, Math.floor(minutesRaw))) : 15;
+        const mode = String(input.parameters.mode ?? "");
+        return [
+          {
+            type: "COMPANION_SUMMONED",
+            actorId: actor.id,
+            targetIds: [target.id],
+            payload: { characterId: target.id, mode, minutes },
+            reason: mode ? `召唤随从（${mode}）` : "召唤随从",
+            importance: "B",
+          },
+          ...buildTimeAdvanceEvents(state, minutes, `等待 ${target.name} 赶来`),
+        ];
       },
     },
     {

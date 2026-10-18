@@ -47,6 +47,11 @@ export interface GameState {
   dynamicLocations: LocationDefinition[];
   /** 与 dynamicLocations 同批新增的连接 */
   dynamicConnections: LocationConnection[];
+  /**
+   * 队伍成员（角色 id，按加入顺序）。队伍成员会随玩家移动、参与战斗、可被召唤到身边。
+   * 加入与离队一律经 `COMPANION_RECRUITED` / `COMPANION_DISMISSED` 事件归约写入。
+   */
+  party: string[];
   factionRelations: Record<string, number>;
   promises: PromiseRecord[];
   worldTime: number;
@@ -84,6 +89,7 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     locationRuntime,
     dynamicLocations: [],
     dynamicConnections: [],
+    party: [],
     factionRelations,
     promises: [],
     worldTime: world.ruleset.time.startWorldTime,
@@ -103,6 +109,7 @@ export function serializeState(state: GameState): SerializedGameState {
     // 动态新增地点随快照持久化（见 SerializedGameState 注释：快照之后的回放不含更早的 LOCATION_ADDED）
     addedLocations: state.dynamicLocations.map((l) => deepClone(l)),
     addedConnections: state.dynamicConnections.map((c) => deepClone(c)),
+    party: [...state.party],
     worldTime: state.worldTime,
     turnCount: state.turnCount,
     lastEventSeq: state.lastEventSeq,
@@ -148,6 +155,7 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
       });
     }
   }
+  state.party = [...(serialized.party ?? [])];
   state.factionRelations = { ...serialized.factionRelations };
   state.promises = serialized.promises.map((p) => ({ ...p }));
   state.worldTime = serialized.worldTime;
@@ -200,6 +208,7 @@ export function cloneGameState(state: GameState): GameState {
     locationRuntime: new Map([...state.locationRuntime].map(([k, v]) => [k, deepClone(v)])),
     dynamicLocations: deepClone(state.dynamicLocations),
     dynamicConnections: deepClone(state.dynamicConnections),
+    party: [...state.party],
     factionRelations: { ...state.factionRelations },
     promises: deepClone(state.promises),
     worldTime: state.worldTime,
@@ -224,6 +233,28 @@ function recalc(state: GameState, character: CharacterState): void {
 export function applyEvent(state: GameState, event: GameEvent): void {
   const p = event.payload;
   switch (event.type) {
+    case "COMPANION_RECRUITED": {
+      const companion = state.characters.get(String(p.characterId));
+      if (!companion || !companion.alive) break;
+      if (!state.party.includes(companion.id)) state.party = [...state.party, companion.id];
+      break;
+    }
+    case "COMPANION_DISMISSED": {
+      const id = String(p.characterId);
+      if (state.party.includes(id)) state.party = state.party.filter((memberId) => memberId !== id);
+      break;
+    }
+    case "COMPANION_SUMMONED": {
+      // 召唤 = 把队友带到玩家身边（地点对齐）；时间推进由行动层另行发出 WORLD_TIME_ADVANCED，
+      // 归约器只做确定性的事实变更，保证重放一致
+      const companion = state.characters.get(String(p.characterId));
+      const player = [...state.characters.values()].find((c) => c.kind === "player");
+      if (!companion || !companion.alive || !player) break;
+      companion.locationId = player.locationId;
+      const runtime = state.locationRuntime.get(companion.locationId);
+      if (runtime) runtime.visitedCount += 1;
+      break;
+    }
     case "LOCATION_ADDED": {
       // AI 随剧情新增地点（auto 层级）。归约是**幂等**的：同 id 已存在则整体忽略
       // ——重放/快照叠加都会再次遇到同一事件，重复 push 会造成地点重复与连接翻倍。
@@ -280,6 +311,15 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         runtime.visitedCount += 1;
         runtime.lastVisitedAt = state.worldTime;
         runtime.occurredEventIds.push(event.id);
+      }
+      // 队伍跟随：玩家移动时队伍成员同行（归约期同步 = 确定性重放一致；
+      // 不为每个队友单独写事件以免日志膨胀——队伍成员集合本身也在事件日志里，
+      // 因此「谁在哪」仍可由重放完全重建）。
+      if (c.kind === "player") {
+        for (const memberId of state.party) {
+          const member = state.characters.get(memberId);
+          if (member && member.alive) member.locationId = to;
+        }
       }
       break;
     }

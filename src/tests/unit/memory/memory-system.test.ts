@@ -172,6 +172,7 @@ describe("上下文预算与降级", () => {
     return {
       dynamicLocations: [],
       dynamicConnections: [],
+      party: [],
       worldId: "w1",
       timelineId: "main",
       world: {

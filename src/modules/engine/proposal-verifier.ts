@@ -84,6 +84,11 @@ const MAX_LOCATION_NAME_LENGTH = 30;
 const MAX_LOCATION_DESCRIPTION_LENGTH = 400;
 const MAX_TRAVEL_MINUTES = 1440;
 
+/** 队伍上限（平衡守卫：队伍过大会让战斗与叙述都失去焦点；离队后可再次招募） */
+const MAX_PARTY_SIZE = 8;
+/** 召唤队友的最长集结时间（分钟） */
+const MAX_SUMMON_MINUTES = 240;
+
 const OK: VerifyResult = { ok: true };
 
 function fail(reason: string): VerifyResult {
@@ -237,6 +242,40 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!holder) return fail(`知识注入的目标角色不存在：${holderId}`);
       if (!holder.alive) return fail(`已死亡角色不可能获得新知识：${holder.name}`);
       if (!String(p.sourceEventId ?? "")) return fail("知识事实缺少来源事件（sourceEventId），拒绝凭空注入");
+      return OK;
+    }
+    case "COMPANION_RECRUITED": {
+      const target = state.characters.get(String(p.characterId ?? ""));
+      if (!target) return fail(`招募对象不存在：${String(p.characterId)}`);
+      if (target.kind === "player") return fail("不能把玩家自己招募为队友");
+      if (!target.alive) return fail(`${target.name} 已死亡，无法加入队伍`);
+      if (state.party.includes(target.id)) return fail(`${target.name} 已在队伍中`);
+      if (state.party.length >= MAX_PARTY_SIZE) {
+        return fail(`队伍已满（上限 ${MAX_PARTY_SIZE} 人），请先让部分队友离队`);
+      }
+      // 招募必须在场：与行动层同一口径（远程书信式招募不作为一种既有机制偷偷放行）
+      const actor = state.characters.get(String(event.actorId ?? ""));
+      if (actor && actor.locationId !== target.locationId) {
+        return fail(`${target.name} 不在 ${actor.name} 所在的地点`);
+      }
+      return OK;
+    }
+    case "COMPANION_DISMISSED": {
+      const id = String(p.characterId ?? "");
+      if (!state.party.includes(id)) return fail(`该角色不在队伍中：${id}`);
+      return OK;
+    }
+    case "COMPANION_SUMMONED": {
+      const target = state.characters.get(String(p.characterId ?? ""));
+      if (!target) return fail(`召唤目标不存在：${String(p.characterId)}`);
+      if (!target.alive) return fail(`${target.name} 已死亡，无法响应召唤`);
+      if (!state.party.includes(target.id)) {
+        return fail(`${target.name} 不在队伍中：只有队友才能被召唤到身边`);
+      }
+      const minutes = Number(p.minutes);
+      if (p.minutes !== undefined && (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_SUMMON_MINUTES)) {
+        return fail(`集结时间必须是 1-${MAX_SUMMON_MINUTES} 分钟：${String(p.minutes)}`);
+      }
       return OK;
     }
     case "LOCATION_ADDED": {

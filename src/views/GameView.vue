@@ -280,6 +280,48 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             </div>
           </section>
 
+        <!-- 队伍：招募队友 / 召唤随从 / 离队（招募需对方在场，召唤把队友唤到身边） -->
+        <section class="action-group">
+          <h3><Users :size="14" /> 队伍（{{ game.partyMembers.length }}）</h3>
+          <ul v-if="game.partyMembers.length > 0" class="party-list">
+            <li v-for="m in game.partyMembers" :key="m.id">
+              <span class="party-name">{{ m.name }}</span>
+              <span class="hint">Lv{{ m.level }} · HP {{ m.hp }}/{{ m.maxHp }}</span>
+              <span class="chip" :class="m.locationId === game.player?.locationId ? 'chip-success' : 'chip-warning'">
+                {{ m.locationId === game.player?.locationId ? "在身边" : "在别处" }}
+              </span>
+              <button
+                v-if="m.locationId !== game.player?.locationId"
+                class="btn btn-sm"
+                :disabled="game.submitting"
+                :title="`把 ${m.name} 唤到身边（表现形式由世界观决定）`"
+                @click="run('summon_companion', { characterId: m.id, minutes: 15 })"
+              >
+                <Sparkles :size="13" /> 召唤
+              </button>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting" @click="run('dismiss_companion', { characterId: m.id })">
+                离队
+              </button>
+            </li>
+          </ul>
+          <p v-else class="hint">队伍为空。与在场的 NPC 交谈后可以招募他为队友。</p>
+
+          <template v-if="game.recruitableNpcs.length > 0">
+            <p class="hint">可招募（在同一地点）：</p>
+            <div class="chips">
+              <button
+                v-for="npc in game.recruitableNpcs"
+                :key="npc.id"
+                class="btn btn-sm"
+                :disabled="game.submitting"
+                @click="run('recruit_companion', { characterId: npc.id })"
+              >
+                <Users :size="13" /> 招募 {{ npc.name }}
+              </button>
+            </div>
+          </template>
+        </section>
+
         <section class="action-group">
           <h3><MessageCircle :size="14" /> 交谈</h3>
           <div class="chips">
@@ -371,6 +413,28 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 /* 底部通栏：AI token 消耗面板（横跨三栏） */
 .usage-wrap {
   grid-column: 1 / -1;
+}
+
+/* 队伍列表 */
+.party-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.party-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-sm);
+}
+
+.party-name {
+  font-weight: 600;
 }
 
 .col {

@@ -36,6 +36,8 @@ export interface SerializedGameState {
   addedLocations?: LocationDefinition[];
   /** 动态新增的连接（与 addedLocations 同批写入） */
   addedConnections?: LocationConnection[];
+  /** 队伍成员（角色 id；缺省 = 空队伍，旧存档兼容） */
+  party?: string[];
   worldTime: number;
   turnCount: number;
   lastEventSeq: number;

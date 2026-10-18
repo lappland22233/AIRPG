@@ -40,10 +40,10 @@ export const MAX_AI_GOLD_DELTA = 1000;
 export const MAX_DAMAGE_HP_RATIO = 1;
 
 /** AI 单条世界时间推进上限（分钟，7 天）：防一次提议把时间推到极远并触发全部定时事件 */
-export const MAX_AI_TIME_ADVANCE_MINUTES = 7 * 24 * 60;
+export const MAX_AI_TIME_ADVANCE_MINUTES = 30 * 24 * 60;
 
 /** AI 单条经验授予上限（与 MAX_AI_GOLD_DELTA 同级的保守常量，防一次授予天文数字经验） */
-export const MAX_AI_EXP_GAIN = 10000;
+export const MAX_AI_EXP_GAIN = 50000;
 
 /** AI 单条状态效果持续回合上限（remainingTurns） */
 export const MAX_AI_STATUS_EFFECT_TURNS = 1000;
@@ -86,6 +86,14 @@ const MAX_TRAVEL_MINUTES = 1440;
 
 /** 队伍上限（平衡守卫：队伍过大会让战斗与叙述都失去焦点；离队后可再次招募） */
 const MAX_PARTY_SIZE = 8;
+
+/** AI 即兴新增角色/物品的结构上限（防止把超长文本写进权威状态与提示词） */
+const MAX_ADDED_NPC_NAME_LENGTH = 20;
+const MAX_ADDED_NPC_DESCRIPTION_LENGTH = 200;
+const MAX_ADDED_NPC_PERSONALITY_LENGTH = 200;
+const MAX_ADDED_ITEM_NAME_LENGTH = 30;
+const MAX_ADDED_ITEM_DESCRIPTION_LENGTH = 300;
+const ITEM_RARITIES: ReadonlySet<string> = new Set(["common", "uncommon", "rare", "epic", "legendary", "unique"]);
 /** 召唤队友的最长集结时间（分钟） */
 const MAX_SUMMON_MINUTES = 240;
 
@@ -242,6 +250,57 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!holder) return fail(`知识注入的目标角色不存在：${holderId}`);
       if (!holder.alive) return fail(`已死亡角色不可能获得新知识：${holder.name}`);
       if (!String(p.sourceEventId ?? "")) return fail("知识事实缺少来源事件（sourceEventId），拒绝凭空注入");
+      return OK;
+    }
+    case "NPC_ADDED": {
+      // AI 即兴新增角色：结构必须合法（id 唯一、地点存在、长度有界）；不做「是否合理」的判断
+      const newId = String(p.newNpcId ?? "");
+      if (!LOCATION_ID_RE.test(newId)) return fail(`新角色 id 非法：${newId || "(空)"}`);
+      if (state.characters.has(newId)) return fail(`角色已存在：${newId}`);
+      const name = String(p.name ?? "").trim();
+      if (!name) return fail("新角色缺少名称");
+      if (name.length > MAX_ADDED_NPC_NAME_LENGTH) return fail(`新角色名称过长（>${MAX_ADDED_NPC_NAME_LENGTH} 字）`);
+      const description = String(p.description ?? "").trim();
+      if (!description) return fail(`新角色「${name}」缺少描述`);
+      if (description.length > MAX_ADDED_NPC_DESCRIPTION_LENGTH) {
+        return fail(`新角色「${name}」描述过长（>${MAX_ADDED_NPC_DESCRIPTION_LENGTH} 字）`);
+      }
+      const personality = String(p.personality ?? "");
+      if (personality.length > MAX_ADDED_NPC_PERSONALITY_LENGTH) {
+        return fail(`新角色「${name}」个性提示词过长（>${MAX_ADDED_NPC_PERSONALITY_LENGTH} 字）`);
+      }
+      const locationId = String(p.locationId ?? "");
+      if (!state.world.locations.some((l) => l.id === locationId)) {
+        return fail(`新角色「${name}」的地点不存在：${locationId || "(空)"}`);
+      }
+      const level = Number(p.level);
+      const levelCap = state.world.ruleset.formulas.levelCap;
+      if (p.level !== undefined && (!Number.isFinite(level) || level < 1 || level > levelCap)) {
+        return fail(`新角色等级必须在 1-${levelCap}：${String(p.level)}`);
+      }
+      const factionId = String(p.factionId ?? "");
+      if (factionId && !state.world.factions.some((f) => f.id === factionId)) {
+        return fail(`新角色的阵营不存在：${factionId}`);
+      }
+      if (p.isCompanion === true && state.party.length >= MAX_PARTY_SIZE) {
+        return fail(`队伍已满（上限 ${MAX_PARTY_SIZE} 人），新角色不能直接入队`);
+      }
+      return OK;
+    }
+    case "ITEM_ADDED": {
+      const itemId = String(p.itemId ?? "");
+      if (!LOCATION_ID_RE.test(itemId)) return fail(`新物品 id 非法：${itemId || "(空)"}`);
+      if (state.world.items.some((i) => i.id === itemId)) return fail(`物品已存在：${itemId}`);
+      const name = String(p.name ?? "").trim();
+      if (!name) return fail("新物品缺少名称");
+      if (name.length > MAX_ADDED_ITEM_NAME_LENGTH) return fail(`新物品名称过长（>${MAX_ADDED_ITEM_NAME_LENGTH} 字）`);
+      const description = String(p.description ?? "").trim();
+      if (!description) return fail(`新物品「${name}」缺少描述`);
+      if (description.length > MAX_ADDED_ITEM_DESCRIPTION_LENGTH) {
+        return fail(`新物品「${name}」描述过长（>${MAX_ADDED_ITEM_DESCRIPTION_LENGTH} 字）`);
+      }
+      const rarity = String(p.rarity ?? "");
+      if (rarity && !ITEM_RARITIES.has(rarity)) return fail(`新物品稀有度非法：${rarity}`);
       return OK;
     }
     case "COMPANION_RECRUITED": {

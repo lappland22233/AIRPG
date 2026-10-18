@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import {
   Swords,
@@ -34,6 +34,34 @@ import { favorabilityOf, favorabilityTier, type FavorabilityTier, type Favorabil
 
 const route = useRoute();
 const game = useGameStore();
+/** 剧情流容器（自动滚动目标） */
+const streamRef = ref<HTMLElement | null>(null);
+
+/**
+ * 自动滚到最新剧情（修复「主要剧情栏不会自动滚动」）：
+ * - 新条目 / 流式增量（revision）都会触发；
+ * - 只在用户贴近底部时跟随，避免打断向上回看历史；
+ * - 首次加载强制落到底部。
+ */
+function scrollStreamToBottom(force = false): void {
+  const el = streamRef.value;
+  if (!el) return;
+  const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  if (force || distanceToBottom < 160) el.scrollTop = el.scrollHeight;
+}
+
+watch(
+  () => [game.entries.length, game.revision] as const,
+  async () => {
+    await nextTick();
+    scrollStreamToBottom();
+  },
+);
+
+onMounted(async () => {
+  await nextTick();
+  scrollStreamToBottom(true);
+});
 const tutorial = useTutorialStore();
 const { goal, recommendations } = useGoalGuidance();
 const { showError } = useToast();
@@ -63,6 +91,23 @@ async function run(type: string, parameters: Record<string, unknown> = {}, targe
   if (game.submitting) return;
   const result = await game.submitAction(type, parameters, targetIds);
   if (!result.ok) showError(result.error ?? "行动失败");
+}
+
+/** 开战（敌人为同地点的 NPC；同地点队友自动参战） */
+async function startFight(enemyId: string): Promise<void> {
+  if (game.submitting) return;
+  const result = await game.startCombat([enemyId]);
+  if (!result.ok) showError(result.error ?? "无法开战");
+}
+
+/** 回合制战斗行动（攻击/防御/物品/撤退） */
+async function combatAction(
+  kind: "attack" | "defend" | "item" | "flee",
+  payload: { targetId?: string; itemId?: string; skillId?: string } = {},
+): Promise<void> {
+  if (game.submitting) return;
+  const result = await game.combatAct(kind, payload);
+  if (!result.ok) showError(result.error ?? "战斗行动失败");
 }
 
 async function runCustom(): Promise<void> {
@@ -213,7 +258,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             <p>{{ game.currentEnding.description }}</p>
           </div>
         </div>
-        <div class="stream">
+        <div ref="streamRef" class="stream">
           <article v-for="entry in game.entries" :key="entry.id" class="entry">
             <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
             <p class="narration">{{ entry.narration }}</p>
@@ -330,12 +375,74 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
-        <section class="action-group">
+        <!-- 战斗：回合制（按速度轮流行动，玩家行动后队友与敌人自动结算） -->
+        <section class="action-group combat-panel">
           <h3><Crosshair :size="14" /> 战斗</h3>
-          <div class="chips">
-            <button v-for="npc in game.npcsHere" :key="npc.id" class="btn btn-sm" @click="run('attack', {}, [npc.id])">攻击 {{ npc.name }}</button>
-            <span v-if="game.npcsHere.length === 0" class="hint">无目标</span>
-          </div>
+
+          <template v-if="game.inCombat && game.combat">
+            <p class="hint">
+              第 {{ game.combat.round }} 回合 · 当前行动：<strong>{{ game.combatActor?.name ?? "—" }}</strong>
+              <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
+            </p>
+            <ol class="turn-order">
+              <li
+                v-for="row in game.combatOrder"
+                :key="row.id"
+                :class="{ current: row.current, down: row.dead }"
+              >
+                <span class="turn-side">{{ row.side === "party" ? "我方" : "敌方" }}</span>
+                <span class="turn-name">{{ row.name }}</span>
+                <span class="hint">HP {{ row.hp }}/{{ row.maxHp }}</span>
+                <span v-if="row.guarding" class="chip chip-info">防御</span>
+                <span v-if="row.dead" class="chip chip-danger">倒下</span>
+              </li>
+            </ol>
+
+            <div class="chips">
+              <button
+                v-for="enemy in game.combatEnemies"
+                :key="enemy.id"
+                class="btn btn-sm"
+                :disabled="game.submitting"
+                @click="combatAction('attack', { targetId: enemy.id })"
+              >
+                <Crosshair :size="13" /> 攻击 {{ enemy.name }}
+              </button>
+              <span v-if="game.combatEnemies.length === 0" class="hint">敌人已全部倒下</span>
+            </div>
+            <div class="chips">
+              <button class="btn btn-sm" :disabled="game.submitting" @click="combatAction('defend')">防御</button>
+              <button
+                v-for="c in consumables"
+                :key="`combat-${c.slot.itemId}`"
+                class="btn btn-sm"
+                :disabled="game.submitting"
+                @click="combatAction('item', { itemId: c.slot.itemId })"
+              >
+                用 {{ c.def?.name }}
+              </button>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting" @click="combatAction('flee')">撤退</button>
+            </div>
+            <p class="hint">
+              防御＝在下一次行动前受到的伤害减半；使用物品与撤退都消耗本回合。行动后队友与敌人自动结算，直到重新轮到你。
+            </p>
+          </template>
+
+          <template v-else>
+            <div class="chips">
+              <button
+                v-for="npc in game.npcsHere"
+                :key="npc.id"
+                class="btn btn-sm"
+                :disabled="game.submitting"
+                @click="startFight(npc.id)"
+              >
+                与 {{ npc.name }} 开战
+              </button>
+              <span v-if="game.npcsHere.length === 0" class="hint">此地无人可战</span>
+            </div>
+            <p class="hint">开战后进入回合制：按速度决定行动顺序，同地点的队友会自动参战。</p>
+          </template>
         </section>
 
         <section class="action-group">
@@ -413,6 +520,47 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 /* 底部通栏：AI token 消耗面板（横跨三栏） */
 .usage-wrap {
   grid-column: 1 / -1;
+}
+
+/* 回合制战斗：行动顺序 */
+.turn-order {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--text-sm);
+}
+
+.turn-order li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+}
+
+.turn-order li.current {
+  background: var(--surface-2, rgba(255, 255, 255, 0.06));
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.turn-order li.down {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.turn-side {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  min-width: 2.2em;
+}
+
+.turn-name {
+  min-width: 4em;
 }
 
 /* 队伍列表 */

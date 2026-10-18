@@ -19,7 +19,12 @@ export interface CombatantState {
   side: CombatSide;
   hp: number;
   actionPoints: number;
+  /** 本回合是否处于防御姿态（受到的伤害减半，直到自己下次行动前） */
+  guarding?: boolean;
 }
+
+/** 防御姿态的伤害倍率（回合制常见设定：防御后本回合受到的伤害减半） */
+export const GUARD_DAMAGE_MULTIPLIER = 0.5;
 
 export interface CombatState {
   id: string;
@@ -86,6 +91,7 @@ export function resolveAttack(
   skill: SkillDefinition | undefined,
   random: RandomSource,
   rolls: CombatRollRecord[],
+  options: { damageMultiplier?: number } = {},
 ): ProposedEvent[] {
   const attacker = state.characters.get(attackerId);
   const defender = state.characters.get(defenderId);
@@ -128,7 +134,8 @@ export function resolveAttack(
     defense: defenderStats.defense,
     skillMultiplier: crit ? skillMultiplier * ruleset.formulas.critMultiplier : skillMultiplier,
   });
-  const damage = Math.max(1, Math.floor(baseDamage));
+  const multiplier = options.damageMultiplier ?? 1;
+  const damage = Math.max(1, Math.floor(baseDamage * multiplier));
   return [
     {
       type: "DAMAGE_APPLIED",

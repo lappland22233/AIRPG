@@ -94,7 +94,7 @@ export function createDefaultRuleset(): WorldRuleset {
     eventLegality: {
       aiMayProposeHiddenEvents: true,
       aiMayProposeIrreversibleEvents: false,
-      maxAiProposedEventsPerTurn: 5,
+      maxAiProposedEventsPerTurn: 8,
     },
     endingConditions: [],
     endingSelection: "influence_weighted",

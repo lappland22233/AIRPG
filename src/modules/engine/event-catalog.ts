@@ -165,6 +165,76 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "conditional",
   },
   {
+    type: "NPC_ADDED",
+    description:
+      "随剧情新增一名 NPC（路边商贩、临时同伴、传闻中的人物、刚遇见的幸存者等）。" +
+      "必须给出唯一 id、名称（≤20 字）、描述（≤200 字，身份与当前处境）、所在地点 locationId（必须是已有地点）；" +
+      "可选 personality（个性提示词，≤200 字）、level（1-10）、factionId（已有阵营）、isCompanion（是否当场入队）。" +
+      "新增的角色与名册角色一样是独立角色，有自己的好感度与记忆。",
+    payloadSchema: object(
+      {
+        newNpcId: idStr,
+        name: str,
+        description: str,
+        personality: str,
+        locationId: idStr,
+        level: num,
+        factionId: idStr,
+        isCompanion: bool,
+        reason: str,
+      },
+      ["newNpcId", "name", "description", "locationId"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "ITEM_ADDED",
+    description:
+      "随剧情新增一种物品定义（拾荒得来的零件、任务道具、临时武器、可交易货物等）。" +
+      "必须给出唯一 itemId、名称（≤30 字）、描述（≤300 字）；可选 category（分类名，如 材料/工具/食物/武器）、" +
+      "rarity（common/uncommon/rare/epic/legendary）、consumable（是否消耗品）。" +
+      "新增后可用 ITEM_ACQUIRED 把实例发到角色背包。",
+    payloadSchema: object(
+      {
+        itemId: idStr,
+        name: str,
+        description: str,
+        category: str,
+        rarity: str,
+        consumable: bool,
+        reason: str,
+      },
+      ["itemId", "name", "description"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "COMBAT_STARTED",
+    description: "战斗开始（由引擎在进入回合制战斗时发出，AI 不得提议）",
+    payloadSchema: object({ combatId: idStr, participants: idArray, round: num }, ["participants"]),
+    importance: "A",
+    defaultTier: "restricted",
+  },
+  {
+    type: "COMBAT_ENDED",
+    description: "战斗结束（胜负/撤退；由引擎判定后发出，AI 不得提议）",
+    payloadSchema: object({ combatId: idStr, outcome: str, round: num, survivors: idArray }, ["outcome"]),
+    importance: "A",
+    defaultTier: "restricted",
+  },
+  {
+    type: "COMBAT_ACTION_TAKEN",
+    description: "回合制战斗中的一次行动记录（攻击/防御/使用物品/撤退），只作日志与叙述依据，不改变状态",
+    payloadSchema: object(
+      { combatId: idStr, round: num, actorId: idStr, action: str, targetId: idStr, detail: str },
+      ["round", "actorId", "action"],
+    ),
+    importance: "C",
+    defaultTier: "auto",
+  },
+  {
     type: "COMPANION_RECRUITED",
     description:
       "招募队友：让一个在场且存活的 NPC 加入玩家队伍（随玩家移动、参与战斗、可被召唤到身边）。" +

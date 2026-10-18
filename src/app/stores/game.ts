@@ -7,6 +7,7 @@
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { GameRuntime, ActionRejectedError } from "@/modules/engine/turn-pipeline";
+import type { CombatState } from "@/modules/engine/combat-engine";
 import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
@@ -73,6 +74,8 @@ export const useGameStore = defineStore("game", () => {
   const usage = ref<UsageReport | null>(null);
   /** 队伍成员 id（由 COMPANION_RECRUITED / COMPANION_DISMISSED 归约写入权威状态） */
   const partyIds = ref<string[]>([]);
+  /** 当前战斗会话（运行时状态，非事件；结束状态由 COMBAT_ENDED 事件对齐） */
+  const combat = ref<CombatState | null>(null);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -120,8 +123,47 @@ export const useGameStore = defineStore("game", () => {
     world.value = state.world;
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     partyIds.value = [...state.party];
+    combat.value = runtime.getCombat() ? deepClone(runtime.getCombat()!) : null;
     revision.value += 1;
   }
+
+  /** 是否处于进行中的战斗 */
+  const inCombat = computed(() => combat.value?.status === "active");
+  /** 当前行动者（战斗未开始时为 null） */
+  const combatActor = computed(() => {
+    const session = combat.value;
+    if (!session) return null;
+    const id = session.turnOrder[session.currentIndex];
+    return characters.value.find((c) => c.id === id) ?? null;
+  });
+  /** 战斗行动顺序（含阵营、HP、是否当前行动者） */
+  const combatOrder = computed(() => {
+    const session = combat.value;
+    if (!session) return [];
+    return session.turnOrder.map((id) => {
+      const character = characters.value.find((c) => c.id === id);
+      const participant = session.participants.find((p) => p.characterId === id);
+      return {
+        id,
+        name: character?.name ?? id,
+        side: participant?.side ?? "enemy",
+        hp: character?.hp ?? 0,
+        maxHp: character?.maxHp ?? 0,
+        dead: !character?.alive,
+        current: session.turnOrder[session.currentIndex] === id,
+        guarding: participant?.guarding === true,
+      };
+    });
+  });
+  /** 可攻击的敌人（存活） */
+  const combatEnemies = computed(() => {
+    const session = combat.value;
+    if (!session) return [];
+    return session.participants
+      .filter((p) => p.side === "enemy")
+      .map((p) => characters.value.find((c) => c.id === p.characterId))
+      .filter((c): c is CharacterState => !!c && c.alive);
+  });
 
   /** 队伍成员（角色对象；按加入顺序） */
   const partyMembers = computed(() =>
@@ -141,6 +183,50 @@ export const useGameStore = defineStore("game", () => {
   const summonableMembers = computed(() =>
     partyMembers.value.filter((c) => c.alive && c.locationId !== player.value?.locationId),
   );
+
+  /** 进入回合制战斗（同地点的存活队友自动参战）；开战本身也走一次叙事 */
+  async function startCombatAction(enemyIds: string[]): Promise<{ ok: boolean; error?: string; events?: string[] }> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    submitting.value = true;
+    try {
+      const result = await runtime.startCombat(enemyIds);
+      applySnapshot();
+      await generateNarration(result.events, result.events[0]?.turnId ?? "combat-start");
+      return { ok: true, events: result.events.map((e) => e.type) };
+    } catch (e) {
+      const message = (e as Error).message;
+      lastError.value = message;
+      return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
+    }
+  }
+
+  /**
+   * 回合制战斗行动：玩家指令 → 引擎结算「玩家行动 + 后续自动回合」→ 叙事。
+   * 引擎保证只有当前行动者能动手；UI 只在那时允许点击。
+   */
+  async function combatAct(
+    kind: "attack" | "defend" | "item" | "flee",
+    payload: { targetId?: string; skillId?: string; itemId?: string } = {},
+  ): Promise<{ ok: boolean; error?: string; events?: string[] }> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    submitting.value = true;
+    try {
+      const result = await runtime.combatAct({ actorId: player.value.id, kind, ...payload });
+      applySnapshot();
+      await generateNarration(result.events, result.events[0]?.turnId ?? "combat");
+      return { ok: true, events: result.events.map((e) => e.type) };
+    } catch (e) {
+      const message = (e as Error).message;
+      lastError.value = message;
+      return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
+    }
+  }
 
   /**
    * 重新解析 AI 配置（无需刷新页面）。
@@ -739,6 +825,13 @@ export const useGameStore = defineStore("game", () => {
     partyMembers,
     recruitableNpcs,
     summonableMembers,
+    combat,
+    inCombat,
+    combatActor,
+    combatOrder,
+    combatEnemies,
+    startCombat: startCombatAction,
+    combatAct,
     npcsHere,
     reachableLocations,
     activeQuests,

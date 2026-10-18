@@ -15,6 +15,8 @@ export interface GameState {
   dynamicLocations: import("./world").LocationDefinition[];
   /** 与 dynamicLocations 同批新增的连接 */
   dynamicConnections: import("./world").LocationConnection[];
+  /** 运行时动态新增的物品定义（ITEM_ADDED 归约产物） */
+  dynamicItems: import("./world").ItemDefinition[];
   /** 队伍成员（角色 id） */
   party: string[];
   factionRelations: Record<string, number>;

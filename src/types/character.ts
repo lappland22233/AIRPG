@@ -35,6 +35,7 @@ export interface RelationshipDimensions {
   affection: number;
 }
 
+/** 角色个性提示词字段（见 CharacterState.personality 注释前先读这里） */
 export interface RelationshipState {
   dimensions: RelationshipDimensions;
   /**
@@ -72,6 +73,11 @@ export interface CharacterState {
   kind: CharacterKind;
   name: string;
   description: string;
+  /**
+   * 个性提示词（≤200 字）：说话风格 / 价值观 / 忌讳。随角色状态持久化，
+   * 进提示词的【在场角色】与【队伍】；名册角色开局从 `NpcDefinition.personality` 复制。
+   */
+  personality?: string;
   avatar?: string;
   classId?: EntityId;
   raceId?: EntityId;

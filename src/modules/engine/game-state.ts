@@ -9,6 +9,7 @@ import type {
   CharacterState,
   EntityId,
   GameEvent,
+  ItemDefinition,
   ItemInstance,
   LocationConnection,
   LocationDefinition,
@@ -23,6 +24,7 @@ import type {
   TimelineId,
 } from "@/types";
 import type { SerializedGameState } from "@/types/save";
+import { createNpcCharacter } from "./character-factory";
 import { recalculateCharacter } from "./attribute-calculator";
 import { canTransition } from "./quest-transitions";
 import { clamp } from "./attribute-calculator";
@@ -47,6 +49,8 @@ export interface GameState {
   dynamicLocations: LocationDefinition[];
   /** 与 dynamicLocations 同批新增的连接 */
   dynamicConnections: LocationConnection[];
+  /** 运行时由 AI（`ITEM_ADDED`）新增的物品定义：与 world.items 双写，叠加层随快照持久化 */
+  dynamicItems: ItemDefinition[];
   /**
    * 队伍成员（角色 id，按加入顺序）。队伍成员会随玩家移动、参与战斗、可被召唤到身边。
    * 加入与离队一律经 `COMPANION_RECRUITED` / `COMPANION_DISMISSED` 事件归约写入。
@@ -89,6 +93,7 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     locationRuntime,
     dynamicLocations: [],
     dynamicConnections: [],
+    dynamicItems: [],
     party: [],
     factionRelations,
     promises: [],
@@ -109,6 +114,7 @@ export function serializeState(state: GameState): SerializedGameState {
     // 动态新增地点随快照持久化（见 SerializedGameState 注释：快照之后的回放不含更早的 LOCATION_ADDED）
     addedLocations: state.dynamicLocations.map((l) => deepClone(l)),
     addedConnections: state.dynamicConnections.map((c) => deepClone(c)),
+    addedItems: state.dynamicItems.map((i) => deepClone(i)),
     party: [...state.party],
     worldTime: state.worldTime,
     turnCount: state.turnCount,
@@ -154,6 +160,16 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
         occurredEventIds: [],
       });
     }
+  }
+  // 动态新增物品：叠加回世界（去重：世界文档若已含同 id 则只补叠加层）
+  const addedItems = serialized.addedItems ?? [];
+  if (addedItems.length > 0) {
+    const knownItems = new Set(state.world.items.map((i) => i.id));
+    state.world = {
+      ...state.world,
+      items: [...state.world.items, ...addedItems.filter((i) => !knownItems.has(i.id))],
+    };
+    state.dynamicItems = addedItems;
   }
   state.party = [...(serialized.party ?? [])];
   state.factionRelations = { ...serialized.factionRelations };
@@ -208,6 +224,7 @@ export function cloneGameState(state: GameState): GameState {
     locationRuntime: new Map([...state.locationRuntime].map(([k, v]) => [k, deepClone(v)])),
     dynamicLocations: deepClone(state.dynamicLocations),
     dynamicConnections: deepClone(state.dynamicConnections),
+    dynamicItems: deepClone(state.dynamicItems),
     party: [...state.party],
     factionRelations: { ...state.factionRelations },
     promises: deepClone(state.promises),
@@ -233,6 +250,55 @@ function recalc(state: GameState, character: CharacterState): void {
 export function applyEvent(state: GameState, event: GameEvent): void {
   const p = event.payload;
   switch (event.type) {
+    case "NPC_ADDED": {
+      // AI 即兴新增角色（auto 层级）：幂等（同 id 已存在则忽略），角色由工厂按世界属性生成，
+      // 个性提示词随角色快照保存（进提示词，长篇里人格一致）
+      const newId = String(p.newNpcId);
+      if (!newId || state.characters.has(newId)) break;
+      const locationId = String(p.locationId);
+      if (!state.world.locations.some((l) => l.id === locationId)) break;
+      const levelRaw = Number(p.level);
+      const npc = createNpcCharacter(state.world, state.timelineId, {
+        id: newId,
+        name: String(p.name),
+        description: String(p.description ?? ""),
+        personality: String(p.personality ?? "") || undefined,
+        locationId,
+        level: Number.isFinite(levelRaw) ? Math.min(levelCapOf(state), Math.max(1, Math.floor(levelRaw))) : 1,
+        factionId: String(p.factionId ?? "") || undefined,
+      });
+      state.characters.set(npc.id, npc);
+      if (p.isCompanion === true) state.party = [...state.party, npc.id];
+      break;
+    }
+    case "ITEM_ADDED": {
+      // AI 即兴新增物品定义（auto 层级）：幂等；与 world 双写 + 叠加层随快照持久化
+      const itemId = String(p.itemId);
+      if (!itemId || state.world.items.some((i) => i.id === itemId)) break;
+      const rarityRaw = String(p.rarity ?? "common");
+      const rarity = (["common", "uncommon", "rare", "epic", "legendary", "unique"] as const).includes(
+        rarityRaw as never,
+      )
+        ? (rarityRaw as ItemDefinition["rarity"])
+        : "common";
+      const item: ItemDefinition = {
+        id: itemId,
+        name: String(p.name),
+        category: String(p.category ?? "杂物"),
+        description: String(p.description ?? ""),
+        rarity,
+        weight: 0.5,
+        maxStack: p.consumable === true ? 20 : 99,
+        currencyId: state.world.currencies[0]?.id ?? "gold",
+        unique: false,
+        tradeable: true,
+        droppable: true,
+        consumable: p.consumable === true,
+      };
+      state.world = { ...state.world, items: [...state.world.items, item] };
+      state.dynamicItems = [...state.dynamicItems, item];
+      break;
+    }
     case "COMPANION_RECRUITED": {
       const companion = state.characters.get(String(p.characterId));
       if (!companion || !companion.alive) break;
@@ -738,7 +804,8 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     }
     case "COMBAT_STARTED":
     case "COMBAT_ENDED":
-      // 战斗生命周期记录（战斗会话状态由 runtime 维护，权威事实以事件为准）
+    case "COMBAT_ACTION_TAKEN":
+      // 战斗生命周期与行动记录（战斗会话状态由 runtime 维护，权威事实以事件为准）
       break;
     case "CHARACTER_REVIVED": {
       // 复活：仅规则允许时产生（事件为 restricted 级）

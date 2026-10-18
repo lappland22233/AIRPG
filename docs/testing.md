@@ -46,6 +46,7 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 - 检索测试断言命中数 ≤ topK，验证候选集有界。
 - 性能用例在负载较高的机器上可能短暂超过阈值（曾观测到 P95 104ms / 158ms 的抖动），属环境噪声而非回归；不要在并跑其他构建时判定。
 - 2026-10-18 修复批次后：`npm run test` 为 **54 个测试文件 / 463 个用例**全通过；`npm run typecheck` 通过；`npx playwright test` **7 用例 / 4 spec** 通过（复用预启动的 `vite preview`）。
+- 2026-10-18 回合制战斗 + 即兴批次：`npm run test` 为 **60 个测试文件 / 507 个用例**全通过；typecheck 通过；`npx vite build` 成功。新增 `unit/engine/turn-based-combat.test.ts`（5 例：行动顺序与行动权、自动回合后轮回玩家、防御减半与解除、撤退、敌人全灭判胜）与 `unit/engine/ai-improvisation.test.ts`（5 例：即兴角色/物品的合法路径、入队、发放实例、快照往返、两类守卫）。
 - 2026-10-18 初始队友批次：`npm run test` 为 **58 个测试文件 / 497 个用例**全通过；typecheck 通过；`npx vite build` 成功。新增 `unit/world/initial-companions.test.ts`（4 例：工厂写入初始关系并钳制、开局按名册入队且重载一致、个性提示词进入提示词、世界校验对超长提示词/越界关系/队友过多的处理）与 `world-gen.test.ts` 的 NPC 扩展字段两例（截断与钳制、专属入口补 isCompanion）。
 - 2026-10-18 AI 链路修复 + 队伍系统批次：`npm run test` 为 **57 个测试文件 / 491 个用例**全通过；typecheck 通过；`npx vite build` 成功；`npx playwright test` 7 用例通过。新增 `unit/ai/ai-config-resolver.test.ts`（全局配置可解析、世界专属优先、优先有密钥者、require 提示）、`ai-service.test.ts` 的请求头 Authorization 转发两例、`unit/engine/party-system.test.ts`（7 例：招募/离队/召唤的合法与非法路径、跟随与重放一致、同地点参战、守卫四类拒绝、序列化往返与旧存档兼容）。
 - 2026-10-18 世界生成批次：`npm run test` 为 **55 个测试文件 / 478 个用例**全通过；`npx vite build` 成功；`npx playwright test` 7 用例通过。新增 `unit/ai/world-gen.test.ts`（15 例）：地点/NPC/任务/世界骨架四类校验与丢弃原因、空世界根节点、快捷建世界四步编排的端到端（断言生成结果通过 `validateWorld` 与 `checkWorldLaunchable`）、某步失败时草稿不被写入半成品。

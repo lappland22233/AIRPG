@@ -49,7 +49,7 @@ export const TRUST_PER_QUEST = 15;
  */
 export const DIALOGUE_TRUST_CEILING = 40;
 /** 单条关系/好感度变化的幅度上限（proposal-verifier 强制，防 AI 一步刷满或打崩） */
-export const MAX_RELATION_DELTA = 10;
+export const MAX_RELATION_DELTA = 20;
 
 /** 好感度读取的最小结构（避免与引擎 GameState 耦合） */
 export interface FavorabilitySource {

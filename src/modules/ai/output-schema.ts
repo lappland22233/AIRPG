@@ -83,7 +83,7 @@ export const AI_STORY_RESPONSE_SCHEMA: JsonSchema = {
         type: "object",
         properties: {
           characterId: { type: "string", description: "NPC 角色 ID（必须引用已存在角色）" },
-          delta: { type: "number", minimum: -10, maximum: 10, description: "变化幅度，建议小幅（±1~5）" },
+          delta: { type: "number", minimum: -20, maximum: 20, description: "变化幅度，建议小幅（±1~8）" },
           reason: { type: "string", maxLength: 200, description: "变化理由（进日志与记忆）" },
         },
         required: ["characterId", "delta"],

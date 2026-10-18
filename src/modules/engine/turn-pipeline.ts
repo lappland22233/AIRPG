@@ -40,7 +40,8 @@ import { deriveWeeklyEvents } from "./weekly-quest-engine";
 import { deriveEndingEvents } from "./ending-engine";
 import { ensureBuiltinConditions, findUnregisteredConditions } from "./builtin-conditions";
 import { deriveTimeEvents } from "./time-engine";
-import { checkCombatEnd, startCombat, type CombatState } from "./combat-engine";
+import { checkCombatEnd, currentActor, startCombat, type CombatState } from "./combat-engine";
+import { planCombatTurn } from "./combat-turn";
 import { SeedableRandom, type RandomRecord } from "./random-source";
 import { createNpcCharacter, createPlayerCharacter } from "./character-factory";
 import { charactersRepository } from "@/db/repositories/characters-repository";
@@ -241,6 +242,7 @@ export class GameRuntime {
           factionId: npc.factionId,
           level: npc.level,
           attributeBonus: npc.attributeBonus,
+          personality: npc.personality,
           initialRelationship: npc.initialRelationship
             ? { towardsId: playerCharacter.id, ...npc.initialRelationship }
             : undefined,
@@ -398,6 +400,52 @@ export class GameRuntime {
   /** 当前战斗会话 */
   getCombat(): CombatState | undefined {
     return this.combat;
+  }
+
+  /**
+   * 回合制战斗行动（玩家指令）。
+   *
+   * 流程：校验「是否轮到你」→ 在克隆状态上试算玩家行动 + 随后的自动回合（队友/敌人）
+   * → 整批提交（与普通回合共用管道：schema 校验、派生、事务）→ **提交成功后**才推进会话，
+   * 因此写失败不会出现「回合已过、日志里却没有这次行动」的分叉。
+   */
+  async combatAct(input: {
+    actorId: string;
+    kind: "attack" | "defend" | "item" | "flee";
+    targetId?: string;
+    skillId?: string;
+    itemId?: string;
+  }): Promise<CommitResult> {
+    return this.enqueue(async () => {
+      const combat = this.combat;
+      if (!combat || combat.status !== "active") throw new Error("当前没有进行中的战斗");
+      const expected = currentActor(combat);
+      if (expected !== input.actorId) {
+        const expectedName = this.state.characters.get(expected)?.name ?? expected;
+        throw new Error(`还没轮到该角色行动（当前行动者：${expectedName}）`);
+      }
+      const plan = planCombatTurn(
+        this.state,
+        combat,
+        input,
+        this.random,
+        this.lastRolls,
+        (skillId) => (skillId ? this.state.world.skills.find((s) => s.id === skillId) : undefined),
+      );
+      const result = await this.submitProposalsLocked({
+        actionId: `combat-${combat.id}-r${combat.round}-${combat.currentIndex}` as GameAction["id"],
+        turnId: `combat-r${combat.round}` as TurnId,
+        events: plan.events,
+      });
+      // 提交成功后才推进会话
+      combat.currentIndex = plan.turnIndex;
+      combat.round = plan.round;
+      for (const participant of combat.participants) {
+        participant.guarding = plan.guarding[participant.characterId] === true;
+      }
+      if (plan.outcome) combat.status = plan.outcome;
+      return result;
+    });
   }
 
   /**

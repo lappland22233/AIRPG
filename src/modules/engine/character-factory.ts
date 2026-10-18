@@ -79,6 +79,8 @@ export interface NpcOptions {
   level?: number;
   attributeBonus?: Record<string, number>;
   dialogueHints?: string[];
+  /** 个性提示词（进提示词的角色人格描述） */
+  personality?: string;
   /**
    * 初始关系：开局时写入该角色对 `towardsId`（通常是玩家）的四维与好感度。
    * 走角色快照（CHARACTER_SPAWNED 载荷）落地，因此不需要额外的关系事件、也不受单条关系变动上限约束。
@@ -108,6 +110,7 @@ export function createNpcCharacter(world: WorldDefinition, timelineId: string, o
     kind: "npc",
     name: options.name,
     description: options.description ?? "",
+    personality: options.personality,
     level: options.level ?? 1,
     experience: 0,
     baseAttributes,

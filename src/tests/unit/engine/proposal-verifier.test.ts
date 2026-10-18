@@ -464,7 +464,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
   it("RELATION_CHANGED：delta 超出单条上限（MAX_RELATION_DELTA）被拒", () => {
     const over: ProposedEvent = {
       type: "RELATION_CHANGED",
-      payload: { subjectId: npcId, targetId: playerId, dimension: "trust", delta: 11 },
+      payload: { subjectId: npcId, targetId: playerId, dimension: "trust", delta: 21 },
       reason: "AI 一步刷满信任",
       importance: "A",
     };
@@ -510,7 +510,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
   it("FAVORABILITY_CHANGED：delta 超出单条上限被拒", () => {
     const over: ProposedEvent = {
       type: "FAVORABILITY_CHANGED",
-      payload: { subjectId: npcId, targetId: playerId, delta: -11 },
+      payload: { subjectId: npcId, targetId: playerId, delta: -21 },
       reason: "AI 一步打崩好感",
       importance: "A",
     };

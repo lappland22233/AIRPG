@@ -10,7 +10,7 @@ import type { GameEvent, ProposedEvent } from "./events";
 import type { EventPermissionTier } from "./ai";
 import type { MemoryRecord, SummaryRecord } from "./memory";
 import type { QuestState } from "./quests";
-import type { LocationConnection, LocationDefinition, WorldDefinition } from "./world";
+import type { ItemDefinition, LocationConnection, LocationDefinition, WorldDefinition } from "./world";
 
 export interface TimelineMeta {
   id: TimelineId;
@@ -36,6 +36,8 @@ export interface SerializedGameState {
   addedLocations?: LocationDefinition[];
   /** 动态新增的连接（与 addedLocations 同批写入） */
   addedConnections?: LocationConnection[];
+  /** 动态新增的物品定义（`ITEM_ADDED` 归约产物；世界文档保持作者原始定义） */
+  addedItems?: ItemDefinition[];
   /** 队伍成员（角色 id；缺省 = 空队伍，旧存档兼容） */
   party?: string[];
   worldTime: number;

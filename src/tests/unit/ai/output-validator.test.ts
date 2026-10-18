@@ -179,7 +179,7 @@ describe("sanitizeFavorDelta favorDelta 轻校验", () => {
     expect(out[0].delta).toBe(-2);
   });
 
-  it("delta 截断到 ±MAX_RELATION_DELTA（±10）", async () => {
+  it("delta 截断到 ±MAX_RELATION_DELTA（当前 20）", async () => {
     const a = createNpcCharacter(world, runtime.timelineId, { name: "商人甲", locationId: world.locations[0].id });
     const b = createNpcCharacter(world, runtime.timelineId, { name: "商人乙", locationId: world.locations[0].id });
     await runtime.spawnCharacter(a);
@@ -193,8 +193,8 @@ describe("sanitizeFavorDelta favorDelta 轻校验", () => {
       },
       runtime.getState(),
     );
-    expect(out.find((o) => o.characterId === a.id)!.delta).toBe(10);
-    expect(out.find((o) => o.characterId === b.id)!.delta).toBe(-10);
+    expect(out.find((o) => o.characterId === a.id)!.delta).toBe(20);
+    expect(out.find((o) => o.characterId === b.id)!.delta).toBe(-20);
     // 非有限数整条剔除
     const dropped = sanitizeFavorDelta(
       { favorDelta: [{ characterId: a.id, delta: Number.NaN }, { characterId: a.id, delta: Number.POSITIVE_INFINITY }] },
@@ -219,12 +219,12 @@ describe("sanitizeFavorDelta favorDelta 轻校验", () => {
     expect(sum).toHaveLength(1);
     expect(sum[0].delta).toBe(5);
     expect(sum[0].reason).toBe("帮了忙；送了礼");
-    // 累加超上限也截断到 ±10
+    // 累加超上限也截断到 ±20
     const clamped = sanitizeFavorDelta(
       { favorDelta: [{ characterId: npc.id, delta: 8 }, { characterId: npc.id, delta: 9 }] },
       runtime.getState(),
     );
-    expect(clamped[0].delta).toBe(10);
+    expect(clamped[0].delta).toBe(17);
     // 累加后净变化为 0：不产出事件
     const zero = sanitizeFavorDelta(
       { favorDelta: [{ characterId: npc.id, delta: 4 }, { characterId: npc.id, delta: -4 }] },

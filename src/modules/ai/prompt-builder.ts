@@ -162,9 +162,12 @@ export function buildStateSceneText(state: GameState): string {
       .map((l) => `${l.name}(${l.id})${l.id === player?.locationId ? "·当前" : ""}`)
       .join("；")}`,
   );
-  // 个性提示词（名册 `personality`）：让同一角色在长篇叙事里保持一致的说话风格与价值观
+  // 个性提示词：优先取角色自身（AI 即兴新增的角色也带得上），名册兜底；
+  // 让同一角色在长篇叙事里保持一致的说话风格与价值观
   const personalityOf = (id: string): string =>
-    (state.world.npcs ?? []).find((n) => n.id === id)?.personality?.trim() ?? "";
+    state.characters.get(id)?.personality?.trim() ||
+    (state.world.npcs ?? []).find((n) => n.id === id)?.personality?.trim() ||
+    "";
   lines.push(
     `【在场角色】${
       npcsHere
@@ -248,6 +251,11 @@ export function buildOutputConstraintText(state: GameState, maxOutputTokens: num
     `- 提议事件数不超过 ${rules.maxAiProposedEventsPerTurn} 个。`,
     `- 叙事长度约 ${state.world.narrativeConfig.descriptionLength === "short" ? "150" : state.world.narrativeConfig.descriptionLength === "long" ? "500" : "300"} 字。`,
     rules.aiMayProposeIrreversibleEvents ? "- 允许提议不可逆事件（仍需玩家确认）。" : "- 禁止提议不可逆事件（死亡、永久失去等）。",
+    // 即兴指引：鼓励在设定内自由生长，而不是「设定里没写过就不敢推进」
+    "- 即兴空间：世界不必替你把一切准备好。按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、" +
+      "ITEM_ADDED（新物品）、COMPANION_RECRUITED（招募）、COMPANION_SUMMONED（召唤）——" +
+      "只要符合世界观并给出理由即可，不要因为「设定里没写过」而放弃推进剧情；" +
+      "同时不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
     `- 最大输出 ${maxOutputTokens} tokens。`,
   ].join("\n");
 }

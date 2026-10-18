@@ -57,6 +57,8 @@ export interface TradeDeal {
     description: string;
     rewardGold?: number;
     rewardItems?: TradeItemTerm[];
+    /** 可编程完成条件（引擎自动判定；无条件的承诺一律不接受） */
+    trigger?: { kind: "reach" | "talk" | "kill" | "collect"; targetId?: string; required?: number };
   };
   /** 玩家想要的是「自定义物品」时，AI 现场给出的定义（成交时先 ITEM_ADDED 再交易） */
   itemDraft?: TradeItemDraft;
@@ -165,6 +167,10 @@ export function buildTradePrompt(
       "7. 交易标的也可以是「人」：玩家想换一个角色时，用 terms.receiveCharacters 填角色 id（必须是对方有权交出的角色，且符合世界的社会结构——财产、契约仆役、被俘者之类；不能把自由民当货物卖）；" +
         "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
         "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
+      "8. 若用 promise，必须同时给出 promise.trigger —— 可被引擎判定的完成条件：" +
+        "{kind: reach(到达某地点)/talk(与某角色交谈)/kill(击杀某角色)/collect(持有某物品达数量), targetId, required}；" +
+        "没有 trigger 的承诺视为无效（会被拒绝）。",
+      "9. 输出里的 promise 必须包含 trigger 字段（kind/targetId/required）。",
       "",
       "【输出格式】只输出：",
       '{"decision":"counter","line":"…","reason":"…","terms":{"giveGold":0,"giveItems":[],"receiveGold":0,"receiveItems":[{"itemId":"item-x","quantity":1}]},"promise":{"description":"…"},"itemDraft":{"itemId":"item-x","name":"…","description":"…","category":"材料","rarity":"common"}}',
@@ -320,8 +326,40 @@ export function normalizeTradeDeal(
   };
 
   const promiseRaw = item.promise && typeof item.promise === "object" ? (item.promise as Record<string, unknown>) : {};
-  const promiseText = text((promiseRaw as Record<string, unknown>).description ?? item.promise, 120);
-  if (promiseText && decision !== "refuse") deal.promise = { description: promiseText };
+  const promiseText = text(promiseRaw.description ?? item.promise, 120);
+  // 可编程完成条件：必须是引擎能判定的四类之一，且目标真实存在
+  const triggerRec = promiseRaw.trigger && typeof promiseRaw.trigger === "object" ? (promiseRaw.trigger as Record<string, unknown>) : {};
+  const triggerKind = text(triggerRec.kind, 10);
+  const triggerTarget = text(triggerRec.targetId, 64);
+  let trigger: { kind: "reach" | "talk" | "kill" | "collect"; targetId?: string; required?: number } | undefined;
+  if (["reach", "talk", "kill", "collect"].includes(triggerKind)) {
+    const validTarget =
+      triggerKind === "collect"
+        ? state.world.items.some((i) => i.id === triggerTarget) || (!!itemDraft && itemDraft.itemId === triggerTarget)
+        : triggerKind === "reach"
+          ? state.world.locations.some((l) => l.id === triggerTarget)
+          : state.characters.has(triggerTarget) || (!!characterDraft && characterDraft.newNpcId === triggerTarget);
+    if (validTarget) {
+      trigger = {
+        kind: triggerKind as "reach" | "talk" | "kill" | "collect",
+        targetId: triggerTarget,
+        required: Math.max(1, Math.min(99, Math.floor(Number(triggerRec.required) || 1))),
+      };
+    } else {
+      dropped.push(`承诺条件指向的目标不存在：${triggerTarget || "(空)"}`);
+    }
+  }
+  if (promiseText && decision !== "refuse") {
+    if (!trigger) {
+      // 没有可判定的条件 = 玩家可以白拿：拒绝这笔「承诺换物」
+      dropped.push("承诺缺少可判定的完成条件（trigger），该交易已拒绝");
+      deal.decision = "refuse";
+      deal.reason = deal.reason || "对方要求先把条件说清楚：怎么才算完成？";
+      deal.terms = {};
+    } else {
+      deal.promise = { description: promiseText, trigger };
+    }
+  }
 
   // 兜底：接受/还价却什么都没给也没要，视为拒绝（避免「空交易」）
   if (deal.decision !== "refuse" && Object.keys(deal.terms).length === 0 && !deal.promise) {

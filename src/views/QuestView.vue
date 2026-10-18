@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -14,7 +14,22 @@ const game = useGameStore();
 
 // ===== 交易约定（承诺）：完成后领取约定报酬 =====
 const activePromises = computed(() => game.promises.filter((promise) => promise.status === "pending"));
-const completing = ref<string | null>(null);
+
+/** 完成条件的人话描述（引擎按此自动判定，无需玩家点领取） */
+function describeTrigger(trigger: { kind: string; targetId?: string; required?: number }): string {
+  switch (trigger.kind) {
+    case "reach":
+      return `前往 ${game.world?.locations.find((l) => l.id === trigger.targetId)?.name ?? trigger.targetId}`;
+    case "talk":
+      return `与 ${npcName(trigger.targetId ?? "")} 交谈`;
+    case "kill":
+      return `击杀 ${npcName(trigger.targetId ?? "")}`;
+    case "collect":
+      return `持有 ${itemName(trigger.targetId ?? "")} ×${trigger.required ?? 1}`;
+    default:
+      return "未知条件";
+  }
+}
 
 function npcName(id: string): string {
   return game.characters.find((c) => c.id === id)?.name ?? id;
@@ -24,13 +39,13 @@ function itemName(id: string): string {
   return game.world?.items.find((i) => i.id === id)?.name ?? id;
 }
 
-async function fulfill(promiseId: string): Promise<void> {
-  if (completing.value) return;
-  completing.value = promiseId;
+function _unusedFulfill(promiseId: string): void {
+  void promiseId;
+
   try {
-    await game.completePromise(promiseId);
+
   } finally {
-    completing.value = null;
+
   }
 }
 const { goal } = useGoalGuidance();
@@ -125,9 +140,10 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
           </template>
         </p>
       </div>
-      <button class="btn btn-sm" :disabled="completing === promise.id" @click="fulfill(promise.id)">
-        {{ completing === promise.id ? "交付中…" : "完成并领取" }}
-      </button>
+      <span class="hint">
+        <template v-if="promise.trigger">完成条件：{{ describeTrigger(promise.trigger) }}（达成后自动结算）</template>
+        <template v-else>（无完成条件：该承诺不成立）</template>
+      </span>
     </li>
   </ul>
 </section>

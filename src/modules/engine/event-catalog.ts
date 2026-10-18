@@ -420,6 +420,9 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
         npcId: idStr,
         description: str,
         dueBy: num,
+        triggerKind: str,
+        triggerTargetId: idStr,
+        triggerRequired: num,
         rewardGold: num,
         rewardItems: {
           type: "array",

@@ -778,6 +778,15 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         description: String(p.description),
         madeAt: state.worldTime,
         dueBy: p.dueBy === undefined ? undefined : Number(p.dueBy),
+        // 可编程完成条件：引擎据此自动判定（无条件的承诺不接受，见 trade-service）
+        trigger:
+          p.triggerKind === "reach" || p.triggerKind === "talk" || p.triggerKind === "kill" || p.triggerKind === "collect"
+            ? {
+                kind: p.triggerKind,
+                targetId: p.triggerTargetId === undefined ? undefined : String(p.triggerTargetId),
+                required: p.triggerRequired === undefined ? undefined : Math.max(1, Math.floor(Number(p.triggerRequired))),
+              }
+            : undefined,
         // 事成后交付的报酬（交易约定）：完成承诺时由引擎发放
         rewardGold: p.rewardGold === undefined ? undefined : Math.max(0, Math.floor(Number(p.rewardGold))),
         rewardItems: Array.isArray(p.rewardItems)

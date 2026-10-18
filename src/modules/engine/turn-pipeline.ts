@@ -36,6 +36,7 @@ import { TransactionEngine } from "./transaction-engine";
 import { eventTypeRegistry } from "./event-type-registry";
 import { validateAgainstSchema } from "./schema-validator";
 import { deriveQuestEvents, instantiateQuests } from "./quest-engine";
+import { derivePromiseEvents } from "./promise-engine";
 import { deriveWeeklyEvents } from "./weekly-quest-engine";
 import { deriveEndingEvents } from "./ending-engine";
 import { ensureBuiltinConditions, findUnregisteredConditions } from "./builtin-conditions";
@@ -834,6 +835,8 @@ export class GameRuntime {
     // 周任务刷新排在任务推导之前（不挂 deriveTimeEvents：开局无时间推进也要拿到当周任务）
     const derived: ProposedEvent[] = [...deriveWeeklyEvents(draft)];
     derived.push(...deriveQuestEvents(draft, asEvents));
+    // 承诺触发器（可编程任务条件）：满足才发报酬，玩家不能「点一下领取」
+    derived.push(...derivePromiseEvents(draft, asEvents));
     derived.push(...deriveEndingEvents(draft));
     const timeAdvanced = trigger.find((e) => e.type === "WORLD_TIME_ADVANCED");
     if (timeAdvanced) {

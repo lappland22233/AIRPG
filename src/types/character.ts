@@ -157,4 +157,14 @@ export interface PromiseRecord {
   /** 事成后交付的报酬（交易约定用）：金币与物品，完成时由引擎发放 */
   rewardGold?: number;
   rewardItems?: Array<{ itemId: EntityId; quantity: number }>;
+  /**
+   * 可编程完成条件（由 AI 在协商时设定，引擎自动判定）：
+   * reach=到达地点 / talk=与角色交谈 / kill=击杀角色 / collect=持有物品达数量。
+   * 满足后引擎自动发 PROMISE_FULFILLED 并发放报酬——玩家不能「点一下领取」。
+   */
+  trigger?: {
+    kind: "reach" | "talk" | "kill" | "collect";
+    targetId?: EntityId;
+    required?: number;
+  };
 }

@@ -275,12 +275,15 @@ export const useGameStore = defineStore("game", () => {
           type: "trade",
           actorId: player.value.id,
           targetIds: [npcId],
-          parameters: {
-            giveGold: terms.giveGold,
-            receiveGold: terms.receiveGold,
-            giveItems: terms.giveItems,
-            receiveItems: terms.receiveItems,
-          },
+          // 只传有值的条款：显式 undefined 会被 schema 判成类型不符（双重保险）
+          parameters: Object.fromEntries(
+            Object.entries({
+              giveGold: terms.giveGold,
+              receiveGold: terms.receiveGold,
+              giveItems: (terms.giveItems ?? []).length > 0 ? terms.giveItems : undefined,
+              receiveItems: (terms.receiveItems ?? []).length > 0 ? terms.receiveItems : undefined,
+            }).filter(([, value]) => value !== undefined),
+          ),
           turnId,
           actionId: actionIdOf(turnId, "trade", terms as Record<string, unknown>, [npcId]),
         });

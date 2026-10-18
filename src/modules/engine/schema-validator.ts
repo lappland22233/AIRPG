@@ -26,7 +26,9 @@ export function validateAgainstSchema(value: unknown, schema: JsonSchema, path =
           if (!(key in record)) errors.push(`${p}: 缺少必填字段 "${key}"`);
         }
         for (const [key, propSchema] of Object.entries(s.properties ?? {})) {
-          if (key in record) check(record[key], propSchema, `${p}.${key}`);
+          // `undefined` 视为「未提供」：UI/条款常把可选字段显式传成 undefined，
+          // 旧实现会判成类型不符（报「期望数字/期望数组」），随后整条行动被拒
+          if (key in record && record[key] !== undefined) check(record[key], propSchema, `${p}.${key}`);
         }
         if (s.additionalProperties === false) {
           for (const key of Object.keys(record)) {

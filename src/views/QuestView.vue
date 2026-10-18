@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -11,6 +11,28 @@ import type { QuestStageDefinition } from "@/types/world";
 
 const route = useRoute();
 const game = useGameStore();
+
+// ===== 交易约定（承诺）：完成后领取约定报酬 =====
+const activePromises = computed(() => game.promises.filter((promise) => promise.status === "pending"));
+const completing = ref<string | null>(null);
+
+function npcName(id: string): string {
+  return game.characters.find((c) => c.id === id)?.name ?? id;
+}
+
+function itemName(id: string): string {
+  return game.world?.items.find((i) => i.id === id)?.name ?? id;
+}
+
+async function fulfill(promiseId: string): Promise<void> {
+  if (completing.value) return;
+  completing.value = promiseId;
+  try {
+    await game.completePromise(promiseId);
+  } finally {
+    completing.value = null;
+  }
+}
 const { goal } = useGoalGuidance();
 const worldId = computed(() => route.params.worldId as string);
 
@@ -88,7 +110,29 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
       <!-- 顶部：当前目标卡（与 GameView 左栏同源，含目标跳转链） -->
       <CurrentGoalCard :goal="goal" :world-id="worldId" :world="game.world" :characters="game.characters" />
 
-      <section v-for="group in grouped" :key="group.status" class="panel">
+      <section v-if="activePromises.length > 0" class="panel">
+  <h2>交易约定（{{ activePromises.length }}）</h2>
+  <p class="hint">协商交易里答应对方的事。完成后按约定领取报酬（金币/物品），报酬由引擎发放。</p>
+  <ul class="promise-list">
+    <li v-for="promise in activePromises" :key="promise.id">
+      <div>
+        <strong>{{ promise.description }}</strong>
+        <p class="hint">
+          对 {{ npcName(promise.npcId) }}
+          <template v-if="promise.rewardGold"> · 预计报酬 {{ promise.rewardGold }} 金币</template>
+          <template v-if="(promise.rewardItems ?? []).length > 0">
+            · {{ (promise.rewardItems ?? []).map((i) => `${itemName(i.itemId)}×${i.quantity}`).join("、") }}
+          </template>
+        </p>
+      </div>
+      <button class="btn btn-sm" :disabled="completing === promise.id" @click="fulfill(promise.id)">
+        {{ completing === promise.id ? "交付中…" : "完成并领取" }}
+      </button>
+    </li>
+  </ul>
+</section>
+
+<section v-for="group in grouped" :key="group.status" class="panel">
         <h2>{{ group.label }}（{{ group.quests.length }}）</h2>
         <article
           v-for="quest in group.quests"

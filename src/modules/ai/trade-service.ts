@@ -48,8 +48,16 @@ export interface TradeDeal {
   reason: string;
   /** 成交或还价时的条款（refuse 时为空对象） */
   terms: TradeTerms;
-  /** 任务换物：需要玩家先做出的承诺（成交时写一条 PROMISE_MADE） */
-  promise?: { description: string };
+  /**
+   * 任务换物：需要玩家先做出的承诺（成交时写一条 PROMISE_MADE）。
+   * 有承诺时，`terms.receiveItems/receiveGold` 会被移到 promise 的报酬里——
+   * **事成后才交付**，而不是当场白拿（否则承诺没有意义）。
+   */
+  promise?: {
+    description: string;
+    rewardGold?: number;
+    rewardItems?: TradeItemTerm[];
+  };
   /** 玩家想要的是「自定义物品」时，AI 现场给出的定义（成交时先 ITEM_ADDED 再交易） */
   itemDraft?: TradeItemDraft;
   /** 玩家想要的是「自定义的人」时，AI 现场给出的角色定义（成交时先 NPC_ADDED 再交易） */
@@ -324,6 +332,18 @@ export function normalizeTradeDeal(
   if (itemDraft && (deal.terms.receiveItems ?? []).some((t) => t.itemId === itemDraft!.itemId)) {
     deal.itemDraft = itemDraft;
   }
+  // 以承诺换物：报酬改为「事成后交付」，从即时条款里移出
+  if (deal.promise && deal.decision !== "refuse") {
+    const receiveItems = deal.terms.receiveItems ?? [];
+    const receiveGold = deal.terms.receiveGold ?? 0;
+    if (receiveItems.length > 0 || receiveGold > 0) {
+      if (receiveItems.length > 0) deal.promise.rewardItems = receiveItems;
+      if (receiveGold > 0) deal.promise.rewardGold = receiveGold;
+      delete deal.terms.receiveItems;
+      delete deal.terms.receiveGold;
+    }
+  }
+
   // 自定义角色同理：只在真正交付时才带上定义
   if (characterDraft && (deal.terms.receiveCharacters ?? []).includes(characterDraft.newNpcId)) {
     deal.characterDraft = characterDraft;

@@ -778,6 +778,13 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         description: String(p.description),
         madeAt: state.worldTime,
         dueBy: p.dueBy === undefined ? undefined : Number(p.dueBy),
+        // 事成后交付的报酬（交易约定）：完成承诺时由引擎发放
+        rewardGold: p.rewardGold === undefined ? undefined : Math.max(0, Math.floor(Number(p.rewardGold))),
+        rewardItems: Array.isArray(p.rewardItems)
+          ? (p.rewardItems as Array<{ itemId?: string; quantity?: number }>)
+              .filter((item) => !!item?.itemId)
+              .map((item) => ({ itemId: String(item.itemId), quantity: Math.max(1, Math.floor(Number(item.quantity) || 1)) }))
+          : undefined,
         status: "pending",
         sourceEventId: event.id,
         importance: "S",

@@ -414,7 +414,25 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
     type: "PROMISE_MADE",
     description: "作出承诺（不可逆）",
-    payloadSchema: object({ promiseId: idStr, npcId: idStr, description: str }, ["promiseId", "npcId", "description"]),
+    payloadSchema: object(
+      {
+        promiseId: idStr,
+        npcId: idStr,
+        description: str,
+        dueBy: num,
+        rewardGold: num,
+        rewardItems: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: { itemId: { type: "string" }, quantity: { type: "number" } },
+            required: ["itemId", "quantity"],
+            additionalProperties: false,
+          },
+        },
+      },
+      ["promiseId", "npcId", "description"],
+    ),
     importance: "S",
     defaultTier: "restricted",
     irreversible: true,

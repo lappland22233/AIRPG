@@ -154,4 +154,7 @@ export interface PromiseRecord {
   status: "pending" | "fulfilled" | "broken";
   sourceEventId: EventId;
   importance: Importance;
+  /** 事成后交付的报酬（交易约定用）：金币与物品，完成时由引擎发放 */
+  rewardGold?: number;
+  rewardItems?: Array<{ itemId: EntityId; quantity: number }>;
 }

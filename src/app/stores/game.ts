@@ -8,6 +8,7 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { GameRuntime, ActionRejectedError } from "@/modules/engine/turn-pipeline";
 import type { CombatState } from "@/modules/engine/combat-engine";
+import type { PromiseRecord } from "@/types";
 import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
@@ -78,6 +79,8 @@ export const useGameStore = defineStore("game", () => {
   const partyIds = ref<string[]>([]);
   /** 当前战斗会话（运行时状态，非事件；结束状态由 COMBAT_ENDED 事件对齐） */
   const combat = ref<CombatState | null>(null);
+  /** 承诺（交易约定）：来自权威状态，任务页展示，可标记完成并领取约定报酬 */
+  const promises = ref<PromiseRecord[]>([]);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -126,6 +129,7 @@ export const useGameStore = defineStore("game", () => {
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     partyIds.value = [...state.party];
     combat.value = runtime.getCombat() ? deepClone(runtime.getCombat()!) : null;
+    promises.value = state.promises.map((p) => deepClone(p));
     revision.value += 1;
   }
 
@@ -334,8 +338,14 @@ export const useGameStore = defineStore("game", () => {
           type: "PROMISE_MADE",
           actorId: player.value.id,
           targetIds: [npcId],
-          payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
-          reason: "答应替对方做事",
+          payload: {
+            promiseId: `promise-${uuid().slice(0, 8)}`,
+            npcId,
+            description: deal.promise.description,
+            rewardGold: deal.promise.rewardGold,
+            rewardItems: deal.promise.rewardItems,
+          },
+          reason: "答应替对方做事（报酬事成后交付）",
           importance: "B",
         });
       }
@@ -350,6 +360,52 @@ export const useGameStore = defineStore("game", () => {
         return { ok: true, events: extra.events.map((e) => e.type) };
       }
       return { ok: false, error: "条款为空" };
+    } catch (e) {
+      const message = (e as Error).message;
+      lastError.value = message;
+      return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
+    }
+  }
+
+  /** 完成承诺（交易约定）：写 PROMISE_FULFILLED，并发放约定的报酬 */
+  async function completePromise(promiseId: string): Promise<{ ok: boolean; error?: string; events?: string[] }> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    const promise = runtime.getState().promises.find((p) => p.id === promiseId);
+    if (!promise) return { ok: false, error: "承诺不存在" };
+    if (promise.status !== "pending") return { ok: false, error: "该承诺已结束" };
+    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    const turnId = nextTurnId();
+    submitting.value = true;
+    try {
+      const events: ProposedEvent[] = [
+        { type: "PROMISE_FULFILLED", actorId: player.value.id, targetIds: [promise.npcId], payload: { promiseId }, reason: "完成交易约定", importance: "B" },
+      ];
+      for (const item of promise.rewardItems ?? []) {
+        events.push({
+          type: "ITEM_ACQUIRED",
+          actorId: player.value.id,
+          targetIds: [],
+          payload: { itemId: item.itemId, quantity: item.quantity },
+          reason: "履行承诺的报酬",
+          importance: "B",
+        });
+      }
+      if (promise.rewardGold && promise.rewardGold > 0) {
+        events.push({
+          type: "GOLD_CHANGED",
+          actorId: player.value.id,
+          targetIds: [],
+          payload: { delta: promise.rewardGold, reason: "履行承诺的报酬" },
+          reason: "报酬",
+          importance: "B",
+        });
+      }
+      const result = await runtime.submitProposals({ actionId: `promise-${promiseId}-${turnId}` as GameAction["id"], turnId, events });
+      applySnapshot();
+      await generateNarration(result.events, turnId);
+      return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
@@ -1020,6 +1076,8 @@ export const useGameStore = defineStore("game", () => {
     combatEnemies,
     startCombat: startCombatAction,
     combatAct,
+    promises,
+    completePromise,
     negotiateTrade,
     acceptTradeDeal,
     npcsHere,

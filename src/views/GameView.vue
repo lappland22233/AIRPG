@@ -12,6 +12,7 @@ import {
   MessageCircle,
   Moon,
   Crosshair,
+  Coins,
   Search,
   Sparkles,
   Square,
@@ -21,6 +22,7 @@ import {
   Compass,
 } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import type { TradeDeal } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import { useToast } from "@/app/composables/useToast";
@@ -91,6 +93,56 @@ async function run(type: string, parameters: Record<string, unknown> = {}, targe
   if (game.submitting) return;
   const result = await game.submitAction(type, parameters, targetIds);
   if (!result.ok) showError(result.error ?? "行动失败");
+}
+
+// ===== 协商交易 =====
+const tradeNpcId = ref<string | null>(null);
+const tradeWantId = ref<string | null>(null);
+const tradeWantQty = ref(1);
+const tradeGold = ref(0);
+const tradeService = ref("");
+const tradeDeal = ref<TradeDeal | null>(null);
+const tradeError = ref<string | null>(null);
+
+const tradeTermsText = computed(() => {
+  const deal = tradeDeal.value;
+  if (!deal) return "";
+  const name = (id: string): string => game.world?.items.find((i) => i.id === id)?.name ?? id;
+  const parts: string[] = [];
+  if (deal.terms.giveGold) parts.push(`你付 ${deal.terms.giveGold} 金币`);
+  for (const t of deal.terms.giveItems ?? []) parts.push(`你给 ${name(t.itemId)}×${t.quantity}`);
+  if (deal.terms.receiveGold) parts.push(`对方给你 ${deal.terms.receiveGold} 金币`);
+  for (const t of deal.terms.receiveItems ?? []) parts.push(`对方给你 ${name(t.itemId)}×${t.quantity}`);
+  return `条款：${parts.join("；") || "无明确条款"}`;
+});
+
+async function negotiate(): Promise<void> {
+  if (!tradeNpcId.value || !tradeWantId.value || game.submitting) return;
+  tradeError.value = null;
+  tradeDeal.value = null;
+  const result = await game.negotiateTrade(
+    tradeNpcId.value,
+    { itemId: tradeWantId.value, quantity: Math.max(1, tradeWantQty.value || 1) },
+    {
+      gold: Math.max(0, tradeGold.value || 0),
+      service: tradeService.value.trim() || undefined,
+    },
+  );
+  if (!result.ok || !result.deal) {
+    tradeError.value = result.error ?? "协商失败";
+    return;
+  }
+  tradeDeal.value = result.deal;
+  if (result.deal.decision === "refuse") {
+    tradeError.value = `对方拒绝了：${result.deal.line}${result.deal.reason ? `（${result.deal.reason}）` : ""}`;
+  }
+}
+
+async function acceptTrade(): Promise<void> {
+  if (!tradeNpcId.value || !tradeDeal.value) return;
+  const result = await game.acceptTradeDeal(tradeNpcId.value, tradeDeal.value);
+  if (!result.ok) tradeError.value = result.error ?? "成交失败";
+  else tradeDeal.value = null;
 }
 
 /** 开战（敌人为同地点的 NPC；同地点队友自动参战） */
@@ -375,6 +427,45 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
+        <!-- 协商交易：提出想要的物品 + 愿意付出的金币/物品/劳动，由 AI 扮演 NPC 谈条件 -->
+        <section class="action-group">
+          <h3><Coins :size="14" /> 协商交易</h3>
+          <template v-if="tradeDeal">
+            <p class="hint">「{{ tradeDeal.line }}」</p>
+            <p class="hint">{{ tradeTermsText }}</p>
+            <p v-if="tradeDeal.promise" class="hint">对方要求：{{ tradeDeal.promise.description }}</p>
+            <p v-if="tradeDeal.reason" class="hint">理由：{{ tradeDeal.reason }}</p>
+            <div class="chips">
+              <button class="btn btn-primary btn-sm" :disabled="game.submitting" @click="acceptTrade">成交</button>
+              <button class="btn btn-ghost btn-sm" @click="tradeDeal = null">算了</button>
+            </div>
+          </template>
+          <template v-else>
+            <div class="chips">
+              <select v-model="tradeNpcId" class="select">
+                <option :value="null">选择 NPC</option>
+                <option v-for="n in game.npcsHere" :key="`t-${n.id}`" :value="n.id">{{ n.name }}</option>
+              </select>
+              <select v-model="tradeWantId" class="select">
+                <option :value="null">我想要的物品</option>
+                <option v-for="i in game.world?.items ?? []" :key="`w-${i.id}`" :value="i.id">{{ i.name }}</option>
+              </select>
+              <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" />
+              <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" />
+              <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" />
+              <button
+                class="btn btn-sm"
+                :disabled="!tradeNpcId || !tradeWantId || game.submitting"
+                @click="negotiate"
+              >
+                <Sparkles :size="13" /> 协商
+              </button>
+            </div>
+            <p v-if="tradeError" class="error-text"><AlertTriangle :size="13" /> {{ tradeError }}</p>
+            <p class="hint">AI 会按世界观与对方性格接受、还价或拒绝；条款里的物权转移仍由引擎校验（物品/金币必须真实持有）。</p>
+          </template>
+        </section>
+
         <!-- 战斗：回合制（按速度轮流行动，玩家行动后队友与敌人自动结算） -->
         <section class="action-group combat-panel">
           <h3><Crosshair :size="14" /> 战斗</h3>
@@ -518,6 +609,10 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 }
 
 /* 底部通栏：AI token 消耗面板（横跨三栏） */
+.trade-num {
+  width: 74px;
+}
+
 .usage-wrap {
   grid-column: 1 / -1;
 }

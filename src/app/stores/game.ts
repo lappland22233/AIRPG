@@ -31,6 +31,8 @@ import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 import { buildGreetings } from "@/modules/relations/greetings";
+import { detectVagueness, sanitizeNarration } from "@/modules/narrative/style-guard";
+import { negotiateTrade as negotiateTradeWithAi, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
 import type { AIStoryResponse, AiConfig, CharacterState, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
@@ -183,6 +185,99 @@ export const useGameStore = defineStore("game", () => {
   const summonableMembers = computed(() =>
     partyMembers.value.filter((c) => c.alive && c.locationId !== player.value?.locationId),
   );
+
+  /** 协商交易：AI 按世界观与 NPC 人格给出接受/还价/拒绝，以及条款（未成交不改变状态） */
+  async function negotiateTrade(
+    npcId: string,
+    want: TradeWant,
+    offer: TradeOffer,
+  ): Promise<{ ok: boolean; deal?: TradeDeal; dropped?: string[]; error?: string }> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    const config = aiConfig ?? (await resolveAiConfigForWorld(worldId.value ?? undefined));
+    if (!config) return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
+    try {
+      const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config });
+      return { ok: true, deal: result.deal, dropped: result.dropped };
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+  }
+
+  /**
+   * 接受协商结果：条款走 `trade` 行动（原子校验），承诺走 `PROMISE_MADE`，然后生成叙事。
+   * 因此 AI 只提供「建议」，真正的物权转移仍由引擎校验。
+   */
+  async function acceptTradeDeal(npcId: string, deal: TradeDeal): Promise<{ ok: boolean; error?: string; events?: string[] }> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (deal.decision === "refuse") return { ok: false, error: "这笔交易已被拒绝" };
+    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    const turnId = nextTurnId();
+    submitting.value = true;
+    try {
+      const terms = deal.terms;
+      if (Object.keys(terms).length > 0) {
+        const result = await runtime.submit({
+          type: "trade",
+          actorId: player.value.id,
+          targetIds: [npcId],
+          parameters: {
+            giveGold: terms.giveGold,
+            receiveGold: terms.receiveGold,
+            giveItems: terms.giveItems,
+            receiveItems: terms.receiveItems,
+          },
+          turnId,
+          actionId: actionIdOf(turnId, "trade", terms as Record<string, unknown>, [npcId]),
+        });
+        if (deal.promise) {
+          await runtime.submitProposals({
+            actionId: `trade-promise-${turnId}` as GameAction["id"],
+            turnId,
+            events: [
+              {
+                type: "PROMISE_MADE",
+                actorId: player.value.id,
+                targetIds: [npcId],
+                payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
+                reason: "交易的一部分：以行动换取物品",
+                importance: "B",
+              },
+            ],
+          });
+        }
+        applySnapshot();
+        await generateNarration(result.events, turnId);
+        return { ok: true, events: result.events.map((e) => e.type) };
+      }
+      // 只有承诺、没有物权转移：单独发一条承诺事件
+      if (deal.promise) {
+        const promiseResult = await runtime.submitProposals({
+          actionId: `trade-promise-${turnId}` as GameAction["id"],
+          turnId,
+          events: [
+            {
+              type: "PROMISE_MADE",
+              actorId: player.value.id,
+              targetIds: [npcId],
+              payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
+              reason: "答应替对方做事",
+              importance: "B",
+            },
+          ],
+        });
+        applySnapshot();
+        await generateNarration(promiseResult.events, turnId);
+        return { ok: true, events: promiseResult.events.map((e) => e.type) };
+      }
+      return { ok: false, error: "条款为空" };
+    } catch (e) {
+      const message = (e as Error).message;
+      lastError.value = message;
+      return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
+    }
+  }
 
   /** 进入回合制战斗（同地点的存活队友自动参战）；开战本身也走一次叙事 */
   async function startCombatAction(enemyIds: string[]): Promise<{ ok: boolean; error?: string; events?: string[] }> {
@@ -635,7 +730,20 @@ export const useGameStore = defineStore("game", () => {
             revision.value += 1;
           },
         });
-        if (result.response?.narration) entry.narration = result.response.narration;
+        if (result.response?.narration) {
+          // 去套路词（AI 味）：只替换句内套话，不改事实
+          entry.narration = sanitizeNarration(result.response.narration);
+          // 空转检测：短、无对话、无提议事件的纯氛围描写 → 回退本地叙述（否则玩家不知道发生了什么）
+          const vague = detectVagueness({
+            narration: entry.narration,
+            dialogueCount: result.response.dialogue?.length ?? 0,
+            proposedEventCount: result.response.proposedEvents?.length ?? 0,
+          });
+          if (vague.vague) {
+            // 只提示、不推翻 AI 叙事（宁可保留信息，也不要因为启发式误判丢掉整段文本）
+            useToast().show(`本轮叙述信息偏少（${vague.reason}），可用右侧推荐行动推进`, "warning");
+          }
+        }
         if (result.response?.dialogue) entry.dialogue = result.response.dialogue;
         favorDelta = result.response?.favorDelta;
         if (result.quality) entry.qualityScore = result.quality;
@@ -832,6 +940,8 @@ export const useGameStore = defineStore("game", () => {
     combatEnemies,
     startCombat: startCombatAction,
     combatAct,
+    negotiateTrade,
+    acceptTradeDeal,
     npcsHere,
     reachableLocations,
     activeQuests,

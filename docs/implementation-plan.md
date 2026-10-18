@@ -35,7 +35,7 @@
 任务：
 
 1. 搭建 Vite + Vue3 + TS strict 工程（package.json、tsconfig、vite/vitest/playwright 配置、index.html、main.ts、App.vue）。
-2. 路由（15 路由，懒加载）、主题令牌（tokens/global）、AppShell 布局（顶栏 + 状态栏 + 移动端抽屉/标签栏）。
+2. 路由（**18 条**，懒加载；含 `memory-global` 与 404 兜底，2026-10-18 修正过时数字）、主题令牌（tokens/global）、AppShell 布局（顶栏 + 状态栏 + 移动端抽屉/标签栏）。
 3. IndexedDB 薄封装（版本化 upgrade、事务助手、错误分类、versionchange 处理）+ 19 仓库 + Repository 层。
 4. 类型落地 `src/types/*`（common/events/world/character/quests/memory/memory-input/ai/save/plugin/engine-contract）。
 5. 世界创建器基础表单（模板/自由双入口、默认值、内联校验、导入导出 JSON、5 个编辑分区 + 校验面板）。
@@ -184,6 +184,14 @@
 - 交付一致性：README/docs 描述与实际实现核对一致；未实现事项在 known-limitations 如实列出。
 
 **项目状态：阶段 0–9 全部完成，v0.1.0。**
+
+## 阶段 11：全量审查修复与两项新增能力（2026-10-18）
+
+审查报告见 `docs/review-2026-10-18.md`（含逐项修复状态表 §8）。本阶段的产出：
+
+1. **审查修复**：P0（AI 提议复核统一强度 + 归约层钳制）、P1（装备守卫 / 导入校验试重放与回滚 / 提交串行化与条件回退 / 派生纯函数化 / 外链插件 iframe 真沙箱 / 密钥只存 IndexedDB / 回档清提议）、P2（任务解锁事件、回合数推导合并、行动幂等与防连点、归约失败逐条剔除、知识可达性、冲突检查实化、缓存键与脱敏）、P3（重复实现合并、视图分层收口、CSP 与构建加固、文档对齐）。
+2. **AI 动态新增地点**：新事件 `LOCATION_ADDED`（auto 层级），地点随剧情生长、必须带连接、随快照与导出持久化。
+3. **AI 调用记录与 token 面板**：失败调用也写日志；游戏页底部实时显示本局 token 消耗（含按模型分组与最近调用明细）。
 
 ## 阶段 10：目标指示、新手教程与周任务（可玩性）
 

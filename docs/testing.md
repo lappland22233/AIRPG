@@ -45,7 +45,8 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 - 状态提交在 `fake-indexeddb`（内存）下测量，真实浏览器磁盘写入会更高；阈值仍留有充足冗余。
 - 检索测试断言命中数 ≤ topK，验证候选集有界。
 - 性能用例在负载较高的机器上可能短暂超过阈值（曾观测到 P95 104ms / 158ms 的抖动），属环境噪声而非回归；不要在并跑其他构建时判定。
-- 2026-10-18 修复批次后：`npm run test` 为 **53 个测试文件 / 454 个用例**全通过；`npm run typecheck` 通过；`npx playwright test` **7 用例 / 4 spec** 通过（复用预启动的 `vite preview`）。
+- 2026-10-18 修复批次后：`npm run test` 为 **54 个测试文件 / 463 个用例**全通过；`npm run typecheck` 通过；`npx playwright test` **7 用例 / 4 spec** 通过（复用预启动的 `vite preview`）。
+- 2026-10-18 新增两个功能后补充的用例：`unit/engine/dynamic-locations.test.ts`（LOCATION_ADDED 归约 / 幂等重放 / 快照往返 / 14 类非法守卫 / 落地后可前往）与 `unit/ai/ai-service.test.ts` 的用量记账三例（失败调用落日志且脱敏、成功+失败混排汇总、缓存字段缺失显示未知）。
 
 ## 阶段 6 覆盖要点（对应验收）
 

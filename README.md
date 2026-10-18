@@ -41,6 +41,8 @@ npm run typecheck  # TypeScript 严格类型检查
 
 ## 安全说明（重要）
 
+- **AI 可以随剧情新增地点**：`LOCATION_ADDED` 事件（`auto` 层级）落地后，新地点立即出现在地图上并可前往；它必须连接到已有地点，且随快照/导出一起持久化（世界文档保持作者原始定义不变，细则见 `docs/known-limitations.md`）。
+- **token 消耗实时可见**：游戏页底部面板显示本局 AI 调用的输入/输出/缓存 token、成败次数与缓存命中率；失败调用同样记账（含脱敏摘要），口径见 `docs/known-limitations.md`。
 - **分层现状（诚实说明）**：视图/组件已不再直连 db 层（统一经 `modules/save` 的查询/维护服务与各 store）；但 `engine ⇄ ai` 仍存在目录级双向依赖（`proposal-verifier` 复用 `output-validator.checkReferences`，反向为 `ai-service` 等引用 engine 类型与注册表），拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。
 - 本项目为纯静态网页，浏览器内的 API Key **无法对使用者本人保密**。密钥默认仅保存在当前会话内存中；只有用户明确勾选「本地保存」时才**以明文写入浏览器 IndexedDB**（随 AI 配置文件同库，不再有 localStorage 副本），删除该配置或「清空所有本地数据」时一并清除。
 - 密钥不会写入源码、版本控制、日志或导出的存档文件；供应商错误信息会脱敏。

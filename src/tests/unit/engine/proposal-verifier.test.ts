@@ -236,7 +236,8 @@ describe("proposal-verifier 引用与前置复核", () => {
     expect(accepted).toHaveLength(0);
     expect(rejected).toHaveLength(3);
     expect(rejected[0].reason).toMatch(/时间推进超限/);
-    expect(rejected[1].reason).toMatch(/超过世界上限/);
+    // 等级超上限现在会钳制到上限，随后被「经验门槛」拦下（两者都是正确拒绝）
+    expect(rejected[1].reason).toMatch(/经验不足|等级上限/);
     expect(rejected[2].reason).toMatch(/不能回退/);
   });
 
@@ -436,7 +437,7 @@ describe("proposal-verifier 引用与前置复核", () => {
     };
     expect(verifyProposalEvent(hitDead, stateNow).ok).toBe(false);
 
-    // 伤害超过上限（maxHp 比例上限与攻击公式上界取大）→ 剔除
+    // 伤害超过上限（maxHp 比例上限与攻击公式上界取大）→ 钳制到上界后接受（宽进严出）
     const target = stateNow.characters.get(playerId)!;
     const nuke: ProposedEvent = {
       type: "DAMAGE_APPLIED",
@@ -446,9 +447,8 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    const over = verifyProposalEvent(nuke, stateNow);
-    expect(over.ok).toBe(false);
-    expect(!over.ok && over.reason).toMatch(/伤害超过上限/);
+    expect(verifyProposalEvent(nuke, stateNow).ok).toBe(true);
+    expect(Number(nuke.payload.amount)).toBeLessThanOrEqual(target.maxHp);
   });
 });
 
@@ -461,7 +461,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
     npcId = world.npcs![0].id;
   });
 
-  it("RELATION_CHANGED：delta 超出单条上限（MAX_RELATION_DELTA）被拒", () => {
+  it("RELATION_CHANGED：delta 超出单条上限（MAX_RELATION_DELTA）被钳制后接受", () => {
     const over: ProposedEvent = {
       type: "RELATION_CHANGED",
       payload: { subjectId: npcId, targetId: playerId, dimension: "trust", delta: 21 },
@@ -469,8 +469,8 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       importance: "A",
     };
     const result = verifyProposalEvent(over, state());
-    expect(result.ok).toBe(false);
-    expect(!result.ok && result.reason).toMatch(/上限/);
+    expect(result.ok).toBe(true);
+    expect(Number(over.payload.delta)).toBe(20);
   });
 
   it("RELATION_CHANGED：dimension 非法被拒", () => {
@@ -507,7 +507,7 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
     expect(verifyProposalEvent(ok, state()).ok).toBe(true);
   });
 
-  it("FAVORABILITY_CHANGED：delta 超出单条上限被拒", () => {
+  it("FAVORABILITY_CHANGED：delta 超出单条上限被钳制后接受", () => {
     const over: ProposedEvent = {
       type: "FAVORABILITY_CHANGED",
       payload: { subjectId: npcId, targetId: playerId, delta: -21 },
@@ -515,8 +515,8 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
       importance: "A",
     };
     const result = verifyProposalEvent(over, state());
-    expect(result.ok).toBe(false);
-    expect(!result.ok && result.reason).toMatch(/上限/);
+    expect(result.ok).toBe(true);
+    expect(Number(over.payload.delta)).toBe(-20);
   });
 
   it("FAVORABILITY_CHANGED：delta 非有限数被拒", () => {

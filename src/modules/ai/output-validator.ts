@@ -56,14 +56,87 @@ export function parseStoryResponse(raw: string): AIStoryResponse {
 }
 
 /** 完整校验：引用/知识/权限 */
+/** 引用类键：AI 常写名字而不是 id，落地前尽量解析成 id（解析不到则原样保留，由引用检查给出原因） */
+const NAME_RESOLVABLE_KEYS = new Set([
+  "characterId",
+  "targetId",
+  "npcId",
+  "subjectId",
+  "locationId",
+  "fromLocationId",
+  "toLocationId",
+  "itemId",
+  "questId",
+  "currencyId",
+  "endingId",
+  "factionId",
+  "instanceId",
+]);
+
+/** 允许「字符串写的数字」自动转数字的键（AI 常见 `"amount": "25"`） */
+const NUMERIC_KEYS = new Set([
+  "amount", "delta", "quantity", "minutes", "hours", "current", "required", "toLevel", "fromLevel",
+  "to", "from", "progress", "count", "turns", "value", "balanceAfter", "valueAfter", "totalAfter",
+  "hpAfter", "dangerLevel", "travelMinutes", "level",
+]);
+
+/** 按「id → 名称」顺序在权威状态里查找引用（返回 id） */
+export function resolveReferenceName(value: string, state: GameState): string | undefined {
+  const hit = (entries: Array<{ id: string; name?: string }>): string | undefined =>
+    entries.find((entry) => entry.id === value)?.id ??
+    entries.find((entry) => (entry.name ?? "").trim() === value)?.id;
+  return (
+    hit([...state.characters.values()]) ??
+    hit(state.world.locations) ??
+    hit(state.world.items) ??
+    hit(state.world.currencies) ??
+    hit(state.world.endings) ??
+    hit(state.world.factions) ??
+    hit([...state.quests.values()].map((quest) => ({ id: quest.id, name: quest.title })))
+  );
+}
+
+/**
+ * 宽进严出（给 AI 留空间）：在 schema 校验与引用检查**之前**做可修正的规范化——
+ * ① 引用写成名字 → 解析成 id；② 缺 actorId → 补玩家；③ 字符串数字 → 数字；
+ * ④ 丢掉 schema 未声明的多余字段（`additionalProperties:false` 会因此整条拒绝）。
+ *
+ * 原则：AI 的「小瑕疵」不该让整条提议被丢弃；真正的错误（引用确实不存在、数值越界）仍会被拦下。
+ */
+export function coerceProposedEvent(event: ProposedEvent, state: GameState): ProposedEvent {
+  const player = [...state.characters.values()].find((c) => c.kind === "player");
+  const payload: Record<string, unknown> = { ...event.payload };
+  for (const [key, raw] of Object.entries(payload)) {
+    if (NAME_RESOLVABLE_KEYS.has(key) && typeof raw === "string" && raw.trim()) {
+      payload[key] = resolveReferenceName(raw.trim(), state) ?? raw;
+      continue;
+    }
+    if (NUMERIC_KEYS.has(key) && typeof raw === "string" && raw.trim() !== "" && Number.isFinite(Number(raw))) {
+      payload[key] = Number(raw);
+    }
+  }
+  const schema = eventTypeRegistry.schemaOf(event.type);
+  const allowed = schema?.properties ? new Set(Object.keys(schema.properties)) : null;
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    if (!allowed || allowed.has(key)) cleaned[key] = value;
+  }
+  return { ...event, actorId: event.actorId ?? player?.id, targetIds: event.targetIds ?? [], payload: cleaned };
+}
+
 export function validateProposals(response: AIStoryResponse, state: GameState): ValidatedProposal {
   const proposedEvents: ProposedEvent[] = [];
   const rejected: ValidatedProposal["rejected"] = [];
   const decisions: ValidatedProposal["decisions"] = [];
 
-  // 对话引用检查
+  // 对话引用检查（允许写角色名：能解析就先解析成 id，解析不到才算问题）
   for (const line of response.dialogue ?? []) {
     if (!state.characters.has(line.characterId)) {
+      const resolved = resolveReferenceName(line.characterId.trim(), state);
+      if (resolved && state.characters.has(resolved)) {
+        line.characterId = resolved;
+        continue;
+      }
       rejected.push({
         event: { type: "DIALOGUE_REFERENCE", payload: { characterId: line.characterId }, reason: "对话引用不存在的角色", importance: "B" },
         reason: `对话引用了不存在的角色：${line.characterId}`,
@@ -72,15 +145,18 @@ export function validateProposals(response: AIStoryResponse, state: GameState): 
   }
 
   for (const [index, proposed] of response.proposedEvents.entries()) {
-    const event: ProposedEvent = {
-      type: proposed.type,
-      actorId: proposed.actorId,
-      targetIds: proposed.targetIds ?? [],
-      payload: proposed.payload,
-      reason: proposed.reason,
-      // AI 提议的重要性为 0-1 连续值，映射到 S/A/B/C
-      importance: proposed.importance >= 0.85 ? "S" : proposed.importance >= 0.6 ? "A" : proposed.importance >= 0.3 ? "B" : "C",
-    };
+    const event: ProposedEvent = coerceProposedEvent(
+      {
+        type: proposed.type,
+        actorId: proposed.actorId,
+        targetIds: proposed.targetIds ?? [],
+        payload: proposed.payload,
+        reason: proposed.reason,
+        // AI 提议的重要性为 0-1 连续值，映射到 S/A/B/C
+        importance: proposed.importance >= 0.85 ? "S" : proposed.importance >= 0.6 ? "A" : proposed.importance >= 0.3 ? "B" : "C",
+      },
+      state,
+    );
 
     // 1. 事件类型已登记
     const def = eventTypeRegistry.get(event.type);

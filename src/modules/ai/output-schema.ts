@@ -91,7 +91,7 @@ export const AI_STORY_RESPONSE_SCHEMA: JsonSchema = {
     },
   },
   required: ["narration", "proposedEvents"],
-  additionalProperties: false,
+  additionalProperties: true,
 };
 
 /** 尝试从模型输出中提取 JSON（处理 ```json 包裹与前后杂质） */

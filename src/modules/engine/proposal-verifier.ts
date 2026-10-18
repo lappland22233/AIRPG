@@ -462,7 +462,8 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!Number.isFinite(amount) || amount < 0) return fail(`伤害数值非法：${String(p.amount)}`);
       // 上界 = 攻击公式上界 与 目标 maxHp 比例上限 取大（前者覆盖高攻角色，后者覆盖公式不可用场景）
       const cap = Math.max(attackUpperBound(state, event.actorId), Math.floor(target.maxHp * MAX_DAMAGE_HP_RATIO));
-      if (amount > cap) return fail(`伤害超过上限（${amount} > ${cap}）：${target.name}`);
+      // 宽进严出：超上限时钳制到上界，而不是丢掉整条（AI 的「重击」仍落地为一次有效攻击）
+      if (amount > cap) p.amount = cap;
       return OK;
     }
     case "QUEST_ACCEPTED":
@@ -549,8 +550,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       }
       // 幅度上限：与好感度共用 MAX_RELATION_DELTA（防 AI 一步刷满或打崩关系）
       const delta = Number(p.delta);
-      if (!Number.isFinite(delta) || Math.abs(delta) > MAX_RELATION_DELTA) {
-        return fail(`关系变动超出单条上限（|${String(p.delta)}| > ${MAX_RELATION_DELTA}）`);
+      if (!Number.isFinite(delta)) return fail(`关系变动数值非法：${String(p.delta)}`);
+      // 宽进严出：超限钳制到单条上限，而不是丢掉整条
+      if (Math.abs(delta) > MAX_RELATION_DELTA) {
+        p.delta = Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta));
       }
       // 禁自关系：关系必须指向另一个角色
       if (String(p.subjectId) === String(p.targetId)) {
@@ -561,8 +564,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
     case "FAVORABILITY_CHANGED": {
       // 幅度上限：同 RELATION_CHANGED，复用 MAX_RELATION_DELTA
       const delta = Number(p.delta);
-      if (!Number.isFinite(delta) || Math.abs(delta) > MAX_RELATION_DELTA) {
-        return fail(`好感度变动超出单条上限（|${String(p.delta)}| > ${MAX_RELATION_DELTA}）`);
+      if (!Number.isFinite(delta)) return fail(`好感度变动数值非法：${String(p.delta)}`);
+      // 宽进严出：超限钳制到单条上限
+      if (Math.abs(delta) > MAX_RELATION_DELTA) {
+        p.delta = Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta));
       }
       // 禁自关系：好感度必须指向另一个角色
       if (String(p.subjectId) === String(p.targetId)) {
@@ -589,13 +594,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!c) return OK; // 引用校验已剔除
       const amount = Number(p.amount);
       if (!Number.isFinite(amount) || amount <= 0) return fail(`经验数值非法：${String(p.amount)}`);
-      if (amount > MAX_AI_EXP_GAIN) {
-        return fail(`单条经验授予超限（${amount} > ${MAX_AI_EXP_GAIN}）`);
-      }
-      // totalAfter 与当前经验不符则剔除（AI 常见幻觉：凭空声明显著跃迁后的总量）
-      if (p.totalAfter !== undefined && Number(p.totalAfter) !== c.experience + Math.floor(amount)) {
-        return fail(`totalAfter（${String(p.totalAfter)}）与当前经验 + amount（${c.experience + Math.floor(amount)}）不符`);
-      }
+      // 宽进严出：超限钳制到上限；totalAfter 一律按实际授予重算（AI 的估算误差不该丢弃奖励）
+      const granted = Math.min(amount, MAX_AI_EXP_GAIN);
+      if (granted !== amount) p.amount = granted;
+      p.totalAfter = c.experience + Math.floor(granted);
       return OK;
     }
     case "LEVEL_UP": {
@@ -605,7 +607,11 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       const cap = levelCapOf(state);
       if (!Number.isInteger(toLevel) || toLevel < 1) return fail(`升级目标等级非法：${String(p.toLevel)}`);
       if (toLevel <= c.level) return fail(`等级只能提升（${c.level} → ${toLevel}）`);
-      if (toLevel > cap) return fail(`等级超过世界上限（${toLevel} > ${cap}）`);
+      // 宽进严出：超出上限时钳制到上限（已达上限才拒绝）
+      if (toLevel > cap) {
+        if (cap <= c.level) return fail(`已达等级上限（${cap}）`);
+        p.toLevel = cap;
+      }
       const required = expThresholdForLevel(state, toLevel);
       if (required !== undefined && c.experience < required) {
         return fail(`经验不足，无法升到 ${toLevel} 级（需要 ${required}，当前 ${c.experience}）`);

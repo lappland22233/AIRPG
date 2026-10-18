@@ -251,6 +251,9 @@ export function buildOutputConstraintText(state: GameState, maxOutputTokens: num
     `- 提议事件数不超过 ${rules.maxAiProposedEventsPerTurn} 个。`,
     `- 叙事长度约 ${state.world.narrativeConfig.descriptionLength === "short" ? "150" : state.world.narrativeConfig.descriptionLength === "long" ? "500" : "300"} 字。`,
     rules.aiMayProposeIrreversibleEvents ? "- 允许提议不可逆事件（仍需玩家确认）。" : "- 禁止提议不可逆事件（死亡、永久失去等）。",
+    "- 引用一律用上文给出的 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
+      "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
+    "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略，不必为此担心。",
     // 即兴指引：鼓励在设定内自由生长，而不是「设定里没写过就不敢推进」
     "- 即兴空间：世界不必替你把一切准备好。按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、" +
       "ITEM_ADDED（新物品）、COMPANION_RECRUITED（招募）、COMPANION_SUMMONED（召唤）——" +

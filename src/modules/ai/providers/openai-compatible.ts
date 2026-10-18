@@ -24,13 +24,22 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     return `${base}/chat/completions`;
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
+  /**
+   * 请求头：**优先使用请求级 apiKey**。
+   *
+   * 修前只读构造时的 `this.config.apiKey`，而密钥在「仅会话内存」策略下并不写进配置记录
+   * （`ai-config-store.saveConfig` 会 delete apiKey），于是游戏内每次请求都不带 Authorization
+   * ——静默 401、叙事永远回退本地。`AiService` 一直在请求里传 `apiKey: resolveApiKey(config)`，
+   * 但此前是**死参数**。
+   */
+  private headers(request: AdapterChatRequest, extra?: Record<string, string>): Record<string, string> {
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       ...extra,
     };
-    if (this.config.apiKey) {
-      headers.Authorization = `Bearer ${this.config.apiKey}`;
+    const apiKey = request.apiKey || this.config.apiKey;
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
     }
     return headers;
   }
@@ -66,7 +75,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     try {
       const response = await fetch(this.endpoint(), {
         method: "POST",
-        headers: this.headers(request.customHeaders),
+        headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),
         signal: controller.signal,
       });
@@ -107,7 +116,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     try {
       const response = await fetch(this.endpoint(), {
         method: "POST",
-        headers: this.headers(request.customHeaders),
+        headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),
         signal: controller.signal,
       });

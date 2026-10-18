@@ -216,7 +216,11 @@ function percent(value: number | null): string {
           <tr v-for="log in requests" :key="log.id">
             <td>{{ new Date(log.createdAt).toLocaleTimeString() }}</td>
             <td>{{ log.modelName }}</td>
-            <td>{{ log.status }}</td>
+            <td>
+              {{ log.status }}
+              <!-- 失败分类（401/429/5xx/timeout/invalid_json…）：排障时先看这里 -->
+              <span v-if="log.errorType" class="hint">（{{ log.errorType }}）</span>
+            </td>
             <td>{{ log.durationMs }}ms</td>
             <td>{{ log.retryCount }}</td>
             <td>{{ log.qualityScore ? log.qualityScore.overall.toFixed(2) : "—" }}</td>

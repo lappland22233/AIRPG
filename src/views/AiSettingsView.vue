@@ -2,10 +2,12 @@
 import { computed, onMounted, ref } from "vue";
 import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } from "@lucide/vue";
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
+import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
 import type { AiConfig } from "@/types";
 
 const store = useAiConfigStore();
+const game = useGameStore();
 const { showError, showSuccess } = useToast();
 
 const editing = ref<AiConfig | null>(null);
@@ -25,7 +27,9 @@ onMounted(() => {
 function startNew(): void {
   editing.value = store.createDraft();
   keyInput.value = "";
-  storeLocally.value = false;
+  // 默认写入 IndexedDB（与「密钥只存 IndexedDB」的既定策略一致）：
+  // 选「仅本次会话」的配置在刷新页面后密钥即失效，会表现为「配了 AI 却一直走本地叙事」
+  storeLocally.value = true;
   testResult.value = null;
 }
 
@@ -48,6 +52,8 @@ async function save(): Promise<void> {
     showSuccess("AI 配置已保存");
     editing.value = null;
     keyInput.value = "";
+    // 立刻让正在进行的游戏重新解析配置（否则要刷新页面才生效）
+    await game.refreshAiConfig();
   } catch (e) {
     showError(`保存失败：${(e as Error).message}`);
   }
@@ -71,6 +77,7 @@ async function confirmDelete(): Promise<void> {
   try {
     await store.deleteConfig(config.id);
     showSuccess("配置已删除");
+    await game.refreshAiConfig();
   } catch (e) {
     showError((e as Error).message);
   }

@@ -22,7 +22,7 @@ import type {
   WorldDefinition,
   WorldLore,
 } from "@/types";
-import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
@@ -99,20 +99,9 @@ export interface GeneratedNpcs {
   usage?: TokenUsage;
 }
 
-/** 解析可用的 AI 配置：世界专属优先 → 全局配置 → 任意配置；都没有则给出可执行提示 */
+/** 解析可用的 AI 配置：与运行时同一套口径（世界专属 → 全局 → 任意 + 密钥可用性检查） */
 export async function resolveGenerationConfig(worldId?: string): Promise<AiConfig> {
-  const candidates: AiConfig[] = [];
-  if (worldId) candidates.push(...(await aiConfigsRepository.listForWorld(worldId)));
-  candidates.push(...(await aiConfigsRepository.globalConfigs()));
-  if (candidates.length === 0) candidates.push(...(await aiConfigsRepository.getAll()));
-  const config = candidates[0];
-  if (!config) {
-    throw new Error("尚未配置 AI 模型：请先到「AI 设置」添加一个 OpenAI 兼容配置（含密钥与模型名），再回来生成。");
-  }
-  if (!resolveApiKey(config)) {
-    throw new Error(`AI 配置「${config.modelName}」没有可用密钥：请到「AI 设置」重新填写密钥（仅存于 IndexedDB 与会话内存）。`);
-  }
-  return config;
+  return requireAiConfigForWorld(worldId);
 }
 
 function clampCount(value: number | undefined, fallback: number, max: number): number {

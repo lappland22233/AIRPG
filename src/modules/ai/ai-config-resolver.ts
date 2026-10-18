@@ -1,0 +1,38 @@
+/**
+ * AI 配置解析（单一入口）：世界专属 → 全局 → 任意可用配置。
+ *
+ * 为什么需要它：设置页创建配置时并不绑定 worldId（`AiSettingsView` → `createDraft()`），
+ * 记录只可能被 `aiConfigsRepository.globalConfigs()` 查到；而游戏运行时此前只查
+ * `listForWorld(worldId)`，于是「配了 AI 却永远走本地叙事」——而且完全静默（无请求、无日志、
+ * 界面直接显示「未配置 AI」）。这里统一口径，并顺带检查密钥是否可用，给出可执行提示。
+ */
+
+import type { AiConfig } from "@/types/ai";
+import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { resolveApiKey } from "./secure-config";
+
+/** 按优先级取配置：世界专属（最新的优先）→ 全局 → 任意；无配置返回 null */
+export async function resolveAiConfigForWorld(worldId?: string): Promise<AiConfig | null> {
+  const scoped = worldId ? await aiConfigsRepository.listForWorld(worldId) : [];
+  const globals = await aiConfigsRepository.globalConfigs();
+  const candidates = [...scoped, ...globals];
+  if (candidates.length === 0) candidates.push(...(await aiConfigsRepository.getAll()));
+  if (candidates.length === 0) return null;
+  // 多个候选时优先「有可用密钥」的那个：否则用户会遇到「明明配了能用的，却挑了没密钥的」
+  const usable = candidates.find((config) => !!resolveApiKey(config));
+  return usable ?? candidates[0];
+}
+
+/** 需要真正可用的配置时使用（如世界生成）：缺配置或缺密钥都抛出可执行提示 */
+export async function requireAiConfigForWorld(worldId?: string): Promise<AiConfig> {
+  const config = await resolveAiConfigForWorld(worldId);
+  if (!config) {
+    throw new Error("尚未配置 AI 模型：请先到「AI 设置」添加一个 OpenAI 兼容配置（含密钥与模型名）再重试。");
+  }
+  if (!resolveApiKey(config)) {
+    throw new Error(
+      `AI 配置「${config.modelName}」没有可用密钥：请到「AI 设置」重新填写密钥（仅存于 IndexedDB 与会话内存）。`,
+    );
+  }
+  return config;
+}

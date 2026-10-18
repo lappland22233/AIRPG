@@ -58,6 +58,38 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("密钥转发（真实故障回归）", () => {
+  it("「仅会话内存」策略下请求头也带 Authorization（修前适配器只读配置记录里的 apiKey → 静默 401）", async () => {
+    const { setMemoryKey } = await import("@/modules/ai/secure-config");
+    // 模拟设置页保存：记录里没有 apiKey（内存策略），密钥只存在会话内存
+    const memoryConfig = { ...config, apiKey: undefined, apiKeyStorage: "memory" as const };
+    setMemoryKey(memoryConfig.id, "sk-memory-1234567890");
+
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+    await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-key", turnId: "t-key", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config: memoryConfig,
+    });
+
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: Array<[string, { headers: Record<string, string> }]> } };
+    const headers = fetchMock.mock.calls[0][1].headers;
+    expect(headers.Authorization).toBe("Bearer sk-memory-1234567890");
+  });
+
+  it("记录内密钥（local 策略）优先于请求级空值", async () => {
+    const localConfig = { ...config, apiKey: "sk-local-1234567890", apiKeyStorage: "local" as const };
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+    await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-key2", turnId: "t-key2", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config: localConfig,
+    });
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: Array<[string, { headers: Record<string, string> }]> } };
+    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe("Bearer sk-local-1234567890");
+  });
+});
+
 describe("AI 用量记账（失败调用与汇总）", () => {
   it("失败调用也写请求日志：分类 + 脱敏摘要，不回显供应商原文", async () => {
     const secretBody = "invalid key sk-leak1234567890: upstream said no";

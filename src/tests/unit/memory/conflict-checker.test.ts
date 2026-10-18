@@ -47,17 +47,30 @@ describe("冲突检查器", () => {
     expect(report.conflicts).toHaveLength(0);
   });
 
-  it("未到期的定时事件被 AI 提前触发 → reject", () => {
+  it("未到期的定时事件：明确指向它 → reject；仅同类型事件 → 只提示（不丢弃叙事）", () => {
     state.world.ruleset.time.scheduledEvents = [
       { id: "tide-rises", worldTimeTrigger: state.worldTime + 5000, eventType: "WORLD_TIME_ADVANCED", payload: {} },
     ];
-    const report = checkConflicts(
+    // ① payload 里指名道姓提到该定时事件 → 判定为提前触发
+    const explicit = checkConflicts(
+      response({
+        proposedEvents: [
+          { type: "WORLD_TIME_ADVANCED", payload: { from: 0, to: 1, minutes: 1, scheduledId: "tide-rises" }, reason: "AI 提前推进", importance: "B" },
+        ],
+      }),
+      state,
+    );
+    expect(explicit.ok).toBe(false);
+    expect(explicit.conflicts[0].kind).toBe("time_not_allowed");
+    expect(explicit.conflicts[0].action).toBe("reject");
+
+    // ② 只是同类型（例如休息推进时间）→ 只提示，AI 叙事保留
+    const typeOnly = checkConflicts(
       response({ proposedEvents: [{ type: "WORLD_TIME_ADVANCED", payload: { from: 0, to: 1, minutes: 1 }, reason: "AI 提前推进", importance: "B" }] }),
       state,
     );
-    expect(report.ok).toBe(false);
-    expect(report.conflicts[0].kind).toBe("time_not_allowed");
-    expect(report.conflicts[0].action).toBe("reject");
+    expect(typeOnly.ok).toBe(false);
+    expect(typeOnly.conflicts[0].action).toBe("revise");
   });
 
   it("已到期的定时事件不算冲突", () => {
@@ -82,13 +95,16 @@ describe("冲突检查器", () => {
     expect(claimed.conflicts[0].action).toBe("revise");
   });
 
-  it("知识注入缺少来源事件 → reject；目标已死亡 → reject；有来源则通过", () => {
+  it("知识注入缺少来源事件 → 只提示（事件会被守卫剔除）；目标已死亡 → reject；有来源则通过", () => {
     const missing = checkConflicts(
       response({ proposedEvents: [{ type: "NPC_LEARNED_FACT", payload: { npcId, factId: "secret" }, reason: "AI 注入", importance: "A" }] }),
       state,
     );
     expect(missing.ok).toBe(false);
     expect(missing.conflicts[0].kind).toBe("npc_knows_secret");
+    // 模型几乎不会主动产出 sourceEventId，用 reject 会让涉及秘密的回合全部退回本地叙事
+    expect(missing.conflicts[0].action).toBe("revise");
+    expect(missing.conflicts[0].detail).toMatch(/不会被落地/);
 
     const npc = state.characters.get(npcId)!;
     npc.alive = false;

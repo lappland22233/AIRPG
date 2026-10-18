@@ -66,9 +66,14 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
     if (proposed.type === "ITEM_CONSUMED" || proposed.type === "ITEM_REMOVED") {
       const itemId = String(proposed.payload.itemId ?? "");
       const owner = state.characters.get(proposed.actorId ?? player?.id ?? "");
-      const owned = owner?.inventory.some((s) => s.itemId === itemId) ?? false;
-      if (!owned) {
-        conflicts.push({ kind: "item_not_owned", detail: `角色未持有物品 ${itemId}，不能消耗/失去`, action: "reject" });
+      // 只在「确实能判断」时报冲突：payload 没给 itemId、行动角色未知、物品定义不存在时
+      // 交由事件级复核处理（那里的错误信息更准确），避免在这里误判并整条回退 AI 叙事
+      const itemExists = state.world.items.some((i) => i.id === itemId);
+      if (itemId && owner && itemExists) {
+        const owned = (owner.inventory ?? []).some((s) => s.itemId === itemId);
+        if (!owned) {
+          conflicts.push({ kind: "item_not_owned", detail: `角色未持有物品 ${itemId}，不能消耗/失去`, action: "reject" });
+        }
       }
     }
     // 8. 不可逆事件冲突：死亡/复活类事件必须满足世界规则
@@ -124,10 +129,12 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
       continue;
     }
     if (!sourceEventId) {
+      // 事件本身会被类型守卫与落地期来源校验剔除（状态安全），因此这里只提示、不整条丢弃叙事：
+      // 模型很少主动产出 sourceEventId，用 reject 会让「凡涉及秘密的回合」全部退回本地文本
       conflicts.push({
         kind: "npc_knows_secret",
-        detail: `知识事实 ${factId} 缺少来源事件（sourceEventId），拒绝凭空注入`,
-        action: "reject",
+        detail: `知识事实 ${factId} 缺少来源事件（sourceEventId），该注入不会被落地`,
+        action: "revise",
       });
       continue;
     }
@@ -136,18 +143,31 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
     }
   }
 
-  // 6. 时间检查（P2-8 实化）：未到期的定时事件不得被 AI 提前触发
+  // 6. 时间检查（P2-8 实化）：未到期的定时事件不得被 AI 提前触发。
+  //    判定必须**指向该定时事件本身**（payload 中出现它的 id）：只比对事件类型会把
+  //    「任何同类型事件」都当成提前触发（例如 WORLD_TIME_ADVANCED 休息推进时间），
+  //    进而把整条 AI 叙事退回本地文本。
   const now = state.worldTime;
   for (const scheduled of state.world.ruleset.time.scheduledEvents) {
     if (scheduled.worldTimeTrigger <= now) continue; // 已到期：允许
-    const premature = response.proposedEvents.some((p) => p.type === scheduled.eventType);
-    if (premature) {
-      conflicts.push({
-        kind: "time_not_allowed",
-        detail: `定时事件 ${scheduled.id}（${scheduled.eventType}）在世界时间 ${scheduled.worldTimeTrigger} 才到期，当前 ${now}`,
-        action: "reject",
-      });
-    }
+    const sameType = response.proposedEvents.filter((p) => p.type === scheduled.eventType);
+    if (sameType.length === 0) continue;
+    const referencesScheduled = sameType.some((p) =>
+      Object.values(p.payload ?? {}).some((value) => typeof value === "string" && value.includes(scheduled.id)),
+    );
+    conflicts.push(
+      referencesScheduled
+        ? {
+            kind: "time_not_allowed",
+            detail: `定时事件 ${scheduled.id}（${scheduled.eventType}）在世界时间 ${scheduled.worldTimeTrigger} 才到期，当前 ${now}`,
+            action: "reject",
+          }
+        : {
+            kind: "time_not_allowed",
+            detail: `本轮存在与未到期定时事件同类型（${scheduled.eventType}）的提议，请确认不是提前触发 ${scheduled.id}`,
+            action: "revise",
+          },
+    );
   }
 
   // 7. 承诺检查（P2-8 实化）：不得声明未兑现承诺已兑现；单纯提及不算冲突

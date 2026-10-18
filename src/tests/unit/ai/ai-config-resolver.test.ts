@@ -1,0 +1,78 @@
+/**
+ * AI 配置解析回归（真实故障：设置页创建的配置不绑定 worldId，而运行时只查世界专属 →
+ * aiConfig 恒为 null，游戏里一次都不调用模型，且完全静默）。
+ */
+
+import { beforeEach, describe, expect, it } from "vitest";
+import { resolveAiConfigForWorld, requireAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
+import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { setMemoryKey } from "@/modules/ai/secure-config";
+import { resetDatabase } from "@/tests/helpers/engine-test-utils";
+import type { AiConfig } from "@/types/ai";
+
+function config(overrides: Partial<AiConfig> = {}): AiConfig {
+  return {
+    id: overrides.id ?? "cfg-global",
+    providerName: "openai-compatible",
+    apiBaseUrl: "https://api.example.com/v1",
+    apiKeyStorage: "memory",
+    modelName: "gpt-test",
+    requestTimeoutMs: 5000,
+    maxOutputTokens: 2000,
+    temperature: 0.8,
+    topP: 0.95,
+    streaming: false,
+    jsonMode: true,
+    customHeaders: {},
+    extraParams: {},
+    modelProfile: {
+      id: "p1", providerId: "openai-compatible", modelName: "gpt-test",
+      supportsJsonMode: true, supportsPromptCaching: "unknown", supportsStreaming: true, currency: "USD",
+    },
+    cacheConfig: { supportsCaching: "unknown" },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+describe("AI 配置解析", () => {
+  beforeEach(async () => {
+    await resetDatabase();
+  });
+
+  it("只有全局配置（无 worldId）时也能被解析到——这是游戏内 AI 不生效的直接原因", async () => {
+    const globalConfig = config({ id: "cfg-global-only" });
+    await aiConfigsRepository.put(globalConfig);
+
+    const resolved = await resolveAiConfigForWorld("world-gray-harbor");
+    expect(resolved?.id).toBe("cfg-global-only");
+    // 旧实现（只查 listForWorld）会得到 null
+    expect(await aiConfigsRepository.listForWorld("world-gray-harbor")).toHaveLength(0);
+  });
+
+  it("世界专属配置优先于全局配置", async () => {
+    await aiConfigsRepository.put(config({ id: "cfg-global", worldId: undefined }));
+    await aiConfigsRepository.put(config({ id: "cfg-scoped", worldId: "world-x" }));
+    expect((await resolveAiConfigForWorld("world-x"))?.id).toBe("cfg-scoped");
+    // 其它世界回退全局
+    expect((await resolveAiConfigForWorld("world-y"))?.id).toBe("cfg-global");
+  });
+
+  it("多候选时优先有可用密钥的那个（避免挑中没密钥的配置）", async () => {
+    await aiConfigsRepository.put(config({ id: "cfg-no-key", apiKeyStorage: "local", apiKey: undefined }));
+    await aiConfigsRepository.put(config({ id: "cfg-with-key", apiKeyStorage: "local", apiKey: "sk-test-12345678" }));
+    expect((await resolveAiConfigForWorld("world-z"))?.id).toBe("cfg-with-key");
+  });
+
+  it("require 版本：缺配置或缺密钥都给出可执行提示", async () => {
+    await expect(requireAiConfigForWorld("world-none")).rejects.toThrow(/尚未配置 AI 模型/);
+
+    await aiConfigsRepository.put(config({ id: "cfg-memory-no-key" }));
+    await expect(requireAiConfigForWorld("world-none")).rejects.toThrow(/没有可用密钥/);
+
+    // 会话内存里补上密钥后即可用（这正是「仅内存」策略下的正常姿势）
+    setMemoryKey("cfg-memory-no-key", "sk-session-12345678");
+    expect((await requireAiConfigForWorld("world-none")).id).toBe("cfg-memory-no-key");
+  });
+});

@@ -23,6 +23,9 @@ import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 import { aiService } from "@/modules/ai/ai-service";
+import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
+import { errorMessage, toAiError } from "@/modules/ai/error-classifier";
+import { resolveApiKey } from "@/modules/ai/secure-config";
 import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
@@ -115,6 +118,17 @@ export const useGameStore = defineStore("game", () => {
     world.value = state.world;
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     revision.value += 1;
+  }
+
+  /**
+   * 重新解析 AI 配置（无需刷新页面）。
+   * 场景：玩家在「AI 设置」里新建/修改/删除配置后立刻回到游戏继续玩——
+   * 修前 `ensureGame` 有 `worldId` 未变即早退的短路，配置在会话内永不生效。
+   */
+  async function refreshAiConfig(): Promise<void> {
+    if (!worldId.value) return;
+    aiConfig = await resolveAiConfigForWorld(worldId.value);
+    aiEnabled.value = !!aiConfig;
   }
 
   /**
@@ -418,7 +432,9 @@ export const useGameStore = defineStore("game", () => {
       });
       attachSnapshotPolicy(runtime);
 
-      aiConfig = (await aiConfigsRepository.listForWorld(id))[0] ?? null;
+      // 配置解析统一走 resolver：世界专属 → 全局 → 任意（修前只查世界专属，
+      // 而设置页创建的配置不绑定 worldId → aiConfig 恒为 null，AI 一次都不调用且完全静默）
+      aiConfig = await resolveAiConfigForWorld(id);
       aiEnabled.value = !!aiConfig;
 
       entries.value = (await narrativeHistoryRepository.byTimeline(tl)).sort((a, b) => a.seq - b.seq);
@@ -554,7 +570,13 @@ export const useGameStore = defineStore("game", () => {
         }
         validated = result.validated;
       } catch (e) {
-        if ((e as Error).name !== "AbortError") console.warn("[lappland] AI 叙事失败，使用本地叙事：", e);
+        // 失败必须让玩家看见：修前只写 console.warn，界面上与「AI 未配置」完全无法区分
+        // （表现为「NPC 只会沉默点头」）。分类文案来自白名单，不含供应商原文或密钥。
+        if ((e as Error).name !== "AbortError") {
+          console.warn("[lappland] AI 叙事失败，使用本地叙事：", e);
+          const aiError = toAiError(e, resolveApiKey(aiConfig) || undefined);
+          useToast().show(`AI 生成失败，本回合改用本地叙事：${errorMessage(aiError.type)}`, "warning");
+        }
       } finally {
         generating.value = false;
         abortController = null;
@@ -678,6 +700,7 @@ export const useGameStore = defineStore("game", () => {
     dynamicLocationIds,
     usage,
     refreshUsage,
+    refreshAiConfig,
     entries,
     worldTime,
     turnCount,

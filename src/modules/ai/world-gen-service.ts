@@ -12,7 +12,16 @@
  */
 
 import type { AiConfig, TokenUsage } from "@/types/ai";
-import type { LocationConnection, LocationDefinition, NpcDefinition, WorldDefinition } from "@/types";
+import type {
+  LocationConnection,
+  LocationDefinition,
+  NpcDefinition,
+  ObjectiveDefinition,
+  QuestDefinition,
+  QuestStageDefinition,
+  WorldDefinition,
+  WorldLore,
+} from "@/types";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
@@ -38,6 +47,35 @@ export const DEFAULT_LOCATION_COUNT = 5;
 export const MAX_LOCATION_COUNT = 12;
 export const DEFAULT_NPC_COUNT = 6;
 export const MAX_NPC_COUNT = 16;
+
+/** 世界骨架字段上限（防止 AI 返回超长文本把编辑器和提示词撑爆） */
+const MAX_WORLD_NAME_LENGTH = 40;
+const MAX_WORLD_DESCRIPTION_LENGTH = 600;
+const MAX_ERA_LENGTH = 60;
+const MAX_GEOGRAPHY_LENGTH = 300;
+const MAX_SOCIAL_LENGTH = 300;
+const MAX_TECH_LENGTH = 200;
+const MAX_LORE_ITEMS = 6;
+const MAX_LORE_ITEM_LENGTH = 200;
+const WORLD_STYLES: ReadonlySet<string> = new Set([
+  "fantasy",
+  "sci_fi",
+  "modern",
+  "post_apocalyptic",
+  "mystery",
+  "cthulhu",
+  "custom",
+]);
+
+const MAX_QUEST_TITLE_LENGTH = 40;
+const MAX_QUEST_DESCRIPTION_LENGTH = 300;
+const MAX_OBJECTIVE_DESCRIPTION_LENGTH = 60;
+const MAX_OBJECTIVES_PER_QUEST = 6;
+const MAX_QUEST_EXPERIENCE = 500;
+const MAX_QUEST_GOLD = 300;
+
+export const DEFAULT_QUEST_COUNT = 3;
+export const MAX_QUEST_COUNT = 6;
 
 /** 生成请求的输出上限（比叙事宽松一些：一次要给多个条目） */
 const GENERATION_MAX_TOKENS = 4000;
@@ -455,4 +493,421 @@ export async function generateNpcs(options: {
     options.signal,
   );
   return { ...normalizeGeneratedNpcs(payload, options.world, count), usage };
+}
+
+// ---------------------------------------------------------------------------
+// 快捷建世界：一段提示词 → 可直接开玩的完整世界草稿（基本+世界观 → 地点 → NPC → 任务）
+// ---------------------------------------------------------------------------
+
+export interface GeneratedSkeleton {
+  patch: {
+    name: string;
+    description: string;
+    era: string;
+    geography: string;
+    socialStructure: string;
+    style: WorldDefinition["style"];
+    lore: WorldLore;
+  };
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
+
+export interface GeneratedQuests {
+  quests: QuestDefinition[];
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
+
+export function buildWorldPrompt(brief: string): { system: string; user: string } {
+  return {
+    system: "你是资深 TRPG 世界设定师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    user: [
+      "【作者的一句话/一段设定】",
+      brief.trim(),
+      "",
+      "【任务】请把它扩展成一个可玩的文字冒险世界：",
+      `1. name：世界名（不超过 ${MAX_WORLD_NAME_LENGTH} 字，有辨识度）；`,
+      `2. description：一句话简介（不超过 ${MAX_WORLD_DESCRIPTION_LENGTH} 字），交代主角处境与世界基调；`,
+      `3. era：时代（不超过 ${MAX_ERA_LENGTH} 字，例如「旧都市文明崩溃后第十七年」）；`,
+      `4. geography：地理（不超过 ${MAX_GEOGRAPHY_LENGTH} 字，写清主要区域与它们的相对位置，后续要据此生成地点与路线）；`,
+      `5. socialStructure：社会结构（不超过 ${MAX_SOCIAL_LENGTH} 字，谁掌权、谁被压迫、交易与暴力如何运作）；`,
+      "6. style：从 fantasy / sci_fi / modern / post_apocalyptic / mystery / cthulhu / custom 中选一个最贴近的；",
+      `7. lore.history：2-${MAX_LORE_ITEMS} 条历史事件（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字，按时间顺序）；`,
+      `8. lore.techLevel：科技/魔法水平（不超过 ${MAX_TECH_LENGTH} 字，明确「有魔法 / 无魔法」「有什么技术、缺什么技术」）；`,
+      `9. lore.naturalLaws：1-${MAX_LORE_ITEMS} 条自然法则（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字，例如资源匮乏、昼夜温差、疾病风险）；`,
+      `10. lore.supernaturalRules：1-${MAX_LORE_ITEMS} 条超自然或类超自然规则（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字；若设定里没有超自然力量，就写清「不存在什么」以及被误认为超自然的机制）。`,
+      "",
+      "要求：忠于作者给的设定，不要替换题材、不要加入与设定矛盾的元素（作者说没有魔法就不要有魔法）；用中文输出。",
+      "",
+      "【输出格式】只输出：",
+      '{"name":"…","description":"…","era":"…","geography":"…","socialStructure":"…","style":"post_apocalyptic","lore":{"history":["…"],"techLevel":"…","naturalLaws":["…"],"supernaturalRules":["…"]}}',
+    ].join("\n"),
+  };
+}
+
+/** 校验并规范化世界骨架（纯函数）：字段截断/上限、style 白名单，空值保留原设置 */
+export function normalizeWorldSkeleton(raw: unknown, base: WorldDefinition): GeneratedSkeleton {
+  const item = asRecord(raw);
+  const dropped: string[] = [];
+  const notes: string[] = [];
+
+  const capText = (value: unknown, max: number, label: string): string => {
+    const raw2 = text(value);
+    if (!raw2) return "";
+    if (raw2.length <= max) return raw2;
+    notes.push(`${label}超出 ${max} 字，已截断`);
+    return raw2.slice(0, max);
+  };
+  const capList = (value: unknown, label: string): string[] => {
+    const list = asArray(value)
+      .map((entry) => text(entry))
+      .filter((entry) => entry.length > 0);
+    if (list.length > MAX_LORE_ITEMS) {
+      notes.push(`${label}条目过多（${list.length}），只保留前 ${MAX_LORE_ITEMS} 条`);
+    }
+    return list.slice(0, MAX_LORE_ITEMS).map((entry) => entry.slice(0, MAX_LORE_ITEM_LENGTH));
+  };
+
+  const styleRaw = text(item.style).toLowerCase();
+  let style = base.style;
+  if (WORLD_STYLES.has(styleRaw)) style = styleRaw as WorldDefinition["style"];
+  else if (styleRaw) notes.push(`风格「${styleRaw}」不在可选值内，已保留原设置（${base.style}）`);
+
+  const name = capText(item.name, MAX_WORLD_NAME_LENGTH, "世界名");
+  if (!name) dropped.push("AI 未给出世界名，已保留原名称");
+  const description = capText(item.description, MAX_WORLD_DESCRIPTION_LENGTH, "简介");
+
+  const loreRaw = asRecord(item.lore);
+  return {
+    patch: {
+      name: name || base.name,
+      description: description || base.description,
+      era: capText(item.era, MAX_ERA_LENGTH, "时代") || base.era,
+      geography: capText(item.geography, MAX_GEOGRAPHY_LENGTH, "地理") || base.geography,
+      socialStructure: capText(item.socialStructure, MAX_SOCIAL_LENGTH, "社会结构") || base.socialStructure,
+      style,
+      lore: {
+        history: capList(loreRaw.history, "历史事件"),
+        naturalLaws: capList(loreRaw.naturalLaws, "自然法则"),
+        techLevel: capText(loreRaw.techLevel, MAX_TECH_LENGTH, "科技水平"),
+        supernaturalRules: capList(loreRaw.supernaturalRules, "超自然规则"),
+      },
+    },
+    dropped,
+    notes,
+  };
+}
+
+export function buildQuestPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
+  const locationLines = world.locations
+    .slice(0, 40)
+    .map((l) => `- ${l.id} | ${l.name} | ${l.type}`)
+    .join("\n");
+  const npcLines = (world.npcs ?? [])
+    .slice(0, 40)
+    .map((n) => `- ${n.id} | ${n.name} | ${n.locationId}`)
+    .join("\n");
+  const itemLines = world.items.slice(0, 20).map((i) => `- ${i.id} | ${i.name}`).join("\n");
+  return {
+    system: "你是资深 TRPG 任务设计师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    user: [
+      "【世界设定】",
+      worldBrief(world),
+      "",
+      "【可用的地点】（reach 目标只能取这里的 id）",
+      locationLines || "（无地点）",
+      "",
+      "【可用的 NPC】（talk 目标只能取这里的 id）",
+      npcLines || "（无 NPC）",
+      itemLines ? `\n【可用的物品】（collect 目标只能取这里的 id）\n${itemLines}` : "",
+      "",
+      `【任务】请设计 ${count} 条任务（其中 1 条 main 主线，其余 side 支线），要求：`,
+      "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 quest- 前缀）；",
+      `2. title 不超过 ${MAX_QUEST_TITLE_LENGTH} 字；description 不超过 ${MAX_QUEST_DESCRIPTION_LENGTH} 字，写清委托来源与目标；`,
+      "3. stages：1-3 个阶段，每阶段给 title、description 与该阶段的 objectives；",
+      "4. 每个 objective 给 objectiveId（英文短横线风格）、description（不超过 60 字）、type（reach/talk/collect/kill）、targetId（reach 填地点 id、talk/kill 填 NPC id、collect 填物品 id）、required（整数，通常 1-3）；",
+      "5. 主线任务的目标要覆盖至少 2 个不同地点，能引导玩家走遍世界；支线聚焦某个地点或某个 NPC；",
+      "6. rewards：experience（50-500）、gold（0-300）；",
+      "7. 严格贴合世界设定，目标必须引用上面列出的真实 id，不要编造地点或 NPC。",
+      "",
+      "【输出格式】只输出：",
+      '{"quests":[{"id":"quest-xxx","title":"…","description":"…","type":"main","stages":[{"title":"…","description":"…","objectives":[{"objectiveId":"go-xxx","description":"…","type":"reach","targetId":"loc-xxx","required":1}]}],"rewards":{"experience":200,"gold":80}}]}',
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  };
+}
+
+/**
+ * 校验并规范化任务（纯函数）：
+ * - stages 内的 objectives 是唯一来源；扁平 `objectives` 取各阶段并集（引擎按扁平列表判定目标完成与阶段推进）；
+ * - 目标 targetId 必须指向真实的地点/NPC/物品，否则丢弃该目标（记录原因）；
+ * - 成功条件一律用内置条件 `questObjectivesCompleted`（不引入需要注册的自定义条件）；
+ * - 奖励钳制到上限，生成的任务一律不可重复（避免刷奖励）。
+ */
+export function normalizeGeneratedQuests(raw: unknown, world: WorldDefinition, limit: number): GeneratedQuests {
+  const result: GeneratedQuests = { quests: [], dropped: [], notes: [] };
+  const locationIds = new Set(world.locations.map((l) => l.id));
+  const npcIds = new Set((world.npcs ?? []).map((n) => n.id));
+  const itemIds = new Set(world.items.map((i) => i.id));
+  const knownQuestIds = new Set(world.quests.map((q) => q.id));
+  const currencyId = world.currencies[0]?.id ?? "gold";
+
+  for (const entry of asArray(asRecord(raw).quests).slice(0, limit)) {
+    const item = asRecord(entry);
+    const id = text(item.id);
+    const title = text(item.title);
+    const description = text(item.description);
+    const typeRaw = text(item.type) || "side";
+
+    if (!LOCATION_ID_RE.test(id)) {
+      result.dropped.push(`任务 id 非法：${id || "(空)"}`);
+      continue;
+    }
+    if (knownQuestIds.has(id)) {
+      result.dropped.push(`任务 id 与已有/本次生成重复：${id}`);
+      continue;
+    }
+    if (!title) {
+      result.dropped.push(`任务「${id}」缺少标题`);
+      continue;
+    }
+    if (title.length > MAX_QUEST_TITLE_LENGTH) {
+      result.dropped.push(`任务「${title}」标题过长（>${MAX_QUEST_TITLE_LENGTH} 字）`);
+      continue;
+    }
+    if (typeRaw === "weekly") {
+      result.dropped.push(`任务「${title}」是周任务（weekly 不进世界文档）`);
+      continue;
+    }
+    const questType: QuestDefinition["type"] = typeRaw === "main" || typeRaw === "hidden" ? typeRaw : "side";
+
+    const stages: QuestStageDefinition[] = [];
+    const flatObjectives: ObjectiveDefinition[] = [];
+    const seenObjectiveIds = new Set<string>();
+    for (const stageEntry of asArray(item.stages).slice(0, MAX_OBJECTIVES_PER_QUEST)) {
+      const stage = asRecord(stageEntry);
+      const stageObjectives: ObjectiveDefinition[] = [];
+      for (const objectiveEntry of asArray(stage.objectives).slice(0, MAX_OBJECTIVES_PER_QUEST)) {
+        const objectiveRaw = asRecord(objectiveEntry);
+        const objectiveId = text(objectiveRaw.objectiveId) || `obj-${flatObjectives.length + 1}`;
+        const objectiveType = text(objectiveRaw.type);
+        if (!["kill", "collect", "talk", "reach"].includes(objectiveType)) {
+          result.dropped.push(`任务「${title}」目标类型非法：${objectiveType || "(空)"}`);
+          continue;
+        }
+        const targetId = text(objectiveRaw.targetId);
+        if (targetId) {
+          const exists =
+            objectiveType === "reach"
+              ? locationIds.has(targetId)
+              : objectiveType === "collect"
+                ? itemIds.has(targetId)
+                : npcIds.has(targetId);
+          if (!exists) {
+            result.dropped.push(`任务「${title}」的目标不存在（${objectiveType}）：${targetId}`);
+            continue;
+          }
+        } else if (objectiveType !== "kill") {
+          result.dropped.push(`任务「${title}」的 ${objectiveType} 目标缺少 targetId`);
+          continue;
+        }
+        const requiredRaw = Number(objectiveRaw.required);
+        const objective: ObjectiveDefinition = {
+          objectiveId,
+          description: text(objectiveRaw.description).slice(0, MAX_OBJECTIVE_DESCRIPTION_LENGTH) || `${objectiveType} 目标`,
+          type: objectiveType as ObjectiveDefinition["type"],
+          required: Number.isFinite(requiredRaw) ? Math.min(99, Math.max(1, Math.floor(requiredRaw))) : 1,
+        };
+        if (targetId) objective.targetId = targetId;
+        if (!seenObjectiveIds.has(objectiveId)) {
+          seenObjectiveIds.add(objectiveId);
+          flatObjectives.push(objective);
+        }
+        stageObjectives.push(objective);
+      }
+      if (stageObjectives.length === 0) continue;
+      stages.push({
+        stageIndex: stages.length,
+        title: text(stage.title).slice(0, MAX_QUEST_TITLE_LENGTH) || `阶段 ${stages.length + 1}`,
+        description: text(stage.description).slice(0, MAX_QUEST_DESCRIPTION_LENGTH),
+        objectives: stageObjectives,
+      });
+    }
+    if (stages.length === 0) {
+      result.dropped.push(`任务「${title}」没有任何有效目标，已丢弃`);
+      continue;
+    }
+
+    const rewardsRaw = asRecord(item.rewards);
+    const currenciesRaw = asRecord(rewardsRaw.currencies);
+    const experienceRaw = Math.floor(Number(rewardsRaw.experience) || 0);
+    const goldRaw = Math.floor(Number(rewardsRaw.gold ?? currenciesRaw[currencyId]) || 0);
+    const targets = flatObjectives.map((o) => o.targetId).filter((t): t is string => !!t);
+
+    result.quests.push({
+      id,
+      title,
+      description: description.slice(0, MAX_QUEST_DESCRIPTION_LENGTH),
+      type: questType,
+      repeatable: false,
+      prerequisites: [],
+      stages,
+      objectives: flatObjectives,
+      successConditions: [{ kind: "questObjectivesCompleted", questId: id }],
+      failureConditions: [],
+      rewards: {
+        experience: Math.min(MAX_QUEST_EXPERIENCE, Math.max(0, experienceRaw)),
+        currencies: goldRaw > 0 ? { [currencyId]: Math.min(MAX_QUEST_GOLD, goldRaw) } : {},
+        unlocks: [],
+      },
+      relatedCharacters: [...new Set(targets.filter((t) => npcIds.has(t)))],
+      relatedLocations: [...new Set(targets.filter((t) => locationIds.has(t)))],
+    });
+    knownQuestIds.add(id);
+  }
+  return result;
+}
+
+export async function generateWorldSkeleton(options: {
+  brief: string;
+  base: WorldDefinition;
+  config: AiConfig;
+  signal?: AbortSignal;
+}): Promise<GeneratedSkeleton> {
+  const { payload, usage } = await callGenerationModel(
+    options.config,
+    buildWorldPrompt(options.brief),
+    options.base.id,
+    "生成世界设定",
+    options.signal,
+  );
+  return { ...normalizeWorldSkeleton(payload, options.base), usage };
+}
+
+export async function generateQuests(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  count?: number;
+  signal?: AbortSignal;
+}): Promise<GeneratedQuests> {
+  const count = clampCount(options.count, DEFAULT_QUEST_COUNT, MAX_QUEST_COUNT);
+  const { payload, usage } = await callGenerationModel(
+    options.config,
+    buildQuestPrompt(options.world, count),
+    options.world.id,
+    "生成任务",
+    options.signal,
+  );
+  return { ...normalizeGeneratedQuests(payload, options.world, count), usage };
+}
+
+export interface QuickWorldParams {
+  /** 作者的一句话/一段设定（可长可短，直接作为创作输入） */
+  brief: string;
+  /** 目标世界（通常是新建的空世界；已有内容会被覆盖基本/世界观，地点/NPC/任务为追加） */
+  base: WorldDefinition;
+  config: AiConfig;
+  locationCount?: number;
+  npcCount?: number;
+  questCount?: number;
+  signal?: AbortSignal;
+}
+
+export interface QuickWorldResult {
+  /** 生成好的世界草稿（调用方负责保存；未保存前只在编辑器草稿里） */
+  world: WorldDefinition;
+  /** 每步结果摘要（UI 逐步展示） */
+  steps: string[];
+  dropped: string[];
+  notes: string[];
+  /** 四步调用的 token 合计 */
+  usage: TokenUsage;
+}
+
+/**
+ * 快捷建世界：一次编排四步——基本与世界观 → 地点与路线 → NPC 名册 → 任务。
+ *
+ * 为什么分四步而不是一次让 AI 全吐出来：单次响应塞进四个领域容易超出输出上限并被截断，
+ * 且后一步需要前一步的产物（地点 id 给任务、地点给 NPC 定位），分步才能保证引用真实存在。
+ * 任何一步失败都会抛出（已生成的部分不会写入世界，因为修改只发生在返回的对象上）。
+ */
+export async function generateWorldFromBrief(params: QuickWorldParams): Promise<QuickWorldResult> {
+  const dropped: string[] = [];
+  const notes: string[] = [];
+  const steps: string[] = [];
+  const usage: TokenUsage = {};
+  const accumulate = (part?: TokenUsage): void => {
+    if (!part) return;
+    usage.promptTokens = (usage.promptTokens ?? 0) + (part.promptTokens ?? 0);
+    usage.completionTokens = (usage.completionTokens ?? 0) + (part.completionTokens ?? 0);
+    usage.cachedReadTokens = (usage.cachedReadTokens ?? 0) + (part.cachedReadTokens ?? 0);
+    usage.cachedWriteTokens = (usage.cachedWriteTokens ?? 0) + (part.cachedWriteTokens ?? 0);
+  };
+
+  // 1) 基本资料与世界观
+  const skeleton = await generateWorldSkeleton({
+    brief: params.brief,
+    base: params.base,
+    config: params.config,
+    signal: params.signal,
+  });
+  accumulate(skeleton.usage);
+  dropped.push(...skeleton.dropped);
+  notes.push(...skeleton.notes);
+  steps.push(`① 世界设定：${skeleton.patch.name || params.base.name}`);
+  let working: WorldDefinition = {
+    ...params.base,
+    ...skeleton.patch,
+    lore: { ...skeleton.patch.lore },
+    updatedAt: Date.now(),
+  };
+
+  // 2) 地点与路线
+  const locations = await generateLocations({
+    world: working,
+    config: params.config,
+    count: params.locationCount,
+    signal: params.signal,
+  });
+  accumulate(locations.usage);
+  dropped.push(...locations.dropped);
+  notes.push(...locations.notes);
+  steps.push(`② 地点：采用 ${locations.locations.length} 个 · 路线 ${locations.connections.length} 条`);
+  working = {
+    ...working,
+    locations: [...working.locations, ...locations.locations],
+    connections: [...working.connections, ...locations.connections],
+  };
+
+  // 3) NPC 名册（必须落在已有地点上）
+  const npcs = await generateNpcs({
+    world: working,
+    config: params.config,
+    count: params.npcCount,
+    signal: params.signal,
+  });
+  accumulate(npcs.usage);
+  dropped.push(...npcs.dropped);
+  notes.push(...npcs.notes);
+  steps.push(`③ NPC：采用 ${npcs.npcs.length} 个`);
+  working = { ...working, npcs: [...(working.npcs ?? []), ...npcs.npcs] };
+
+  // 4) 任务（目标必须引用真实地点/NPC/物品）
+  const quests = await generateQuests({
+    world: working,
+    config: params.config,
+    count: params.questCount,
+    signal: params.signal,
+  });
+  accumulate(quests.usage);
+  dropped.push(...quests.dropped);
+  notes.push(...quests.notes);
+  steps.push(`④ 任务：采用 ${quests.quests.length} 条`);
+  working = { ...working, quests: [...working.quests, ...quests.quests] };
+
+  return { world: working, steps, dropped, notes, usage };
 }

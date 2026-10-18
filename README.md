@@ -41,6 +41,7 @@ npm run typecheck  # TypeScript 严格类型检查
 
 ## 安全说明（重要）
 
+- **AI 快捷创建世界**：在世界编辑器的「AI 生成」分区写一句话或一段设定，AI 依次生成世界设定 → 地点与路线 → NPC 名册 → 任务链（四次调用都计入 AI 用量）；结果只落在草稿，审阅后保存。自定义世界因此不再需要逐项手填，也不会再出现「没有 NPC 导致剧情推不动」。
 - **AI 可以随剧情新增地点**：`LOCATION_ADDED` 事件（`auto` 层级）落地后，新地点立即出现在地图上并可前往；它必须连接到已有地点，且随快照/导出一起持久化（世界文档保持作者原始定义不变，细则见 `docs/known-limitations.md`）。
 - **token 消耗实时可见**：游戏页底部面板显示本局 AI 调用的输入/输出/缓存 token、成败次数与缓存命中率；失败调用同样记账（含脱敏摘要），口径见 `docs/known-limitations.md`。
 - **分层现状（诚实说明）**：视图/组件已不再直连 db 层（统一经 `modules/save` 的查询/维护服务与各 store）；但 `engine ⇄ ai` 仍存在目录级双向依赖（`proposal-verifier` 复用 `output-validator.checkReferences`，反向为 `ai-service` 等引用 engine 类型与注册表），拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。

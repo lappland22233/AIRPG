@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
-import { Bot, Layers, Sparkles, Users } from "@lucide/vue";
+import { Bot, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { deepClone } from "@/utils/clone";
@@ -10,10 +10,13 @@ import { validateWorld, checkWorldLaunchable } from "@/modules/world";
 import {
   DEFAULT_LOCATION_COUNT,
   DEFAULT_NPC_COUNT,
+  DEFAULT_QUEST_COUNT,
   MAX_LOCATION_COUNT,
   MAX_NPC_COUNT,
+  MAX_QUEST_COUNT,
   generateLocations,
   generateNpcs,
+  generateWorldFromBrief,
   resolveGenerationConfig,
 } from "@/modules/ai/world-gen-service";
 import type { AiConfig } from "@/types/ai";
@@ -48,10 +51,17 @@ const draft = ref<WorldDefinition | null>(null);
 const loaded = ref(false);
 const dirty = ref(false);
 
-// ---- AI 生成（地点 / NPC）----
+// ---- AI 生成（快捷建世界 / 地点 / NPC）----
 const locationCount = ref(DEFAULT_LOCATION_COUNT);
 const npcCount = ref(DEFAULT_NPC_COUNT);
-const generating = ref<"locations" | "npcs" | null>(null);
+const questCount = ref(DEFAULT_QUEST_COUNT);
+const generating = ref<"world" | "locations" | "npcs" | null>(null);
+/** 快捷建世界的提示词（可长可短：一句话或整段世界观设定） */
+const worldBrief = ref("");
+/** 覆盖确认：草稿已有内容时不直接覆盖，先让作者确认 */
+const pendingQuickWorld = ref(false);
+/** 快捷建世界的分步进度（4 步：设定 → 地点 → NPC → 任务） */
+const quickSteps = ref<string[]>([]);
 /** 最近一次生成的结果报告（逐条含丢弃原因与规范化说明） */
 const genReport = ref<{ title: string; lines: string[]; dropped: string[]; notes: string[] } | null>(null);
 const genConfig = ref<AiConfig | null>(null);
@@ -65,6 +75,64 @@ async function detectConfig(): Promise<void> {
   } catch (e) {
     genConfig.value = null;
     genConfigError.value = (e as Error).message;
+  }
+}
+
+/** 草稿是否已有内容（决定快捷建世界是否需要二次确认） */
+const draftHasContent = computed(() => {
+  const d = draft.value;
+  if (!d) return false;
+  return (
+    d.locations.length > 0 ||
+    (d.npcs?.length ?? 0) > 0 ||
+    d.quests.length > 0 ||
+    d.description.trim().length > 0
+  );
+});
+
+function requestQuickWorld(): void {
+  if (!worldBrief.value.trim()) return;
+  if (draftHasContent.value) {
+    pendingQuickWorld.value = true;
+    return;
+  }
+  void runQuickWorld();
+}
+
+/**
+ * 快捷建世界：一段提示词 → 世界设定 → 地点与路线 → NPC 名册 → 任务。
+ * 覆盖范围：基本资料与世界观（覆盖）、地点/NPC/任务（追加）；结果只落在编辑器草稿，保存后才生效。
+ */
+async function runQuickWorld(): Promise<void> {
+  const d = draft.value;
+  if (!d || !worldBrief.value.trim()) return;
+  generating.value = "world";
+  pendingQuickWorld.value = false;
+  genReport.value = null;
+  quickSteps.value = [];
+  try {
+    const config = genConfig.value ?? (await resolveGenerationConfig(d.id));
+    const result = await generateWorldFromBrief({
+      brief: worldBrief.value,
+      base: d,
+      config,
+      locationCount: locationCount.value,
+      npcCount: npcCount.value,
+      questCount: questCount.value,
+    });
+    quickSteps.value = result.steps;
+    draft.value = result.world;
+    genReport.value = {
+      title: `一键生成完成：地点 ${result.world.locations.length} · NPC ${result.world.npcs?.length ?? 0} · 任务 ${result.world.quests.length}`,
+      lines: result.steps,
+      dropped: result.dropped,
+      notes: result.notes,
+    };
+    showSuccess("AI 已生成世界草稿：请审阅「校验」分区后点「保存」");
+  } catch (e) {
+    showError((e as Error).message);
+  } finally {
+    generating.value = null;
   }
 }
 
@@ -240,6 +308,59 @@ function exportJson(): void {
         <WorldNarrativeSection v-else-if="activeSection === 'narrative'" v-model="draft" />
 
         <div v-else-if="activeSection === 'ai'" class="ai-gen">
+          <!-- 快捷建世界：一句话/一段设定 → 设定 → 地点 → NPC → 任务 -->
+          <section class="quick-world" aria-labelledby="quick-world-title">
+            <h3 id="quick-world-title" class="sub-title"><Wand2 :size="16" /> 快捷创建世界（一句话或一段设定）</h3>
+            <p class="hint">
+              把你想玩的世界写出来（一句话也行，整段世界观设定也行），AI 依次生成：
+              <strong>世界设定</strong>（名称/简介/时代/地理/社会结构/历史/科技/自然法则/超自然规则）→
+              <strong>地点与路线</strong> → <strong>NPC 名册</strong> → <strong>任务链</strong>。
+              结果只写进编辑器草稿，审阅后再点「保存」生效；生成调用计入 AI 用量。
+            </p>
+            <label class="field-block">
+              <span class="label">世界设定提示词</span>
+              <textarea
+                v-model="worldBrief"
+                class="textarea"
+                rows="5"
+                placeholder="例如：旧都市文明崩溃后第十七年，一名被遗弃的猫娘奴隶被主人公捡回，两人在废墟与荒野交界处靠捡拾、猎捕与互相依靠勉强活下去。中央城区仍由残余势力维持，边缘地带已彻底失序……"
+              />
+            </label>
+            <div class="ai-actions">
+              <label class="field">
+                <span class="label"><Layers :size="13" /> 地点</span>
+                <input v-model.number="locationCount" class="input" type="number" min="1" :max="MAX_LOCATION_COUNT" />
+              </label>
+              <label class="field">
+                <span class="label"><Users :size="13" /> NPC</span>
+                <input v-model.number="npcCount" class="input" type="number" min="1" :max="MAX_NPC_COUNT" />
+              </label>
+              <label class="field">
+                <span class="label"><ScrollText :size="13" /> 任务</span>
+                <input v-model.number="questCount" class="input" type="number" min="1" :max="MAX_QUEST_COUNT" />
+              </label>
+              <button
+                class="btn btn-primary"
+                :disabled="generating !== null || worldBrief.trim().length === 0"
+                @click="requestQuickWorld"
+              >
+                <Wand2 :size="14" /> {{ generating === "world" ? "生成中…" : "AI 创建世界" }}
+              </button>
+            </div>
+            <p v-if="generating === 'world'" class="hint" role="status">
+              正在调用 AI（共 4 步：世界设定 → 地点 → NPC → 任务），每步都会写一条用量记录，请稍候…
+            </p>
+            <div v-if="pendingQuickWorld" class="ai-warn" role="alert">
+              <AlertTriangle :size="15" />
+              <span>
+                当前草稿已有内容（地点 {{ draft.locations.length }} / NPC {{ draft.npcs?.length ?? 0 }} / 任务
+                {{ draft.quests.length }}）：生成会<strong>覆盖</strong>基本资料与世界观，并<strong>追加</strong>地点、NPC 与任务。
+              </span>
+              <button class="btn btn-sm" @click="pendingQuickWorld = false">取消</button>
+              <button class="btn btn-sm btn-primary" :disabled="generating !== null" @click="runQuickWorld">确认生成</button>
+            </div>
+          </section>
+
           <h3 class="sub-title"><Bot :size="16" /> 用 AI 按世界观生成内容</h3>
           <p class="hint">
             读取本世界的「世界观 / 地理 / 社会结构 / 科技与超自然规则」等文本，生成<strong>地点（含旅行路线）</strong>与
@@ -487,6 +608,29 @@ function exportJson(): void {
   gap: var(--space-2);
   font-size: var(--text-base);
   color: var(--text-secondary);
+}
+
+.quick-world {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md, 8px);
+}
+
+.field-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-muted);
 }
 
 .ai-actions {

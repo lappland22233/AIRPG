@@ -8,10 +8,14 @@
 import { beforeEach, describe, expect, it, afterEach, vi } from "vitest";
 import {
   generateLocations,
+  generateWorldFromBrief,
   normalizeGeneratedLocations,
   normalizeGeneratedNpcs,
+  normalizeGeneratedQuests,
+  normalizeWorldSkeleton,
 } from "@/modules/ai/world-gen-service";
 import { createEmptyWorld } from "@/modules/world/world-schema";
+import { checkWorldLaunchable, validateWorld } from "@/modules/world";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import type { AiConfig } from "@/types/ai";
@@ -205,7 +209,261 @@ describe("NPC 生成结果的本地校验", () => {
   });
 });
 
+describe("快捷建世界：世界骨架与任务校验", () => {
+  it("骨架：合法字段采用；style 非法保留原值并记录；超长文本截断；空字段保留原设置", () => {
+    const base = createEmptyWorld("未命名世界");
+    const result = normalizeWorldSkeleton(
+      {
+        name: "灰烬纪元",
+        description: "废墟与荒野之间的生存故事",
+        era: "旧都市文明崩溃后第十七年",
+        geography: "中央城区残余势力维持，边缘地带彻底失序",
+        socialStructure: "生存优先：强者可随意占有物资与人口",
+        style: "post_apocalyptic",
+        lore: {
+          history: ["晶核事故", "政权解体"],
+          techLevel: "崩溃前水平；边缘地带几乎无电力",
+          naturalLaws: ["食物与水极度稀缺"],
+          supernaturalRules: ["无真正超自然力量"],
+        },
+      },
+      base,
+    );
+    expect(result.patch.name).toBe("灰烬纪元");
+    expect(result.patch.style).toBe("post_apocalyptic");
+    expect(result.patch.lore.history).toEqual(["晶核事故", "政权解体"]);
+    expect(result.notes).toHaveLength(0);
+
+    const bad = normalizeWorldSkeleton(
+      { name: "名".repeat(50), style: "steampunk", lore: { history: Array.from({ length: 9 }, (_, i) => `事件${i}`) } },
+      base,
+    );
+    expect(bad.patch.name.length).toBe(40);
+    expect(bad.patch.style).toBe(base.style);
+    expect(bad.patch.description).toBe(base.description);
+    expect(bad.patch.lore.history).toHaveLength(6);
+    expect(bad.notes.join("；")).toMatch(/已截断/);
+    expect(bad.notes.join("；")).toMatch(/不在可选值内/);
+    expect(bad.notes.join("；")).toMatch(/条目过多/);
+  });
+
+  it("任务：阶段目标合并为扁平 objectives，成功条件注入内置条件，奖励钳制", () => {
+    const world = testWorld();
+    const result = normalizeGeneratedQuests(
+      {
+        quests: [
+          {
+            id: "quest-find-cat",
+            title: "捡回的猫娘",
+            description: "先把人带回去，再问清来路。",
+            type: "main",
+            stages: [
+              { title: "回营地", description: "带她离开工业区", objectives: [{ objectiveId: "go-camp", description: "回到营地", type: "reach", targetId: world.locations[0].id, required: 1 }] },
+              { title: "问来路", description: "她记得的碎片", objectives: [{ objectiveId: "talk-her", description: "与她交谈", type: "talk", targetId: "npc-missing", required: 1 }] },
+            ],
+            rewards: { experience: 9999, gold: 9999 },
+          },
+        ],
+      },
+      { ...world, npcs: [{ id: "npc-missing", name: "猫娘", description: "", locationId: world.locations[0].id }] },
+      5,
+    );
+    expect(result.quests).toHaveLength(1);
+    const quest = result.quests[0];
+    expect(quest.type).toBe("main");
+    expect(quest.stages).toHaveLength(2);
+    expect(quest.objectives.map((o) => o.objectiveId)).toEqual(["go-camp", "talk-her"]);
+    expect(quest.successConditions).toEqual([{ kind: "questObjectivesCompleted", questId: "quest-find-cat" }]);
+    expect(quest.failureConditions).toEqual([]);
+    expect(quest.rewards.experience).toBe(500);
+    expect(Object.values(quest.rewards.currencies ?? {})[0]).toBe(300);
+    expect(quest.repeatable).toBe(false);
+    expect(quest.relatedLocations).toEqual([world.locations[0].id]);
+    expect(quest.relatedCharacters).toEqual(["npc-missing"]);
+  });
+
+  it("任务：目标指向不存在的地点/NPC 被丢弃；非法类型与全部目标失效的整条任务被丢弃", () => {
+    const world = testWorld();
+    const result = normalizeGeneratedQuests(
+      {
+        quests: [
+          {
+            id: "quest-partial",
+            title: "部分失效",
+            description: "",
+            type: "side",
+            stages: [
+              {
+                title: "阶段",
+                description: "",
+                objectives: [
+                  { objectiveId: "go-nowhere", description: "去不存在的地方", type: "reach", targetId: "loc-nowhere", required: 1 },
+                  { objectiveId: "go-real", description: "去真实地点", type: "reach", targetId: world.locations[1].id, required: 1 },
+                ],
+              },
+            ],
+            rewards: { experience: 50 },
+          },
+          {
+            id: "quest-broken",
+            title: "全部失效",
+            description: "",
+            type: "side",
+            stages: [{ title: "阶段", description: "", objectives: [{ objectiveId: "o1", description: "", type: "talk", targetId: "npc-nobody" }] }],
+            rewards: { experience: 50 },
+          },
+          {
+            id: "quest-weekly",
+            title: "周任务",
+            description: "",
+            type: "weekly",
+            stages: [{ title: "阶段", description: "", objectives: [{ objectiveId: "o2", description: "", type: "reach", targetId: world.locations[0].id }] }],
+            rewards: { experience: 10 },
+          },
+          {
+            id: "quest-badtype",
+            title: "类型非法",
+            description: "",
+            type: "side",
+            stages: [{ title: "阶段", description: "", objectives: [{ objectiveId: "o3", description: "", type: "teleport", targetId: world.locations[0].id }] }],
+            rewards: { experience: 10 },
+          },
+        ],
+      },
+      world,
+      5,
+    );
+    // 只有 quest-partial 存活（其余三条被整条丢弃）
+    expect(result.quests.map((q) => q.id)).toEqual(["quest-partial"]);
+    expect(result.quests[0].objectives.map((o) => o.objectiveId)).toEqual(["go-real"]);
+    const reasons = result.dropped.join("；");
+    expect(reasons).toMatch(/目标不存在/);
+    expect(reasons).toMatch(/没有任何有效目标/);
+    expect(reasons).toMatch(/周任务/);
+    expect(reasons).toMatch(/目标类型非法/);
+  });
+});
+
 describe("端到端（Mock API）", () => {
+  it("快捷建世界：四次调用编排出可直接开玩的世界（校验与启动检查全通过）", async () => {
+    const base = createEmptyWorld("未命名世界");
+    const responses: unknown[] = [
+      // ① 世界设定
+      {
+        name: "灰烬拾荒纪",
+        description: "在废墟与荒野的交界处靠捡拾与彼此活下去。",
+        era: "旧都市文明崩溃后第十七年",
+        geography: "灰城以南：废弃工业区与湿地森林交界带",
+        socialStructure: "生存优先，强者占有物资与人口",
+        style: "post_apocalyptic",
+        lore: {
+          history: ["晶核事故导致能源网崩溃", "适配体被强制登记为奴隶", "政权解体，登记记录被销毁"],
+          techLevel: "崩溃前水平；边缘地带几乎无电力",
+          naturalLaws: ["食物与水极度稀缺", "夜晚气温骤降，变异生物活跃"],
+          supernaturalRules: ["无真正超自然力量；忠诚烙印是激素调控残留"],
+        },
+      },
+      // ② 地点（空世界：首个作为根节点，无需连接起点）
+      {
+        locations: [
+          { id: "loc-camp", name: "废弃营地", description: "半塌的仓库，勉强能挡风。", type: "interior", dangerLevel: 2, discoveredByDefault: true },
+          { id: "loc-yard", name: "锈铁堆场", description: "拾荒者交换零件的空地。", type: "wilderness", dangerLevel: 3, connectFromId: "loc-camp", travelMinutes: 25 },
+        ],
+      },
+      // ③ NPC（必须落在上面生成的地点）
+      {
+        npcs: [
+          { id: "npc-catgirl", name: "猫娘", description: "被烙印为财产的适配体，警惕又依赖。", locationId: "loc-camp", level: 2 },
+          { id: "npc-scavenger", name: "老拾荒者", description: "知道哪条路线夜里不能走。", locationId: "loc-yard", level: 3 },
+        ],
+      },
+      // ④ 任务（目标引用真实地点/NPC）
+      {
+        quests: [
+          {
+            id: "quest-survive",
+            title: "活下去",
+            description: "先找到能过夜的地方，再去堆场换点补给。",
+            type: "main",
+            stages: [
+              { title: "落脚", description: "回到废弃营地", objectives: [{ objectiveId: "go-camp", description: "返回营地", type: "reach", targetId: "loc-camp", required: 1 }] },
+              { title: "补给", description: "去堆场见拾荒者", objectives: [{ objectiveId: "talk-scav", description: "与老拾荒者交谈", type: "talk", targetId: "npc-scavenger", required: 1 }] },
+            ],
+            rewards: { experience: 180, gold: 60 },
+          },
+        ],
+      },
+    ];
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const payload = responses[Math.min(call, responses.length - 1)];
+        call += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(payload) } }],
+            usage: { prompt_tokens: 400, completion_tokens: 150 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const result = await generateWorldFromBrief({
+      brief: "一名被遗弃的猫娘奴隶被主人公捡回，两人在废墟与荒野交界处勉强活下去。",
+      base,
+      config: config(),
+      locationCount: 2,
+      npcCount: 2,
+      questCount: 1,
+    });
+
+    // 四步都产出了内容
+    expect(result.steps).toHaveLength(4);
+    expect(result.world.name).toBe("灰烬拾荒纪");
+    expect(result.world.locations.map((l) => l.id)).toEqual(["loc-camp", "loc-yard"]);
+    expect(result.world.connections).toHaveLength(1);
+    expect(result.world.npcs?.map((n) => n.id)).toEqual(["npc-catgirl", "npc-scavenger"]);
+    expect(result.world.quests.map((q) => q.id)).toEqual(["quest-survive"]);
+    expect(result.usage.promptTokens).toBe(1600);
+
+    // 关键：生成的世界必须可用——通过世界校验与启动检查（否则「快捷创建」等于废功能）
+    expect(validateWorld(result.world).errors).toEqual([]);
+    expect(checkWorldLaunchable(result.world).ok).toBe(true);
+
+    // 四次调用各留一条用量记录
+    const logs = await requestLogsRepository.recent(base.id, 10);
+    expect(logs).toHaveLength(4);
+    expect(logs.every((l) => l.status === "success" && l.promptVersion === "world-gen-v1")).toBe(true);
+  });
+
+  it("快捷建世界：某一步失败即整体抛出（草稿不被写入半成品）", async () => {
+    const base = createEmptyWorld("未命名世界");
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        call += 1;
+        // 第 1 步（世界设定）成功，第 2 步（地点）返回不可解析内容
+        const content = call === 1
+          ? JSON.stringify({ name: "半成品", description: "", era: "", geography: "", socialStructure: "", style: "fantasy", lore: {} })
+          : "对不起，我做不到。";
+        return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+
+    await expect(
+      generateWorldFromBrief({ brief: "测试", base, config: config(), locationCount: 2, npcCount: 2, questCount: 1 }),
+    ).rejects.toThrow(/生成地点失败/);
+    // base 未被修改（编排只作用于内部副本）
+    expect(base.locations).toHaveLength(0);
+    expect(base.name).toBe("未命名世界");
+  });
+
   it("解析带代码围栏的 JSON，采用结果并写一条成功请求日志", async () => {
     // 世界已有地点时每个新地点都要有连接起点（否则会被守卫丢弃，见上一条用例）
     const payload = {

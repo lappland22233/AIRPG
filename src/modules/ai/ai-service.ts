@@ -13,7 +13,7 @@ import { buildStablePrefixMessage, buildStateSceneText, PROMPT_VERSION } from ".
 import { assembleContext, type AssembledContext } from "./context-builder";
 import { parseStoryResponse, validateProposals, type ValidatedProposal } from "./output-validator";
 import { resolveApiKey } from "./secure-config";
-import { errorMessage } from "./error-classifier";
+import { errorMessage, toAiError } from "./error-classifier";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-checker";
@@ -67,8 +67,44 @@ export interface GenerateResult {
 }
 
 export class AiService {
-  /** 生成叙事（结构化输出 + 质量控制全流程） */
+  /**
+   * 生成叙事（结构化输出 + 质量控制全流程）。
+   *
+   * 失败也会落一条请求日志（P3 遗留项：修前只有成功路径写日志，排障时没有任何失败记录；
+   * 用量面板也因此看不到失败调用的 token 消耗）。
+   */
   async generate(request: GenerateRequest): Promise<GenerateResult> {
+    const startedAt = Date.now();
+    try {
+      return await this.generateInner(request);
+    } catch (error) {
+      await this.logFailure(request, error, Date.now() - startedAt);
+      throw error;
+    }
+  }
+
+  /** 失败日志：只记录分类与脱敏摘要，绝不回显供应商原文 */
+  private async logFailure(request: GenerateRequest, error: unknown, durationMs: number): Promise<void> {
+    const aiError = toAiError(error, resolveApiKey(request.config) || undefined);
+    const status: RequestLog["status"] =
+      aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error";
+    await this.writeLog({
+      worldId: request.state.worldId,
+      timelineId: request.state.timelineId,
+      turnId: request.action.turnId,
+      providerId: request.config.providerName,
+      modelName: request.config.modelName,
+      promptVersion: PROMPT_VERSION,
+      usage: {},
+      durationMs,
+      status,
+      retryCount: 0,
+      errorType: aiError.type,
+      errorMessageSanitized: aiError.message,
+    });
+  }
+
+  private async generateInner(request: GenerateRequest): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
     const history = request.narrativeHistory ?? [];
 

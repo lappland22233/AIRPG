@@ -25,6 +25,7 @@ import { useTutorialStore } from "@/app/stores/tutorial";
 import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import { useToast } from "@/app/composables/useToast";
 import PluginPanelHost from "@/components/plugin/PluginPanelHost.vue";
+import TokenUsagePanel from "@/components/game/TokenUsagePanel.vue";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
 import RecommendedActions from "@/components/guidance/RecommendedActions.vue";
@@ -347,6 +348,11 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 
         <PluginPanelHost location="game-right" :revision="game.revision" />
       </aside>
+
+      <!-- 底部通栏：本局 AI token 消耗（实时；失败调用也计入） -->
+      <div class="usage-wrap">
+        <TokenUsagePanel />
+      </div>
     </template>
   </div>
 </template>
@@ -360,6 +366,11 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   grid-template-columns: 260px minmax(0, 1fr) 320px;
   gap: var(--space-4);
   align-items: start;
+}
+
+/* 底部通栏：AI token 消耗面板（横跨三栏） */
+.usage-wrap {
+  grid-column: 1 / -1;
 }
 
 .col {

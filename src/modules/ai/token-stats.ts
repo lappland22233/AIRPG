@@ -83,6 +83,78 @@ export function aggregateUsage(logs: RequestLog[]): UsageTotals {
   return totals;
 }
 
+/** 用量面板汇总（按 token 口径，不做费用换算） */
+export interface UsageSummary {
+  requests: number;
+  success: number;
+  failed: number;
+  aborted: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  /** 供应商报告过缓存字段 */
+  providerReportsCache: boolean;
+  /** 缓存读取 / 总输入（供应商未报告缓存字段时为 null） */
+  cacheHitRate: number | null;
+  cacheNote: string;
+  /** 最近一次调用（无记录为 null） */
+  last: {
+    at: number;
+    modelName: string;
+    status: RequestLog["status"];
+    durationMs: number;
+    promptTokens: number;
+    completionTokens: number;
+    cachedReadTokens: number;
+    errorType?: string;
+  } | null;
+}
+
+/**
+ * 汇总请求日志（用量面板用）：
+ * 复用 `aggregateUsage`（token 口径）与 `cacheHitRates`（命中率口径，未报告缓存字段时不误报为 0），
+ * 另按状态分桶并摘出最近一次调用。
+ */
+export function summarizeUsage(logs: RequestLog[]): UsageSummary {
+  const totals = aggregateUsage(logs);
+  const rates = cacheHitRates(totals);
+  let success = 0;
+  let failed = 0;
+  let aborted = 0;
+  for (const log of logs) {
+    if (log.status === "success") success += 1;
+    else if (log.status === "aborted") aborted += 1;
+    else failed += 1;
+  }
+  const latest = logs.reduce<RequestLog | null>((best, log) => (!best || log.createdAt > best.createdAt ? log : best), null);
+  return {
+    requests: totals.requests,
+    success,
+    failed,
+    aborted,
+    promptTokens: totals.promptTokens,
+    completionTokens: totals.completionTokens,
+    cachedReadTokens: totals.cachedReadTokens,
+    cachedWriteTokens: totals.cachedWriteTokens,
+    providerReportsCache: totals.providerReportsCache,
+    cacheHitRate: rates.tokenRate,
+    cacheNote: rates.note,
+    last: latest
+      ? {
+          at: latest.createdAt,
+          modelName: latest.modelName,
+          status: latest.status,
+          durationMs: latest.durationMs,
+          promptTokens: latest.usage.promptTokens ?? 0,
+          completionTokens: latest.usage.completionTokens ?? 0,
+          cachedReadTokens: latest.usage.cachedReadTokens ?? 0,
+          errorType: latest.errorType,
+        }
+      : null,
+  };
+}
+
 /** 缓存命中口径（调试面板） */
 export function cacheHitRates(totals: UsageTotals): {
   tokenRate: number | null;

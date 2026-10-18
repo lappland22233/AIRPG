@@ -23,6 +23,7 @@ import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 import { aiService } from "@/modules/ai/ai-service";
+import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 import { buildGreetings } from "@/modules/relations/greetings";
@@ -65,6 +66,8 @@ export const useGameStore = defineStore("game", () => {
   const proposals = ref<AiProposalRecord[]>([]);
   /** 运行时由 AI 新增的地点 id（LOCATION_ADDED 归约产物；地图页据此标注「AI 生成」） */
   const dynamicLocationIds = ref<string[]>([]);
+  /** 本局 AI 用量（token 口径；来源是持久化的请求日志，每次叙事生成后刷新） */
+  const usage = ref<UsageReport | null>(null);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -112,6 +115,22 @@ export const useGameStore = defineStore("game", () => {
     world.value = state.world;
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     revision.value += 1;
+  }
+
+  /**
+   * 刷新本局 AI 用量（token 面板）。
+   * 数据源是持久化请求日志（含失败调用），因此刷新页面/回档后数字一致、不依赖内存计数器。
+   */
+  async function refreshUsage(): Promise<void> {
+    if (!worldId.value || !timelineId.value) {
+      usage.value = null;
+      return;
+    }
+    try {
+      usage.value = await loadUsageReport(worldId.value, timelineId.value);
+    } catch (e) {
+      console.warn("[lappland] 读取 AI 用量失败：", e);
+    }
   }
 
   let turnSeq = 0;
@@ -426,6 +445,8 @@ export const useGameStore = defineStore("game", () => {
       applySnapshot();
       // 待确认提议（confirm 级 pending；工作流状态独立于 GameState，刷新后恢复卡片）
       await refreshProposals();
+      // 本局 AI 用量（刷新页面后从请求日志恢复）
+      await refreshUsage();
       // 教程进度载入（本地偏好，不进存档）：老存档（turnCount > 0）无记录时自动视为已跳过
       useTutorialStore().load(id, definition.intro?.tutorialSteps ?? [], turnCount.value);
       ready.value = true;
@@ -537,6 +558,8 @@ export const useGameStore = defineStore("game", () => {
       } finally {
         generating.value = false;
         abortController = null;
+        // 用量面板实时刷新：成功与失败都记账（失败调用同样写请求日志，见 AiService.logFailure）
+        await refreshUsage();
       }
     }
     // NPC 主动打招呼注入：本次事件含 PLAYER_MOVED 时，按最后一个 PLAYER_MOVED 的目的地生成招呼，
@@ -653,6 +676,8 @@ export const useGameStore = defineStore("game", () => {
     quests,
     locations,
     dynamicLocationIds,
+    usage,
+    refreshUsage,
     entries,
     worldTime,
     turnCount,

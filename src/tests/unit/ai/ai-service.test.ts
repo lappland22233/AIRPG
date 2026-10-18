@@ -5,6 +5,7 @@ import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { loadUsageReport } from "@/modules/ai/usage-service";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
 import type { AiConfig, WorldDefinition } from "@/types";
 import type { GameRuntime as Runtime } from "@/modules/engine/turn-pipeline";
@@ -55,6 +56,81 @@ beforeEach(async () => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("AI 用量记账（失败调用与汇总）", () => {
+  it("失败调用也写请求日志：分类 + 脱敏摘要，不回显供应商原文", async () => {
+    const secretBody = "invalid key sk-leak1234567890: upstream said no";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(secretBody, { status: 401, headers: { "Content-Type": "text/plain" } })),
+    );
+
+    await expect(
+      aiService.generate({
+        state: runtime.getState(),
+        action: { id: "act-ai-fail", turnId: "t-fail", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+        config,
+      }),
+    ).rejects.toThrow();
+
+    const logs = await requestLogsRepository.recent(world.id, 10);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].status).toBe("error");
+    expect(logs[0].errorType).toBe("http_401");
+    expect(logs[0].retryCount).toBe(0);
+    expect(logs[0].durationMs).toBeGreaterThanOrEqual(0);
+    // 脱敏：日志里不得出现供应商原文或其中的密钥片段
+    expect(logs[0].errorMessageSanitized ?? "").not.toContain("sk-leak1234567890");
+    expect(logs[0].errorMessageSanitized ?? "").not.toContain("upstream said no");
+  });
+
+  it("成功与失败混排时的用量汇总：按时间线过滤 + token 合计 + 状态分桶", async () => {
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+    await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-ok", turnId: "t-ok", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
+    await expect(
+      aiService.generate({
+        state: runtime.getState(),
+        action: { id: "act-ai-err", turnId: "t-err", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+        config,
+      }),
+    ).rejects.toThrow();
+
+    const report = await loadUsageReport(world.id, runtime.timelineId);
+    expect(report.requests).toBe(2);
+    expect(report.success).toBe(1);
+    expect(report.failed).toBe(1);
+    // 成功那次带用量（prompt 500 / completion 120 / 缓存读取 400），失败那次无用量
+    expect(report.promptTokens).toBe(500);
+    expect(report.completionTokens).toBe(120);
+    expect(report.cachedReadTokens).toBe(400);
+    expect(report.cacheHitRate).toBeCloseTo(0.8, 5);
+    expect(report.last?.status).toBe("error");
+    expect(report.byModel).toEqual([
+      { modelName: "gpt-test", requests: 2, promptTokens: 500, completionTokens: 120, cachedReadTokens: 400 },
+    ]);
+    // 其它时间线不计入
+    const other = await loadUsageReport(world.id, "main-other");
+    expect(other.requests).toBe(0);
+  });
+
+  it("供应商未返回缓存字段时命中率显示为未知（不冒充 0）", async () => {
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] }, { prompt_tokens: 300, completion_tokens: 80 });
+    await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-ai-nocache", turnId: "t-nocache", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+    });
+    const report = await loadUsageReport(world.id, runtime.timelineId);
+    expect(report.providerReportsCache).toBe(false);
+    expect(report.cacheHitRate).toBeNull();
+    expect(report.promptTokens).toBe(300);
+  });
 });
 
 describe("prompt-builder 三段式", () => {

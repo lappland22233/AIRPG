@@ -441,6 +441,7 @@ export async function negotiateTrade(options: {
         messages,
         temperature: 0.7,
         topP: options.config.topP,
+        reasoningEffort: options.config.reasoningEffort,
         maxTokens: 1600,
         jsonMode: true,
         stream: false,

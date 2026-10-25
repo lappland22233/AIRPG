@@ -90,6 +90,7 @@ async function clearAllData(): Promise<void> {
       <p class="hint">本地世界 {{ worldCount }} 个。存档保存在当前浏览器的 IndexedDB 中；清理浏览器数据会丢失本地存档，请定期导出 JSON 备份。</p>
       <div class="button-row">
         <button class="btn" @click="refreshStorage"><RefreshCw :size="15" /> 刷新存储信息</button>
+        <RouterLink to="/storage" class="btn"><HardDrive :size="15" /> 管理调用记录</RouterLink>
         <button class="btn" @click="exportAllWorlds"><Download :size="15" /> 导出全部世界</button>
       </div>
     </section>

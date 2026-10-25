@@ -61,6 +61,7 @@ import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-c
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
 import { writeRequestLog } from "./request-log";
+import { reasoningEffortForCombined, reasoningEffortForTask } from "./ai-config-resolver";
 import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
 import { computeNarrativeState, decideDirection } from "@/modules/narrative/narrative-director";
 import {
@@ -278,6 +279,7 @@ export class AiService {
         messages,
         temperature: config.temperature,
         topP: config.topP,
+        reasoningEffort: reasoningEffortForTask(config, "narration"),
         maxTokens: config.maxOutputTokens,
         jsonMode: config.jsonMode,
         stream: false,
@@ -531,6 +533,7 @@ export class AiService {
             messages,
             temperature: Math.min(1, config.temperature),
             topP: config.topP,
+            reasoningEffort: reasoningEffortForTask(config, "dialogue"),
             maxTokens: Math.min(800, config.maxOutputTokens),
             jsonMode: config.jsonMode,
             stream: false,
@@ -723,6 +726,7 @@ export class AiService {
         messages,
         temperature: config.temperature,
         topP: config.topP,
+        reasoningEffort: reasoningEffortForCombined(config),
         maxTokens: config.maxOutputTokens,
         jsonMode: config.jsonMode,
         stream: false,

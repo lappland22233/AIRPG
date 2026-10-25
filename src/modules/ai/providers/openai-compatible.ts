@@ -52,6 +52,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     };
     if (request.temperature !== undefined) body.temperature = request.temperature;
     if (request.topP !== undefined) body.top_p = request.topP;
+    if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
     if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens;
     if (request.jsonMode) body.response_format = { type: "json_object" };
     // 供应商缓存参数透传（如 prompt_cache_key 等）

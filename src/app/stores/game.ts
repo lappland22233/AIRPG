@@ -19,6 +19,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
+import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
 import { buildLocalDialogue, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
@@ -774,7 +775,16 @@ export const useGameStore = defineStore("game", () => {
       memoryService.index.clear();
       await memoryService.load(id, tl);
       runtime.onAfterCommit(async (events) => {
-        await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+        const committed = await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+        const config = aiConfig;
+        if (!config?.memoryAutoManagement || committed.created.length === 0) return;
+        const memoryIds = committed.created.map((memory) => memory.id);
+        void eventsRepository.byTimeline(tl)
+          .then((eventHistory) => manageMemoriesWithAi({ worldId: id, timelineId: tl, config, events: eventHistory, memoryIds }))
+          .then(async () => {
+            if (worldId.value === id && timelineId.value === tl) await memoryService.load(id, tl);
+          })
+          .catch((error) => console.warn("[worldloom] 新记忆自动整理未完成：", (error as Error).message));
       });
       attachSnapshotPolicy(runtime);
 

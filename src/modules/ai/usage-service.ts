@@ -3,7 +3,7 @@
  *
  * 口径说明：
  * - 数据源是持久化的请求日志（`requestLogs`），因此**刷新页面/回档后数字仍然一致**；
- * - 只统计最近 `MAX_LOGS_SCANNED` 条日志（仓库按 worldId 复合索引取，避免全表扫描）；
+ * - 汇总本机仍保留的全部调用记录；记录总量按 20 MB 字节预算自动清理最早条目；
  * - 崩溃/中断的调用没有日志（浏览器强杀）；失败的调用有日志但不带 usage（供应商未返回）；
  * - 只做 token 统计，不做费用换算（价格由用户与供应商约定，未配置价格时不误报为 0）。
  */
@@ -11,9 +11,6 @@
 import type { RequestDiagnostics, RequestLog, TokenUsage } from "@/types/ai";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { summarizeUsage, type UsageSummary } from "./token-stats";
-
-/** 单次扫描的日志条数上限（按 worldId 取最近 N 条后再按时间线过滤） */
-const MAX_LOGS_SCANNED = 500;
 
 export interface UsageBreakdownRow {
   modelName: string;
@@ -63,7 +60,7 @@ export async function loadUsageReport(
   options: { recentLimit?: number; scope?: "timeline" | "world" } = {},
 ): Promise<UsageReport> {
   const scope = options.scope ?? "timeline";
-  const scannedLogs = await requestLogsRepository.recent(worldId, MAX_LOGS_SCANNED);
+  const scannedLogs = await requestLogsRepository.recent(worldId, Number.MAX_SAFE_INTEGER);
   const logs = scope === "world" ? scannedLogs : scannedLogs.filter((log) => log.timelineId === timelineId);
   const summary = summarizeUsage(logs);
   const average = (values: Array<number | undefined>): number | null => {
@@ -121,9 +118,9 @@ export async function loadUsageReport(
     scope,
     recent,
     scanned: logs.length,
-    truncated: logs.length >= MAX_LOGS_SCANNED,
+    truncated: false,
   };
 }
 
-/** 用量面板口径说明（展示在面板底部，避免用户把「最近 N 条」误读为「全部」） */
-export const USAGE_SCAN_NOTE = `仅统计最近 ${MAX_LOGS_SCANNED} 条调用记录；失败调用若无供应商用量返回则不计 token。`;
+/** 用量面板口径说明 */
+export const USAGE_SCAN_NOTE = "统计当前仍保留的全部调用记录；达到 20 MB 上限后自动清理最早记录，失败调用若无供应商用量返回则不计 token。";

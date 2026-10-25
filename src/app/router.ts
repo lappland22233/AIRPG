@@ -102,6 +102,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "设置" },
   },
   {
+    path: "/storage",
+    name: "storage",
+    component: () => import("@/views/StorageManagementView.vue"),
+    meta: { title: "存储管理" },
+  },
+  {
     path: "/settings/ai",
     name: "settings-ai",
     component: () => import("@/views/AiSettingsView.vue"),

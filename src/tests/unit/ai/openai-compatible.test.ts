@@ -43,6 +43,15 @@ describe("OpenAICompatibleAdapter", () => {
     expect(body.stream).toBe(false);
   });
 
+  it("设置思考强度时透传 reasoning_effort", async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ choices: [{ message: { content: "ok" } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const adapter = new OpenAICompatibleAdapter({ baseUrl: baseRequest.baseUrl, apiKey: baseRequest.apiKey });
+    await adapter.chat({ ...baseRequest, reasoningEffort: "high" });
+    const body = JSON.parse((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body as string);
+    expect(body.reasoning_effort).toBe("high");
+  });
+
   it("HTTP 401 映射为 http_401 且不重试", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ error: { message: "invalid key" } }, 401)));
     const adapter = new OpenAICompatibleAdapter({ baseUrl: baseRequest.baseUrl, apiKey: baseRequest.apiKey });

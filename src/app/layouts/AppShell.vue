@@ -9,6 +9,7 @@ import { useToast } from '@/app/composables/useToast';
 import { useNavigation } from '@/app/navigation';
 import ToastHost from '@/components/common/ToastHost.vue';
 import TopbarGoalChip from '@/components/guidance/TopbarGoalChip.vue';
+import { LOCAL_STORAGE_UPDATED_EVENT } from '@/modules/save/storage-events';
 
 const settings = useSettingsStore();
 const game = useGameStore();
@@ -66,8 +67,8 @@ watch([() => game.inCombat, () => game.isReady, () => route.fullPath], () => {
     void router.replace({ name: 'combat', params: { worldId: game.worldId } });
   }
 }, { immediate: true });
-onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener('keydown', handleKey); });
-onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.removeEventListener('keydown', handleKey); document.body.style.overflow = ''; });
+onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.addEventListener('keydown', handleKey); });
+onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.removeEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.removeEventListener('keydown', handleKey); document.body.style.overflow = ''; });
 </script>
 
 <template>
@@ -112,7 +113,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
 
     <main id="main-content" class="main" tabindex="-1" :aria-label="pageTitle"><router-view /></main>
     <ToastHost :toast="toast" @dismiss="dismiss" />
-    <footer class="statusbar"><span class="status-item"><Swords v-if="combatLocked" :size="13" /><Compass v-else :size="13" />{{ combatLocked ? '战斗结束后返回探索' : '每个选择，织就你的世界' }}</span><span class="status-item"><HardDrive :size="13" /> 本地存储 {{ storageLabel }}</span></footer>
+    <footer class="statusbar"><span class="status-item"><Swords v-if="combatLocked" :size="13" /><Compass v-else :size="13" />{{ combatLocked ? '战斗结束后返回探索' : '每个选择，织就你的世界' }}</span><RouterLink to="/storage" class="status-item status-storage" title="打开本地存储管理"><HardDrive :size="13" /> 本地存储 {{ storageLabel }} <ChevronRight :size="12" /></RouterLink></footer>
     <nav v-if="!combatLocked" class="tabbar" aria-label="底部导航"><RouterLink v-for="item in mobileTabs" :key="item.id" :to="item.to" class="tab-link" :class="{ 'tab-link-active': route.name === item.routeName }"><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink></nav>
   </div>
 </template>
@@ -145,6 +146,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
 .main:focus { outline: none; }
 .statusbar { position: fixed; inset: auto 0 0; z-index: var(--z-sticky); height: var(--statusbar-h); display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); padding: 0 var(--space-6); font-size: 11px; color: var(--text-muted); background: var(--bg-glass-strong); border-top: 1px solid var(--border-subtle); }
 .status-item { display: inline-flex; align-items: center; gap: 6px; }
+.status-storage { color: inherit; transition: color var(--transition-fast); }.status-storage:hover { color: var(--accent); }
 .tabbar { display: none; }
 .mobile-drawer { position: fixed; inset: 0; z-index: var(--z-drawer); background: rgba(0,0,0,.55); backdrop-filter: blur(3px); }
 .mobile-drawer-panel { position: absolute; inset: 0 0 0 auto; width: min(360px, 90vw); padding: var(--space-6); overflow-y: auto; background: var(--bg-raised); border-left: 1px solid var(--border-subtle); box-shadow: var(--shadow-pop); }

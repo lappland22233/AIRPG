@@ -32,7 +32,7 @@ import { cacheParamsFor } from "./cache-manager";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
-import { writeRequestLog } from "./request-log";
+import { enforceRequestLogStorageLimit, writeRequestLog } from "./request-log";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 
 /** 生成调用的日志标记（用量面板里可按 promptVersion 区分世界生成与叙事生成） */
@@ -433,6 +433,7 @@ async function appendGenerationNormalization(
       .join("\n");
     log.diagnostics.localParse = `${log.diagnostics.localParse}\n${details}`;
     await requestLogsRepository.put(log);
+    await enforceRequestLogStorageLimit();
   } catch {
     // Diagnostic detail is helpful but must never turn a successful generation into a failure.
   }
@@ -461,6 +462,7 @@ async function callGenerationModel(
         messages,
         temperature: Math.min(GENERATION_TEMPERATURE, config.temperature ?? GENERATION_TEMPERATURE),
         topP: config.topP,
+        reasoningEffort: config.reasoningEffort,
         maxTokens: config.maxOutputTokens && config.maxOutputTokens > 0 ? Math.max(config.maxOutputTokens, GENERATION_MAX_TOKENS) : GENERATION_MAX_TOKENS,
         jsonMode: true,
         stream: false,

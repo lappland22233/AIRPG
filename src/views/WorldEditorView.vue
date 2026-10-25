@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
 import { Bot, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
@@ -14,6 +14,8 @@ import {
   MAX_LOCATION_COUNT,
   MAX_NPC_COUNT,
   MAX_QUEST_COUNT,
+  completeWorldLore,
+  mergeWorldCompletion,
   generateCompanions,
   generateLocations,
   generateNpcs,
@@ -58,9 +60,53 @@ const npcCount = ref(DEFAULT_NPC_COUNT);
 const questCount = ref(DEFAULT_QUEST_COUNT);
 /** 初始队友生成数量（默认 2） */
 const companionCount = ref(2);
-const generating = ref<"world" | "locations" | "npcs" | null>(null);
+const generating = ref<"world" | "lore" | "locations" | "npcs" | null>(null);
 /** 快捷建世界的提示词（可长可短：一句话或整段世界观设定） */
 const worldBrief = ref("");
+const generationStage = ref("");
+const pendingLore = ref<WorldDefinition | null>(null);
+const completionNotes = ref<string[]>([]);
+let generationController: AbortController | null = null;
+onBeforeUnmount(() => generationController?.abort());
+
+async function runCompleteLore(): Promise<void> {
+  if (!draft.value) return;
+  generating.value = "lore";
+  generationStage.value = "梳理已有设定，补全世界观与剧情骨架";
+  pendingLore.value = null;
+  generationController = new AbortController();
+  try {
+    const base = deepClone(draft.value);
+    const config = genConfig.value ?? (await resolveGenerationConfig(base.id));
+    const result = await completeWorldLore({ world: base, brief: worldBrief.value, config, signal: generationController.signal });
+    pendingLore.value = result.world;
+    completionNotes.value = [...result.notes, ...result.dropped];
+    generationStage.value = "补全候选已生成，请审阅后采用";
+    showSuccess("世界观补全完成，请审阅候选稿");
+  } catch (error) {
+    showError((error as Error).message);
+  } finally {
+    generating.value = null;
+    generationController = null;
+  }
+}
+function applyLoreCompletion(): void {
+  if (!pendingLore.value) return;
+  if (!draft.value) return;
+  draft.value = mergeWorldCompletion(draft.value, { patch: pendingLore.value, notes: [], dropped: [] });
+  pendingLore.value = null;
+  activeSection.value = "lore";
+  showSuccess("已采用世界观补全，保存后生效");
+}
+async function saveAndEnter(): Promise<void> {
+  if (!draft.value || !launchable.value?.ok) return;
+  try {
+    await store.saveWorld(draft.value);
+    dirty.value = false;
+    await router.push(`/game/${draft.value.id}`);
+  } catch (error) { showError((error as Error).message); }
+}
+
 /** 覆盖确认：草稿已有内容时不直接覆盖，先让作者确认 */
 const pendingQuickWorld = ref(false);
 /** 快捷建世界的分步进度（4 步：设定 → 地点 → NPC → 任务） */
@@ -113,15 +159,19 @@ async function runQuickWorld(): Promise<void> {
   pendingQuickWorld.value = false;
   genReport.value = null;
   quickSteps.value = [];
+  generationController = new AbortController();
+  generationStage.value = "梳理世界观与剧情骨架";
   try {
     const config = genConfig.value ?? (await resolveGenerationConfig(d.id));
     const result = await generateWorldFromBrief({
       brief: worldBrief.value,
-      base: d,
+      base: deepClone(d),
       config,
       locationCount: locationCount.value,
       npcCount: npcCount.value,
       questCount: questCount.value,
+      signal: generationController.signal,
+      onProgress: (stage) => { generationStage.value = stage; },
     });
     quickSteps.value = result.steps;
     draft.value = result.world;
@@ -308,13 +358,19 @@ function exportJson(): void {
       </div>
       <div class="editor-actions">
         <button class="btn" @click="exportJson"><Download :size="15" /> 导出 JSON</button>
-        <button class="btn btn-primary" :disabled="validation ? !validation.ok : false" @click="save">
+        <button class="btn btn-primary" :disabled="generating !== null || (validation ? !validation.ok : false)" @click="save">
           <Save :size="15" /> 保存
         </button>
+        <button class="btn btn-primary" :disabled="generating !== null || !launchable?.ok || pendingLore !== null" @click="saveAndEnter">保存并进入世界</button>
       </div>
     </header>
 
-    <div class="editor-body">
+    <div v-if="generating === 'world' || generating === 'lore'" class="creation-transition panel" role="status" aria-live="polite" aria-busy="true">
+      <div class="creation-orbit" aria-hidden="true"><Sparkles :size="26" /></div>
+      <div><strong>正在织就你的世界</strong><p>{{ generationStage }}</p><span class="hint">完成后进入审阅，设定由你确认。不会替你选择剧情走向。</span></div>
+      <button class="btn btn-sm" @click="generationController?.abort()">取消生成</button>
+    </div>
+    <div class="editor-body" :inert="generating !== null">
       <nav class="editor-nav panel" aria-label="编辑器分区">
         <button
           v-for="s in sections"
@@ -333,7 +389,24 @@ function exportJson(): void {
 
       <section class="editor-main panel">
         <WorldBasicSection v-if="activeSection === 'basic'" v-model="draft" />
-        <WorldLoreSection v-else-if="activeSection === 'lore'" v-model="draft" />
+        <div v-else-if="activeSection === 'lore'" class="lore-workspace">
+          <section class="lore-completion">
+            <div><h3>补全你的世界观</h3><p class="hint">保留已写的事实，只补空白背景与剧情骨架。先审阅，再采用。</p></div>
+            <label class="field"><span class="label">补充想法（可选）</span><textarea v-model="worldBrief" class="textarea" rows="2" placeholder="希望补充的历史、社会冲突，或不要出现的设定…" /></label>
+            <button class="btn btn-primary" :disabled="generating !== null" @click="runCompleteLore"><Wand2 :size="15" /> {{ generating === 'lore' ? '补全中…' : 'AI 补全世界观' }}</button>
+            <p v-if="genConfigError" class="hint">{{ genConfigError }} <RouterLink to="/settings/ai">配置 AI</RouterLink></p>
+          </section>
+          <section v-if="pendingLore" class="completion-preview panel" aria-label="世界观补全候选">
+            <h3>补全候选 · 审阅后采用</h3>
+            <p>{{ pendingLore.description }}</p>
+            <dl><dt>时代与地理</dt><dd>{{ pendingLore.era }} · {{ pendingLore.geography }}</dd><dt>社会结构</dt><dd>{{ pendingLore.socialStructure }}</dd><dt>科技水平</dt><dd>{{ pendingLore.lore.techLevel }}</dd></dl>
+            <h4>历史与世界规则</h4><ul><li v-for="fact in [...pendingLore.lore.history, ...pendingLore.lore.naturalLaws, ...pendingLore.lore.supernaturalRules]" :key="fact">{{ fact }}</li></ul>
+            <template v-if="pendingLore.story"><h4>剧情骨架</h4><p>{{ pendingLore.story.premise }}</p><p>{{ pendingLore.story.centralConflict }}</p><ul><li v-for="fact in pendingLore.story.canon" :key="fact">{{ fact }}</li></ul><ol><li v-for="beat in pendingLore.story.milestones" :key="beat.id"><strong>{{ beat.title }}</strong>：{{ beat.situation }}</li></ol><p>{{ pendingLore.story.divergencePolicy }}</p></template>
+            <p v-for="note in completionNotes" :key="note" class="hint">{{ note }}</p>
+            <div class="editor-actions"><button class="btn btn-primary" @click="applyLoreCompletion">采用补全</button><button class="btn" @click="pendingLore = null">丢弃候选</button></div>
+          </section>
+          <WorldLoreSection v-model="draft" />
+        </div>
         <WorldAttributesSection v-else-if="activeSection === 'attributes'" v-model="draft" />
         <WorldLocationsSection v-else-if="activeSection === 'locations'" v-model="draft" />
         <WorldNpcsSection v-else-if="activeSection === 'npcs'" v-model="draft" />
@@ -345,7 +418,7 @@ function exportJson(): void {
             <h3 id="quick-world-title" class="sub-title"><Wand2 :size="16" /> 快捷创建世界（一句话或一段设定）</h3>
             <p class="hint">
               把你想玩的世界写出来（一句话也行，整段世界观设定也行），AI 依次生成：
-              <strong>世界设定</strong>（名称/简介/时代/地理/社会结构/历史/科技/自然法则/超自然规则）→
+              <strong>世界设定与剧情骨架</strong>（名称/简介/时代/地理/社会结构/历史/科技/自然法则/超自然规则）→
               <strong>地点与路线</strong> → <strong>NPC 名册</strong> → <strong>任务链</strong>。
               结果只写进编辑器草稿，审阅后再点「保存」生效；生成调用计入 AI 用量。
             </p>
@@ -471,7 +544,7 @@ function exportJson(): void {
             <CheckCircle2 :size="20" />
             <div>
               <strong>启动检查通过</strong>
-              <p class="hint">可以开始冒险。角色创建与回合管道将在阶段 2 开放。</p>
+              <p class="hint">可以保存并进入世界，创建角色开始冒险。</p>
             </div>
           </div>
           <template v-if="validation">
@@ -498,6 +571,16 @@ function exportJson(): void {
 </template>
 
 <style scoped>
+.lore-workspace, .lore-completion, .completion-preview { display: grid; gap: var(--space-4); }
+.completion-preview { padding: var(--space-4); border: 1px solid var(--accent); }
+.completion-preview ul, .completion-preview ol { padding-left: var(--space-5); }
+.creation-transition { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-5); }
+.creation-transition p { margin: var(--space-2) 0; }
+.creation-orbit { display: grid; place-items: center; flex-shrink: 0; width: 64px; height: 64px; border: 1px solid currentColor; border-radius: 50%; color: var(--accent); animation: world-pulse 1.6s ease-in-out infinite; }
+@keyframes world-pulse { 50% { transform: scale(1.08); opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .creation-orbit { animation: none; } }
+@media (max-width: 680px) { .creation-transition { flex-wrap: wrap; } .editor-actions { flex-wrap: wrap; } }
+
 .editor {
   max-width: var(--content-max);
   margin: 0 auto;

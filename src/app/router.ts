@@ -30,6 +30,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "冒险" },
   },
   {
+    path: "/game/:worldId/combat",
+    name: "combat",
+    component: () => import("@/views/CombatView.vue"),
+    meta: { title: "战斗", mode: "combat" },
+  },
+  {
     path: "/game/:worldId/character",
     name: "character",
     component: () => import("@/views/CharacterView.vue"),

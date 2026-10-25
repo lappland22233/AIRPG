@@ -127,6 +127,7 @@ export function planCombatTurn(
   random: RandomSource,
   rolls: CombatRollRecord[],
   skillOf: (skillId: string | undefined) => SkillDefinition | undefined,
+  stopAtActorId = input.actorId,
 ): CombatTurnPlan {
   const draft = cloneGameState(state);
   const events: ProposedEvent[] = [];
@@ -154,6 +155,7 @@ export function planCombatTurn(
     guarding[actorId] = false;
 
     if (kind === "flee") {
+      if (!state.world.ruleset.combat.allowRetreat) throw new Error("当前世界规则不允许撤退");
       record([actionEvent(combat, round, actorId, "flee")], turnId);
       const end = checkCombatEnd(draft, combat);
       // 撤退直接结束（不判定胜负）
@@ -205,6 +207,11 @@ export function planCombatTurn(
     const targetId = extra.targetId ?? pickTarget(draft, combat, actorId);
     if (!targetId) throw new Error("没有可攻击的目标");
     if (!alive(targetId)) throw new Error("目标已倒下，请选择其它目标");
+    const self = combat.participants.find((p) => p.characterId === actorId);
+    const target = combat.participants.find((p) => p.characterId === targetId);
+    if (!self || !target || self.side === target.side) throw new Error("只能攻击本场战斗中的敌方目标");
+    // 技能完整结算尚未实现，拒绝以普通攻击夹带技能倍率绕过资源消耗。
+    if (extra.skillId) throw new Error("技能尚未接入战斗结算，请使用普通攻击");
     record(
       [
         actionEvent(combat, round, actorId, "attack", { targetId }),
@@ -237,7 +244,7 @@ export function planCombatTurn(
       steps += 1;
     } while (!alive(combat.turnOrder[index]) && steps <= total);
     const nextId = combat.turnOrder[index];
-    if (nextId === input.actorId) {
+    if (nextId === stopAtActorId) {
       // 轮回到玩家：玩家的回合已开始，防御姿态到此解除（防御只保护到自己的下一个回合）
       guarding[nextId] = false;
       break;

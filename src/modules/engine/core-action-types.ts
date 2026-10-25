@@ -20,6 +20,7 @@ import type { CombatState } from "./combat-engine";
 import { canTransition } from "./quest-transitions";
 import { SeedableRandom } from "./random-source";
 import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "@/modules/relations/favorability";
+import { freeformAttemptAction, requirePresentNpcTargets } from "./freeform-action";
 
 /** 招募队友带来的信任提升（与对话同源：关系只能由事件推进；上限共用 DIALOGUE_TRUST_CEILING） */
 const RECRUIT_TRUST_GAIN = 2;
@@ -72,6 +73,7 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
   });
 
   return [
+    freeformAttemptAction,
     {
       type: "move",
       label: "移动",
@@ -121,6 +123,7 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         const { state } = ctxOf(baseCtx);
         const targetId = input.targetIds[0];
         if (!targetId) throw new Error("缺少交谈对象");
+        requirePresentNpcTargets(input, state);
         const topic = String(input.parameters.topic ?? "");
         const message = input.parameters.message === undefined ? undefined : String(input.parameters.message);
         const events: ProposedEvent[] = [

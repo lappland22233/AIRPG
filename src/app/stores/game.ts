@@ -197,6 +197,7 @@ export const useGameStore = defineStore("game", () => {
     offer: TradeOffer,
   ): Promise<{ ok: boolean; deal?: TradeDeal; dropped?: string[]; error?: string }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (inCombat.value) return { ok: false, error: "战斗中无法协商交易" };
     const config = aiConfig ?? (await resolveAiConfigForWorld(worldId.value ?? undefined));
     if (!config) return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
     try {
@@ -213,6 +214,7 @@ export const useGameStore = defineStore("game", () => {
    */
   async function acceptTradeDeal(npcId: string, deal: TradeDeal): Promise<{ ok: boolean; error?: string; events?: string[] }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (inCombat.value) return { ok: false, error: "战斗中无法成交交易" };
     if (deal.decision === "refuse") return { ok: false, error: "这笔交易已被拒绝" };
     if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
     const turnId = nextTurnId();
@@ -375,6 +377,7 @@ export const useGameStore = defineStore("game", () => {
   /** 完成承诺（交易约定）：写 PROMISE_FULFILLED，并发放约定的报酬 */
   async function completePromise(promiseId: string): Promise<{ ok: boolean; error?: string; events?: string[] }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (inCombat.value) return { ok: false, error: "请先结束战斗" };
     const promise = runtime.getState().promises.find((p) => p.id === promiseId);
     if (!promise) return { ok: false, error: "承诺不存在" };
     if (promise.status !== "pending") return { ok: false, error: "该承诺已结束" };
@@ -683,6 +686,7 @@ export const useGameStore = defineStore("game", () => {
    */
   async function confirmProposal(id: string): Promise<ActionResult> {
     if (!runtime || !worldId.value || !timelineId.value) return { ok: false, error: "游戏尚未就绪" };
+    if (inCombat.value) return { ok: false, error: "战斗结束后再确认剧情提议" };
     const toast = useToast();
     const record = await aiProposalsRepository.get(id);
     if (!record) return { ok: false, error: "提议不存在" };
@@ -1020,6 +1024,7 @@ export const useGameStore = defineStore("game", () => {
 
   async function submitAction(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<ActionResult> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (inCombat.value) return { ok: false, error: "战斗进行中，请在战斗页面下达指令" };
     // P2-4 防连点：结算未完成前的重复点击直接拒绝（否则两次提交 = 两个回合）
     if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
     submitting.value = true;

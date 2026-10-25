@@ -1,387 +1,171 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
-import { useRoute } from "vue-router";
-import { RouterLink } from "vue-router";
-import { Home, FolderDown, Puzzle, Settings as SettingsIcon, Sun, Moon, HardDrive, Menu, X, ArrowLeft } from "@lucide/vue";
-import { useSettingsStore } from "@/app/stores/settings";
-import { useGameStore } from "@/app/stores/game";
-import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
-import { useToast } from "@/app/composables/useToast";
-import ToastHost from "@/components/common/ToastHost.vue";
-import TopbarGoalChip from "@/components/guidance/TopbarGoalChip.vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { Sun, Moon, HardDrive, Menu, X, ArrowLeft, Swords, ChevronRight, Compass } from '@lucide/vue';
+import { useSettingsStore } from '@/app/stores/settings';
+import { useGameStore } from '@/app/stores/game';
+import { useGoalGuidance } from '@/app/composables/useGoalGuidance';
+import { useToast } from '@/app/composables/useToast';
+import { useNavigation } from '@/app/navigation';
+import ToastHost from '@/components/common/ToastHost.vue';
+import TopbarGoalChip from '@/components/guidance/TopbarGoalChip.vue';
 
 const settings = useSettingsStore();
 const game = useGameStore();
 const { goal } = useGoalGuidance();
 const { toast, dismiss } = useToast();
 const route = useRoute();
+const router = useRouter();
 const mobileNavOpen = ref(false);
-const storageLabel = ref("—");
-
-const navItems = [
-  { to: "/", label: "首页", icon: Home },
-  { to: "/saves", label: "存档", icon: FolderDown },
-  { to: "/plugins", label: "插件", icon: Puzzle },
-  { to: "/settings", label: "设置", icon: SettingsIcon },
-];
-
-const isHome = computed(() => route.path === "/");
-
-// 仅游戏路由展示顶栏目标 chip（AppShell 在非游戏路由同样挂载，无游戏时 goal 为 null 不渲染）
-const isGameRoute = computed(() => route.path.startsWith("/game/"));
-
-// 游戏子页面（角色/背包/任务/地图/关系/日志/记忆/调试）显示返回冒险入口
-// worldId 优先取 store（目标 chip 跳转用），未就绪时退回路由参数（返回冒险链接用）
-const gameWorldId = computed(() =>
-  game.worldId ?? (typeof route.params.worldId === "string" ? route.params.worldId : ""),
-);
-const isGameSubPage = computed(() => !!gameWorldId.value && route.name !== "game");
+const menuButton = ref<HTMLButtonElement>();
+const drawer = ref<HTMLElement>();
+const storageLabel = ref('—');
+const isGameRoute = computed(() => route.path.startsWith('/game/'));
+const gameWorldId = computed(() => typeof route.params.worldId === 'string' ? route.params.worldId : game.worldId ?? '');
+const combatLocked = computed(() => game.isReady && game.inCombat);
+const pageTitle = computed(() => String(route.meta.title ?? '织世引擎'));
+const navigation = useNavigation(router, () => isGameRoute.value ? gameWorldId.value : '');
+const workspaceNav = computed(() => navigation.value.filter(item => item.section === 'workspace'));
+const adventureNav = computed(() => navigation.value.filter(item => item.section === 'adventure'));
+const isGameSubPage = computed(() => isGameRoute.value && route.name !== 'game' && !combatLocked.value);
+const mobileTabs = computed(() => isGameRoute.value ? adventureNav.value.slice(0, 5) : workspaceNav.value);
 
 async function refreshStorage(): Promise<void> {
   try {
-    if (navigator.storage?.estimate) {
-      const est = await navigator.storage.estimate();
-      const mb = (est.usage ?? 0) / (1024 * 1024);
-      storageLabel.value = `${mb < 1 ? "<1" : mb.toFixed(1)} MB`;
-    } else {
-      storageLabel.value = "不可用";
-    }
-  } catch {
-    storageLabel.value = "不可用";
+    const estimate = await navigator.storage?.estimate?.();
+    if (!estimate) { storageLabel.value = '不可用'; return; }
+    const mb = (estimate.usage ?? 0) / (1024 * 1024);
+    storageLabel.value = `${mb < 1 ? '<1' : mb.toFixed(1)} MB`;
+  } catch { storageLabel.value = '不可用'; }
+}
+
+function closeMobileNav(restoreFocus = false): void {
+  mobileNavOpen.value = false;
+  if (restoreFocus) void nextTick(() => menuButton.value?.focus());
+}
+function handleKey(event: KeyboardEvent): void {
+  if (!mobileNavOpen.value) return;
+  if (event.key === 'Escape') { event.preventDefault(); closeMobileNav(true); }
+  if (event.key === 'Tab') {
+    const focusable = drawer.value?.querySelectorAll<HTMLElement>('a[href],button:not([disabled])');
+    if (!focusable?.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
   }
 }
-
-function closeMobileNav(): void {
-  mobileNavOpen.value = false;
-}
-
-onMounted(() => {
-  void refreshStorage();
-  window.addEventListener("focus", refreshStorage);
+watch(mobileNavOpen, async open => {
+  document.body.style.overflow = open ? 'hidden' : '';
+  if (open) { await nextTick(); drawer.value?.querySelector<HTMLElement>('button')?.focus(); }
 });
-
-onUnmounted(() => {
-  window.removeEventListener("focus", refreshStorage);
-});
+watch(() => route.fullPath, () => closeMobileNav());
+watch([() => game.inCombat, () => game.isReady, () => route.fullPath], () => {
+  if (combatLocked.value && game.worldId && route.name !== 'combat') {
+    closeMobileNav();
+    void router.replace({ name: 'combat', params: { worldId: game.worldId } });
+  }
+}, { immediate: true });
+onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener('keydown', handleKey); });
+onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.removeEventListener('keydown', handleKey); document.body.style.overflow = ''; });
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'shell-adventure': isGameRoute, 'shell-combat': combatLocked }">
+    <a class="skip-link" href="#main-content">跳至主要内容</a>
     <header class="topbar">
       <div class="topbar-inner">
-        <RouterLink to="/" class="brand" @click="closeMobileNav">
-          <span class="brand-mark">LP</span>
-          <span class="brand-name">Worldloom Engine</span>
-        </RouterLink>
-
-        <nav class="topbar-nav" aria-label="主导航">
-          <RouterLink
-            v-for="item in navItems"
-            :key="item.to"
-            :to="item.to"
-            class="nav-link"
-            active-class="nav-link-active"
-          >
-            <component :is="item.icon" :size="16" :stroke-width="2" />
-            <span>{{ item.label }}</span>
+        <component :is="combatLocked ? 'div' : RouterLink" :to="combatLocked ? undefined : '/'" class="brand">
+          <span class="brand-mark" aria-hidden="true">织</span>
+          <span class="brand-copy"><span class="brand-name">织世引擎</span><span class="brand-subtitle">WORLDLOOM</span></span>
+        </component>
+        <nav v-if="!combatLocked" class="topbar-nav" aria-label="主导航">
+          <RouterLink v-for="item in workspaceNav" :key="item.id" :to="item.to" class="nav-link" :class="{ 'nav-link-active': route.name === item.routeName || (item.routeName === 'home' && route.name === 'world-new') }" :aria-current="route.name === item.routeName ? 'page' : undefined">
+            <component :is="item.icon" :size="16" /><span>{{ item.label }}</span>
           </RouterLink>
         </nav>
-
+        <div v-else class="combat-mode"><Swords :size="17" /><strong>战斗模式</strong><span>第 {{ game.combat?.round ?? 1 }} 回合</span></div>
         <div class="topbar-actions">
-          <!-- 顶栏目标 chip：仅游戏路由且游戏就绪时显示（内含回 GameView 的跳转） -->
-          <TopbarGoalChip v-if="isGameRoute && game.isReady" :goal="goal" :world-id="gameWorldId" />
-          <RouterLink
-            v-if="isGameSubPage"
-            :to="`/game/${gameWorldId}`"
-            class="btn btn-ghost btn-sm back-to-game"
-          >
-            <ArrowLeft :size="15" /> 返回冒险
-          </RouterLink>
-          <button
-            class="btn btn-ghost btn-icon"
-            :aria-label="settings.theme === 'dark' ? '切换到浅色主题' : '切换到暗色主题'"
-            @click="settings.toggleTheme()"
-          >
-            <Sun v-if="settings.theme === 'dark'" :size="18" />
-            <Moon v-else :size="18" />
-          </button>
-          <button
-            class="btn btn-ghost btn-icon mobile-only"
-            :aria-label="mobileNavOpen ? '关闭菜单' : '打开菜单'"
-            @click="mobileNavOpen = !mobileNavOpen"
-          >
-            <X v-if="mobileNavOpen" :size="20" />
-            <Menu v-else :size="20" />
-          </button>
+          <RouterLink v-if="isGameSubPage" :to="`/game/${gameWorldId}`" class="btn btn-ghost btn-sm back-to-game"><ArrowLeft :size="15" /> 返回冒险</RouterLink>
+          <button class="btn btn-ghost btn-icon" :aria-label="settings.theme === 'dark' ? '切换到浅色主题' : '切换到暗色主题'" @click="settings.toggleTheme()"><Sun v-if="settings.theme === 'dark'" :size="18" /><Moon v-else :size="18" /></button>
+          <button v-if="!combatLocked" ref="menuButton" class="btn btn-ghost btn-icon mobile-menu-button" aria-label="打开菜单" aria-controls="mobile-navigation" :aria-expanded="mobileNavOpen" @click="mobileNavOpen = true"><Menu :size="21" /></button>
         </div>
       </div>
     </header>
 
-    <!-- 移动端抽屉导航 -->
-    <transition name="fade">
-      <div v-if="mobileNavOpen" class="mobile-drawer" @click.self="closeMobileNav">
-        <nav class="mobile-drawer-panel panel" aria-label="移动端导航">
-          <RouterLink
-            v-for="item in navItems"
-            :key="item.to"
-            :to="item.to"
-            class="mobile-nav-link"
-            active-class="mobile-nav-link-active"
-            @click="closeMobileNav"
-          >
-            <component :is="item.icon" :size="18" />
-            <span>{{ item.label }}</span>
-          </RouterLink>
-        </nav>
+    <div v-if="isGameRoute && !combatLocked" class="contextbar">
+      <nav class="contextbar-nav" aria-label="冒险导航">
+        <RouterLink v-for="item in adventureNav" :key="item.id" :to="item.to" class="context-link" :class="{ 'context-link-active': route.name === item.routeName }" :aria-current="route.name === item.routeName ? 'page' : undefined"><component :is="item.icon" :size="15" /><span>{{ item.label }}</span></RouterLink>
+      </nav>
+      <TopbarGoalChip v-if="game.isReady" :goal="goal" :world-id="gameWorldId" />
+    </div>
+
+    <Transition name="drawer">
+      <div v-if="mobileNavOpen && !combatLocked" class="mobile-drawer" @click.self="closeMobileNav(true)">
+        <section id="mobile-navigation" ref="drawer" class="mobile-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="navigation-title">
+          <header class="drawer-header"><div><span class="eyebrow">WORLDLOOM</span><h2 id="navigation-title">旅途导航</h2></div><button class="btn btn-ghost btn-icon" aria-label="关闭菜单" @click="closeMobileNav(true)"><X :size="21" /></button></header>
+          <template v-if="adventureNav.length"><p class="drawer-section-title">当前冒险</p><nav aria-label="移动端冒险导航"><RouterLink v-for="item in adventureNav" :key="item.id" :to="item.to" class="mobile-nav-link" :class="{ 'mobile-nav-link-active': route.name === item.routeName }"><component :is="item.icon" :size="18" /><span>{{ item.title }}</span><ChevronRight :size="15" /></RouterLink></nav></template>
+          <p class="drawer-section-title">工作空间</p><nav aria-label="移动端主导航"><RouterLink v-for="item in workspaceNav" :key="item.id" :to="item.to" class="mobile-nav-link" :class="{ 'mobile-nav-link-active': route.name === item.routeName }"><component :is="item.icon" :size="18" /><span>{{ item.title }}</span><ChevronRight :size="15" /></RouterLink></nav>
+        </section>
       </div>
-    </transition>
+    </Transition>
 
-    <main class="main">
-      <router-view v-slot="{ Component }">
-        <transition name="fade" mode="out-in">
-          <component :is="Component" />
-        </transition>
-      </router-view>
-    </main>
-
+    <main id="main-content" class="main" tabindex="-1" :aria-label="pageTitle"><router-view /></main>
     <ToastHost :toast="toast" @dismiss="dismiss" />
-
-    <footer class="statusbar" v-if="!isHome">
-      <span class="status-item"><HardDrive :size="13" /> 本地存储 {{ storageLabel }}</span>
-      <span class="status-item status-dim">Worldloom Engine v0.1.0</span>
-    </footer>
-
-    <!-- 移动端底部标签栏 -->
-    <nav class="tabbar" aria-label="底部导航">
-      <RouterLink
-        v-for="item in navItems"
-        :key="item.to"
-        :to="item.to"
-        class="tab-link"
-        active-class="tab-link-active"
-      >
-        <component :is="item.icon" :size="20" />
-        <span>{{ item.label }}</span>
-      </RouterLink>
-    </nav>
+    <footer class="statusbar"><span class="status-item"><Swords v-if="combatLocked" :size="13" /><Compass v-else :size="13" />{{ combatLocked ? '战斗结束后返回探索' : '每个选择，织就你的世界' }}</span><span class="status-item"><HardDrive :size="13" /> 本地存储 {{ storageLabel }}</span></footer>
+    <nav v-if="!combatLocked" class="tabbar" aria-label="底部导航"><RouterLink v-for="item in mobileTabs" :key="item.id" :to="item.to" class="tab-link" :class="{ 'tab-link-active': route.name === item.routeName }"><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink></nav>
   </div>
 </template>
 
 <style scoped>
-.shell {
-  min-height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-
-.topbar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  z-index: var(--z-sticky);
-  height: var(--topbar-h);
-  background: var(--bg-glass-strong);
-  backdrop-filter: blur(16px);
-  border-bottom: 1px solid var(--border-subtle);
-}
-
-.topbar-inner {
-  max-width: var(--content-max);
-  margin: 0 auto;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: var(--space-6);
-  padding: 0 var(--space-5);
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  color: var(--text-primary);
-  font-weight: 700;
-  flex-shrink: 0;
-}
-
-.brand:hover {
-  color: var(--text-primary);
-}
-
-.brand-mark {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  font-weight: 700;
-  color: var(--text-on-accent);
-  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-strong) 100%);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--glow-accent);
-}
-
-.brand-name {
-  font-size: var(--text-lg);
-  letter-spacing: 0.02em;
-}
-
-.topbar-nav {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  flex: 1;
-}
-
-.nav-link {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--text-secondary);
-  border-radius: var(--radius-md);
-  transition: all var(--transition-fast);
-}
-
-.nav-link:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
-}
-
-.nav-link-active {
-  color: var(--accent);
-  background: var(--accent-dim);
-}
-
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.mobile-only {
-  display: none;
-}
-
-.mobile-drawer {
-  position: fixed;
-  inset: var(--topbar-h) 0 0;
-  z-index: var(--z-drawer);
-  background: rgba(0, 0, 0, 0.5);
-  backdrop-filter: blur(2px);
-}
-
-.mobile-drawer-panel {
-  margin: var(--space-3);
-  padding: var(--space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-}
-
-.mobile-nav-link {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  padding: var(--space-3);
-  font-weight: 600;
-  color: var(--text-secondary);
-  border-radius: var(--radius-md);
-}
-
-.mobile-nav-link-active {
-  color: var(--accent);
-  background: var(--accent-dim);
-}
-
-.main {
-  flex: 1;
-  padding-top: var(--topbar-h);
-  padding-bottom: calc(var(--statusbar-h) + var(--space-6));
-}
-
-.statusbar {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: var(--z-sticky);
-  height: var(--statusbar-h);
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--space-5);
-  padding: 0 var(--space-5);
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  background: var(--bg-glass-strong);
-  border-top: 1px solid var(--border-subtle);
-}
-
-.status-item {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-}
-
-.status-dim {
-  opacity: 0.7;
-}
-
-.tabbar {
-  display: none;
-}
-
+.shell { min-height: 100%; display: flex; flex-direction: column; }
+.topbar { position: fixed; inset: 0 0 auto; z-index: var(--z-sticky); height: var(--topbar-h); background: var(--bg-glass-strong); backdrop-filter: blur(18px); border-bottom: 1px solid var(--border-subtle); }
+.topbar-inner { max-width: var(--content-max); margin: 0 auto; height: 100%; display: flex; align-items: center; gap: var(--space-8); padding: 0 var(--space-6); }
+.brand { display: flex; align-items: center; gap: var(--space-3); color: var(--text-primary); flex-shrink: 0; }
+.brand:hover { color: var(--text-primary); }
+.brand-mark { display: grid; place-items: center; width: 38px; height: 40px; font-family: var(--font-serif); font-size: 23px; font-weight: 700; color: var(--accent); border: 1px solid var(--border-accent); border-radius: var(--radius-sm); background: var(--accent-dim); }
+.brand-copy { display: flex; flex-direction: column; gap: 1px; }
+.brand-name { font-size: 15px; font-weight: 700; letter-spacing: .12em; }
+.brand-subtitle { font-size: 9px; font-family: var(--font-mono); letter-spacing: .18em; color: var(--text-muted); }
+.topbar-nav { display: flex; align-items: center; gap: 4px; flex: 1; }
+.nav-link { display: flex; align-items: center; gap: 7px; padding: 8px 12px; font-size: var(--text-sm); font-weight: 600; color: var(--text-secondary); border-radius: var(--radius-sm); }
+.nav-link:hover,.context-link:hover { color: var(--text-primary); background: var(--bg-hover); }
+.nav-link-active { color: var(--accent); background: var(--accent-dim); }
+.topbar-actions { margin-left: auto; display: flex; align-items: center; gap: var(--space-2); }
+.mobile-menu-button { display: none; }
+.contextbar { position: sticky; top: var(--topbar-h); z-index: calc(var(--z-sticky) - 1); margin-top: var(--topbar-h); min-height: var(--contextbar-h); padding: 0 var(--space-6); background: var(--bg-raised); border-bottom: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.contextbar-nav { display: flex; flex-wrap: wrap; gap: 2px; }
+.context-link { display: flex; align-items: center; gap: 6px; color: var(--text-secondary); font-size: var(--text-sm); padding: 10px; border-bottom: 2px solid transparent; }
+.context-link-active { color: var(--accent); border-bottom-color: var(--accent); }
+.combat-mode { display: flex; align-items: center; gap: var(--space-2); color: var(--danger); }
+.combat-mode span { padding-left: var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
+.main { flex: 1; min-width: 0; padding-top: var(--topbar-h); padding-bottom: calc(var(--statusbar-h) + var(--space-6)); }
+.shell-adventure .main { padding-top: 0; }
+.shell-combat .main { padding-top: var(--topbar-h); }
+.main:focus { outline: none; }
+.statusbar { position: fixed; inset: auto 0 0; z-index: var(--z-sticky); height: var(--statusbar-h); display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); padding: 0 var(--space-6); font-size: 11px; color: var(--text-muted); background: var(--bg-glass-strong); border-top: 1px solid var(--border-subtle); }
+.status-item { display: inline-flex; align-items: center; gap: 6px; }
+.tabbar { display: none; }
+.mobile-drawer { position: fixed; inset: 0; z-index: var(--z-drawer); background: rgba(0,0,0,.55); backdrop-filter: blur(3px); }
+.mobile-drawer-panel { position: absolute; inset: 0 0 0 auto; width: min(360px, 90vw); padding: var(--space-6); overflow-y: auto; background: var(--bg-raised); border-left: 1px solid var(--border-subtle); box-shadow: var(--shadow-pop); }
+.drawer-header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-6); }
+.drawer-header h2 { font-size: var(--text-xl); margin-top: 5px; }
+.drawer-section-title { color: var(--text-muted); font-size: var(--text-xs); margin: var(--space-6) 0 var(--space-2); }
+.mobile-nav-link { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3); color: var(--text-secondary); border-radius: var(--radius-sm); font-size: var(--text-sm); }
+.mobile-nav-link span { flex: 1; }
+.mobile-nav-link-active { color: var(--accent); background: var(--accent-dim); }
+.drawer-enter-active,.drawer-leave-active { transition: opacity var(--transition-base); }
+.drawer-enter-active .mobile-drawer-panel,.drawer-leave-active .mobile-drawer-panel { transition: transform var(--transition-base); }
+.drawer-enter-from,.drawer-leave-to { opacity: 0; }
+.drawer-enter-from .mobile-drawer-panel,.drawer-leave-to .mobile-drawer-panel { transform: translateX(100%); }
+@media (max-width: 1100px) { .topbar-inner { gap: var(--space-4); }.nav-link { padding: 8px 9px; }.contextbar :deep(.goal-chip) { display: none; } }
 @media (max-width: 860px) {
-  .topbar-nav {
-    display: none;
-  }
-
-  .mobile-only {
-    display: inline-flex;
-  }
-
-  .statusbar {
-    display: none;
-  }
-
-  .main {
-    padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + var(--space-4));
-  }
-
-  .tabbar {
-    position: fixed;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    z-index: var(--z-sticky);
-    height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-    display: flex;
-    background: var(--bg-glass-strong);
-    backdrop-filter: blur(16px);
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .tab-link {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 2px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-muted);
-    transition: color var(--transition-fast);
-  }
-
-  .tab-link-active {
-    color: var(--accent);
-  }
+  .topbar-inner { padding: 0 var(--space-4); }.topbar-nav,.contextbar,.statusbar { display: none; }.mobile-menu-button { display: inline-flex; }.brand-mark { width: 32px; height: 34px; font-size: 21px; }.brand-name { font-size: 14px; }.brand-subtitle { font-size: 8px; }.topbar-actions { gap: 2px; }.back-to-game { font-size: 11px; padding: 4px 6px; gap: 3px; }
+  .shell-adventure .main,.main { padding-top: var(--topbar-h); padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + var(--space-4)); }
+  .shell-combat .main { padding-bottom: var(--space-4); }
+  .tabbar { position: fixed; inset: auto 0 0; z-index: var(--z-sticky); min-height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); padding: 5px var(--space-2) env(safe-area-inset-bottom, 0px); display: flex; background: var(--bg-glass-strong); backdrop-filter: blur(18px); border-top: 1px solid var(--border-subtle); }
+  .tab-link { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 10px; font-weight: 600; color: var(--text-muted); border-radius: var(--radius-sm); padding: 5px 0; }.tab-link-active { color: var(--accent); background: var(--accent-dim); }
+  .combat-mode { margin-left: auto; font-size: var(--text-sm); }.combat-mode span { display: none; }
 }
+@media (max-width: 380px) { .brand-subtitle { display: none; }.brand-copy { display: none; } }
 </style>

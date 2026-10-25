@@ -31,6 +31,13 @@ const idArray: JsonSchema = { type: "array", items: { type: "string" } };
 
 export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
+    type: "PLAYER_INTENT_DECLARED",
+    description: "玩家声明尝试的行动；仅记录意图，不代表行动成功，不可由 AI 代写",
+    payloadSchema: object({ intent: { type: "string", minLength: 1, maxLength: 1000 } }, ["intent"]),
+    importance: "A",
+    defaultTier: "restricted",
+  },
+  {
     type: "PLAYER_MOVED",
     description: "角色移动",
     payloadSchema: object({ fromLocationId: idStr, toLocationId: idStr, travelMinutes: num }, ["fromLocationId", "toLocationId"]),
@@ -222,6 +229,13 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     description: "战斗结束（胜负/撤退；由引擎判定后发出，AI 不得提议）",
     payloadSchema: object({ combatId: idStr, outcome: str, round: num, survivors: idArray }, ["outcome"]),
     importance: "A",
+    defaultTier: "restricted",
+  },
+  {
+    type: "COMBAT_SESSION_UPDATED",
+    description: "引擎保存战斗回合与随机状态，刷新后继续；AI 不得提议",
+    payloadSchema: object({ session: { type: "object", additionalProperties: true }, randomState: num }, ["session", "randomState"]),
+    importance: "C",
     defaultTier: "restricted",
   },
   {

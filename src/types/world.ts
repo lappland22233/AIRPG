@@ -400,6 +400,23 @@ export interface WorldIntro {
   tutorialSteps: TutorialStep[];
 }
 
+/** 作者确认的剧情骨架；描述世界局势，不替玩家规定行为或结局。 */
+export interface StoryMilestone {
+  id: string;
+  title: string;
+  situation: string;
+  /** 可选关联真实主线任务，推进以权威任务状态为准。 */
+  questId?: EntityId;
+}
+
+export interface WorldStory {
+  premise: string;
+  centralConflict: string;
+  canon: string[];
+  milestones: StoryMilestone[];
+  divergencePolicy?: string;
+}
+
 export interface WorldDefinition {
   id: WorldId;
   name: string;
@@ -410,6 +427,8 @@ export interface WorldDefinition {
   style: WorldStyle;
   customStyle?: string;
   lore: WorldLore;
+  /** 固定事实与剧情骨架（老世界缺省时从既有任务推导）。 */
+  story?: WorldStory;
   ruleset: WorldRuleset;
   attributeDefinitions: AttributeDefinition[];
   skills: SkillDefinition[];

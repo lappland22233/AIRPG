@@ -25,6 +25,8 @@ export interface ContextCacheKeyInput {
    * 同 seq 下不同玩家行动 / 不同导演指令 / 插件补充提示词都不能复用同一份上下文。
    */
   actionType?: string;
+  /** 完整 messages 的指纹，包含行动参数/目标、历史窗口、世界草稿与输出限制。 */
+  contextHash?: string;
   directorDirective?: string;
   promptAddendum?: string;
   /** 通道（2026-10-20 拆分）：旁白与对白不能共用同一条上下文缓存 */
@@ -48,6 +50,7 @@ export function contextCacheKey(input: ContextCacheKeyInput): string {
     `m${input.memoryIndexVersion}`,
     input.promptVersion,
     `a${input.actionType ?? ""}`,
+    `x${input.contextHash ?? ""}`,
     `d${input.directorDirective ?? ""}`,
     `p${input.promptAddendum ?? ""}`,
     `n${input.narrationHash ?? ""}`,
@@ -98,7 +101,7 @@ export class ContextCacheManager {
   /** 世界/时间线维度失效 */
   invalidateWorld(worldId: string): void {
     for (const key of [...this.cache.keys()]) {
-      if (key.startsWith(`${worldId}|`)) {
+      if (key.split("|")[1] === worldId || key.startsWith(`${worldId}|`)) {
         this.cache.delete(key);
         this.invalidations += 1;
       }

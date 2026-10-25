@@ -165,7 +165,9 @@ export function checkCombatEnd(state: GameState, combat: CombatState): CombatEnd
   const events: ProposedEvent[] = [];
   const party = combat.participants.filter((p) => p.side === "party");
   const enemies = combat.participants.filter((p) => p.side === "enemy");
-  const partyAlive = party.some((p) => state.characters.get(p.characterId)?.alive);
+  // 玩家倒下后没有可下达指令的控制者，立即进入败北结算，避免队友回合无限等待。
+  const player = party.map((p) => state.characters.get(p.characterId)).find((c) => c?.kind === "player");
+  const partyAlive = (player?.alive ?? true) && party.some((p) => state.characters.get(p.characterId)?.alive);
   const enemiesAlive = enemies.some((p) => state.characters.get(p.characterId)?.alive);
   let outcome: CombatState["status"] | null = null;
   if (!partyAlive) outcome = "lost";

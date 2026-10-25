@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import {
   Swords,
   MapPin,
   Users,
   Backpack,
   ScrollText,
-  Brain,
   Footprints,
   MessageCircle,
   Moon,
@@ -35,6 +34,7 @@ import type { RecommendedAction } from "@/types/guidance";
 import { favorabilityOf, favorabilityTier, type FavorabilityTier, type FavorabilityTierDef } from "@/modules/relations/favorability";
 
 const route = useRoute();
+const router = useRouter();
 const game = useGameStore();
 /** 剧情流容器（自动滚动目标） */
 const streamRef = ref<HTMLElement | null>(null);
@@ -74,17 +74,34 @@ const { goal, recommendations } = useGoalGuidance();
 const { showError } = useToast();
 
 const restHours = ref(1);
+const actionTab = ref<"act" | "people" | "items" | "extensions">("act");
+const talkNpcId = ref("");
+const playerMessage = ref("");
+const freeformIntent = ref("");
+const intentTargetId = ref("");
 const customType = ref("");
 const customParams = ref("{}");
 
 const worldId = computed(() => route.params.worldId as string);
 
+async function keepCombatInDedicatedView(): Promise<void> {
+  if (game.inCombat && route.name !== "combat") {
+    await router.replace({ name: "combat", params: { worldId: worldId.value } });
+  }
+}
+
 onMounted(async () => {
   await game.ensureGame(worldId.value);
+  await keepCombatInDedicatedView();
 });
 
+watch(() => game.inCombat, () => void keepCombatInDedicatedView(), { flush: "post" });
+
 watch(worldId, async (id) => {
-  if (id) await game.ensureGame(id);
+  if (id) {
+    await game.ensureGame(id);
+    await keepCombatInDedicatedView();
+  }
 });
 
 const consumables = computed(() =>
@@ -93,11 +110,24 @@ const consumables = computed(() =>
     .filter((x) => x.def?.consumable),
 );
 
-async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<void> {
+async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<boolean> {
   // P2-4 防连点：结算未完成时的重复点击直接忽略（不产生第二个回合）
-  if (game.submitting) return;
+  if (game.submitting) return false;
   const result = await game.submitAction(type, parameters, targetIds);
   if (!result.ok) showError(result.error ?? "行动失败");
+  return result.ok;
+}
+
+async function sendMessage(): Promise<void> {
+  const message = playerMessage.value.trim();
+  if (!talkNpcId.value || !message) return;
+  if (await run("talk", { message }, [talkNpcId.value])) playerMessage.value = "";
+}
+
+async function submitIntent(): Promise<void> {
+  const intent = freeformIntent.value.trim();
+  if (!intent) return;
+  if (await run("attempt", { intent }, intentTargetId.value ? [intentTargetId.value] : [])) freeformIntent.value = "";
 }
 
 // ===== 协商交易 =====
@@ -169,16 +199,7 @@ async function startFight(enemyId: string): Promise<void> {
   if (game.submitting) return;
   const result = await game.startCombat([enemyId]);
   if (!result.ok) showError(result.error ?? "无法开战");
-}
-
-/** 回合制战斗行动（攻击/防御/物品/撤退） */
-async function combatAction(
-  kind: "attack" | "defend" | "item" | "flee",
-  payload: { targetId?: string; itemId?: string; skillId?: string } = {},
-): Promise<void> {
-  if (game.submitting) return;
-  const result = await game.combatAct(kind, payload);
-  if (!result.ok) showError(result.error ?? "战斗行动失败");
+  else await router.push({ name: "combat", params: { worldId: worldId.value } });
 }
 
 async function runCustom(): Promise<void> {
@@ -299,20 +320,11 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <div class="stat"><span class="hint">体力</span><strong>{{ game.player?.stamina }}/{{ game.player?.maxStamina }}</strong></div>
           <div class="stat"><span class="hint">等级</span><strong>Lv{{ game.player?.level }}</strong></div>
         </div>
-        <h3><ScrollText :size="15" /> 进行中的任务</h3>
+        <h3 :class="{ 'tut-hl': hlQuestLink }"><ScrollText :size="15" /> 进行中的任务</h3>
         <ul class="quest-list">
           <li v-for="q in game.activeQuests" :key="q.id">{{ q.title }}</li>
           <li v-if="game.activeQuests.length === 0" class="hint">暂无</li>
         </ul>
-        <nav class="quick-nav" :class="{ 'tut-hl': hlQuestLink }">
-          <RouterLink :to="`/game/${worldId}/character`" class="btn btn-sm"><Users :size="14" /> 角色</RouterLink>
-          <RouterLink :to="`/game/${worldId}/inventory`" class="btn btn-sm"><Backpack :size="14" /> 背包</RouterLink>
-          <RouterLink :to="`/game/${worldId}/quests`" class="btn btn-sm"><ScrollText :size="14" /> 任务</RouterLink>
-          <RouterLink :to="`/game/${worldId}/map`" class="btn btn-sm"><MapPin :size="14" /> 地图</RouterLink>
-          <RouterLink :to="`/game/${worldId}/relationships`" class="btn btn-sm"><Users :size="14" /> 关系</RouterLink>
-          <RouterLink :to="`/game/${worldId}/journal`" class="btn btn-sm"><ScrollText :size="14" /> 日志</RouterLink>
-          <RouterLink :to="`/game/${worldId}/memory`" class="btn btn-sm"><Brain :size="14" /> 记忆</RouterLink>
-        </nav>
       </aside>
 
       <!-- 中栏：叙事流 -->
@@ -353,6 +365,12 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       <!-- 右栏：行动 -->
       <aside class="col col-right panel" :class="{ 'tut-hl': hlActionPanel }">
         <h2><Swords :size="16" /> 行动</h2>
+        <div class="action-tabs" role="tablist" aria-label="行动分类">
+          <button class="action-tab" role="tab" :aria-selected="actionTab === 'act'" @click="actionTab = 'act'">行动</button>
+          <button class="action-tab" role="tab" :aria-selected="actionTab === 'people'" @click="actionTab = 'people'">人物</button>
+          <button class="action-tab" role="tab" :aria-selected="actionTab === 'items'" @click="actionTab = 'items'">背包</button>
+          <button class="action-tab" role="tab" :aria-selected="actionTab === 'extensions'" @click="actionTab = 'extensions'">扩展</button>
+        </div>
 
         <!-- 结局终态：行动分组整体替换为两个出口入口 -->
         <template v-if="isEndingState">
@@ -366,14 +384,15 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         </template>
 
         <template v-else>
-          <section class="action-group" :class="{ 'tut-hl': hlRecommend }">
+          <div :inert="game.submitting || game.generating" :aria-busy="game.submitting || game.generating">
+          <section v-if="actionTab === 'act'" class="action-group" :class="{ 'tut-hl': hlRecommend }">
             <h3><Compass :size="14" /> 推荐行动</h3>
             <RecommendedActions :items="displayedRecommendations" :busy="game.generating || game.submitting"
               @run="onRun" @run-step="onRunStep" />
           </section>
 
           <!-- 待确认提议（confirm 级 AI 提议事件；确认后才落地） -->
-          <section v-if="game.proposals.length > 0" class="action-group">
+          <section v-if="actionTab === 'act' && game.proposals.length > 0" class="action-group">
             <h3><AlertTriangle :size="14" /> 待确认提议</h3>
             <div v-for="p in game.proposals" :key="p.id" class="proposal-card">
               <p class="proposal-prompt">{{ p.confirmPrompt }}</p>
@@ -386,7 +405,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             <button class="btn btn-ghost btn-sm" @click="void game.rejectAllProposals()">全部拒绝</button>
           </section>
 
-          <section class="action-group">
+          <section v-if="actionTab === 'act'" class="action-group">
             <h3><Footprints :size="14" /> 移动</h3>
             <div class="chips">
               <button v-for="loc in game.reachableLocations" :key="loc.id" class="btn btn-sm" @click="run('move', { toLocationId: loc.id })">
@@ -397,7 +416,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </section>
 
         <!-- 队伍：招募队友 / 召唤随从 / 离队（招募需对方在场，召唤把队友唤到身边） -->
-        <section class="action-group">
+        <section v-if="actionTab === 'people'" class="action-group">
           <h3><Users :size="14" /> 队伍（{{ game.partyMembers.length }}）</h3>
           <ul v-if="game.partyMembers.length > 0" class="party-list">
             <li v-for="m in game.partyMembers" :key="m.id">
@@ -438,16 +457,23 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </template>
         </section>
 
-        <section class="action-group">
+        <section v-if="actionTab === 'people'" class="action-group">
           <h3><MessageCircle :size="14" /> 交谈</h3>
-          <div class="chips">
-            <button v-for="npc in game.npcsHere" :key="npc.id" class="btn btn-sm" @click="run('talk', {}, [npc.id])">{{ npc.name }}</button>
-            <span v-if="game.npcsHere.length === 0" class="hint">此地无人</span>
-          </div>
+          <template v-if="game.npcsHere.length">
+            <label class="field-label" for="talk-npc">和谁说</label>
+            <select id="talk-npc" v-model="talkNpcId" class="select">
+              <option value="">选择在场人物</option>
+              <option v-for="npc in game.npcsHere" :key="npc.id" :value="npc.id">{{ npc.name }}</option>
+            </select>
+            <label class="field-label" for="player-message">你想怎么说</label>
+            <textarea id="player-message" v-model="playerMessage" class="textarea" rows="3" maxlength="500" placeholder="用自己的话表达。NPC 会根据关系、性格和谈话内容回应。" @keydown.ctrl.enter.prevent="sendMessage" />
+            <div class="chips"><button class="btn btn-primary btn-sm" :disabled="!talkNpcId || !playerMessage.trim() || game.submitting" @click="sendMessage">发送</button><span class="hint">Ctrl + Enter 发送</span></div>
+          </template>
+          <p v-else class="hint">此地暂时无人。你可以探索其他地点，也可以用自由行动描述想做的事。</p>
         </section>
 
         <!-- 协商交易：提出想要的物品 + 愿意付出的金币/物品/劳动，由 AI 扮演 NPC 谈条件 -->
-        <section class="action-group">
+        <section v-if="actionTab === 'people'" class="action-group">
           <h3><Coins :size="14" /> 协商交易</h3>
           <template v-if="tradeDeal">
             <p class="hint">「{{ tradeDeal.line }}」</p>
@@ -499,76 +525,22 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         </section>
 
         <!-- 战斗：回合制（按速度轮流行动，玩家行动后队友与敌人自动结算） -->
-        <section class="action-group combat-panel">
+        <section v-if="actionTab === 'act'" class="action-group combat-panel">
           <h3><Crosshair :size="14" /> 战斗</h3>
-
-          <template v-if="game.inCombat && game.combat">
-            <p class="hint">
-              第 {{ game.combat.round }} 回合 · 当前行动：<strong>{{ game.combatActor?.name ?? "—" }}</strong>
-              <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
-            </p>
-            <ol class="turn-order">
-              <li
-                v-for="row in game.combatOrder"
-                :key="row.id"
-                :class="{ current: row.current, down: row.dead }"
-              >
-                <span class="turn-side">{{ row.side === "party" ? "我方" : "敌方" }}</span>
-                <span class="turn-name">{{ row.name }}</span>
-                <span class="hint">HP {{ row.hp }}/{{ row.maxHp }}</span>
-                <span v-if="row.guarding" class="chip chip-info">防御</span>
-                <span v-if="row.dead" class="chip chip-danger">倒下</span>
-              </li>
-            </ol>
-
-            <div class="chips">
-              <button
-                v-for="enemy in game.combatEnemies"
-                :key="enemy.id"
-                class="btn btn-sm"
-                :disabled="game.submitting"
-                @click="combatAction('attack', { targetId: enemy.id })"
-              >
-                <Crosshair :size="13" /> 攻击 {{ enemy.name }}
-              </button>
-              <span v-if="game.combatEnemies.length === 0" class="hint">敌人已全部倒下</span>
-            </div>
-            <div class="chips">
-              <button class="btn btn-sm" :disabled="game.submitting" @click="combatAction('defend')">防御</button>
-              <button
-                v-for="c in consumables"
-                :key="`combat-${c.slot.itemId}`"
-                class="btn btn-sm"
-                :disabled="game.submitting"
-                @click="combatAction('item', { itemId: c.slot.itemId })"
-              >
-                用 {{ c.def?.name }}
-              </button>
-              <button class="btn btn-ghost btn-sm" :disabled="game.submitting" @click="combatAction('flee')">撤退</button>
-            </div>
-            <p class="hint">
-              防御＝在下一次行动前受到的伤害减半；使用物品与撤退都消耗本回合。行动后队友与敌人自动结算，直到重新轮到你。
-            </p>
-          </template>
-
-          <template v-else>
-            <div class="chips">
-              <button
-                v-for="npc in game.npcsHere"
-                :key="npc.id"
-                class="btn btn-sm"
-                :disabled="game.submitting"
-                @click="startFight(npc.id)"
-              >
-                与 {{ npc.name }} 开战
-              </button>
-              <span v-if="game.npcsHere.length === 0" class="hint">此地无人可战</span>
-            </div>
-            <p class="hint">开战后进入回合制：按速度决定行动顺序，同地点的队友会自动参战。</p>
-          </template>
+          <div class="chips">
+            <button
+              v-for="npc in game.npcsHere.filter((c) => !game.partyMembers.some((m) => m.id === c.id))"
+              :key="npc.id"
+              class="btn btn-sm"
+              :disabled="game.submitting"
+              @click="startFight(npc.id)"
+            >与 {{ npc.name }} 开战</button>
+            <span v-if="game.npcsHere.filter((c) => !game.partyMembers.some((m) => m.id === c.id)).length === 0" class="hint">此地没有可交战的对手</span>
+          </div>
+          <p class="hint">进入独立战斗页面后才能下达战术指令；探索行动会在战斗结束后恢复。</p>
         </section>
 
-        <section class="action-group">
+        <section v-if="actionTab === 'act'" class="action-group">
           <h3><Moon :size="14" /> 休息</h3>
           <div class="inline">
             <input v-model.number="restHours" class="input" type="number" min="1" max="24" />
@@ -576,14 +548,14 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
-        <section v-if="game.availableQuests.length > 0" class="action-group">
+        <section v-if="actionTab === 'act' && game.availableQuests.length > 0" class="action-group">
           <h3><ScrollText :size="14" /> 接受任务</h3>
           <div class="chips">
             <button v-for="q in game.availableQuests" :key="q.id" class="btn btn-sm" @click="run('accept_quest', { questId: q.id })">{{ q.title }}</button>
           </div>
         </section>
 
-        <section class="action-group">
+        <section v-if="actionTab === 'act'" class="action-group">
           <h3><Search :size="14" /> 调查</h3>
           <div class="chips">
             <template v-for="q in game.activeQuests" :key="q.id">
@@ -599,7 +571,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
-        <section v-if="consumables.length > 0" class="action-group">
+        <section v-if="actionTab === 'items' && consumables.length > 0" class="action-group">
           <h3><Backpack :size="14" /> 使用物品</h3>
           <div class="chips">
             <button v-for="c in consumables" :key="c.slot.itemId" class="btn btn-sm" @click="run('use_item', { itemId: c.slot.itemId, quantity: 1 })">
@@ -608,12 +580,24 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
-        <section class="action-group">
+        <section v-if="actionTab === 'act'" class="action-group">
+          <h3><Sparkles :size="14" /> 自由行动</h3>
+          <p class="hint">直接写下你打算做什么。世界会回应你的行动，规则引擎负责核实实际变化。</p>
+          <select v-if="game.npcsHere.length" v-model="intentTargetId" class="select" aria-label="自由行动目标（可选）">
+            <option value="">不指定人物</option>
+            <option v-for="npc in game.npcsHere" :key="`intent-${npc.id}`" :value="npc.id">{{ npc.name }}</option>
+          </select>
+          <textarea v-model="freeformIntent" class="textarea" rows="3" maxlength="1000" placeholder="例如：我先不接委托，去酒馆找人打听昨晚的船。" @keydown.ctrl.enter.prevent="submitIntent" />
+          <button class="btn btn-primary btn-sm" :disabled="!freeformIntent.trim() || game.submitting" @click="submitIntent">尝试行动</button>
+        </section>
+
+        <section v-if="actionTab === 'extensions'" class="action-group">
           <h3><Terminal :size="14" /> 自定义行动（插件）</h3>
           <input v-model="customType" class="input" placeholder="行动类型，如 brew_elixir" />
           <textarea v-model="customParams" class="textarea" rows="2" placeholder='{"potency": 2}' />
           <button class="btn btn-sm" @click="runCustom">执行</button>
         </section>
+          </div>
         </template>
 
         <p v-if="game.lastError" class="error-text"><AlertTriangle :size="13" /> {{ game.lastError }}</p>
@@ -645,49 +629,47 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   width: 74px;
 }
 
-.usage-wrap {
-  grid-column: 1 / -1;
+.action-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  margin: 0 0 var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
 }
 
-/* 回合制战斗：行动顺序 */
-.turn-order {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
+.action-tab {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  padding: 7px 4px;
+  cursor: pointer;
+}
+
+.action-tab[aria-selected="true"] {
+  color: var(--text-primary);
+  background: var(--bg-glass);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 22%);
+}
+
+.field-label {
+  display: block;
+  margin: 0 0 var(--space-1);
+  color: var(--text-secondary);
   font-size: var(--text-sm);
 }
 
-.turn-order li {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: 2px 6px;
-  border-radius: 6px;
-  color: var(--text-secondary);
+.action-group > .select,
+.action-group > .textarea {
+  width: 100%;
+  margin-bottom: var(--space-2);
 }
 
-.turn-order li.current {
-  background: var(--surface-2, rgba(255, 255, 255, 0.06));
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.turn-order li.down {
-  opacity: 0.45;
-  text-decoration: line-through;
-}
-
-.turn-side {
-  font-size: var(--text-xs);
-  color: var(--text-muted);
-  min-width: 2.2em;
-}
-
-.turn-name {
-  min-width: 4em;
+.usage-wrap {
+  grid-column: 1 / -1;
 }
 
 /* 队伍列表 */
@@ -761,13 +743,6 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   padding-left: var(--space-4);
   font-size: var(--text-sm);
   color: var(--text-secondary);
-}
-
-.quick-nav {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--space-2);
-  margin-top: var(--space-4);
 }
 
 .col-center {

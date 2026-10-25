@@ -44,7 +44,7 @@ export function buildNeonAbyssWorld(): WorldDefinition {
     id: uuid(),
     name: "霓虹深渊",
     description:
-      "第 7 区的霓虹永远亮着，因为没人记得关。地面之上属于寰宇企业，地面之下属于自由联线，而一段来源不明的信号正从深渊般的下层管道里持续广播。",
+      "第 7 区的霓虹永远亮着，因为没人记得关。寰宇企业控制地面设施，自由联线经营地下网络，普通居民则在租金、义体债务和日常工作之间求生。一段从封锁管道传出的信号正在扰乱城市系统，但它不是等着玩家完成的唯一任务：这里也有谋生、探索、交易、交涉、改造义体和选择立场的空间。",
     era: "联合历 2187 年",
     geography: "巨型立体都市第 7 区：地面上层市场与企业塔，下层为维护管道与黑市",
     socialStructure: "企业公民制与地下自由民的二元对立，信用点即权力",
@@ -58,6 +58,24 @@ export function buildNeonAbyssWorld(): WorldDefinition {
       naturalLaws: ["义体需要冷却，过度改造会侵蚀'人格完整性'", "信号可被劫持，也可被聆听"],
       techLevel: "近未来：义体、脑机接口、无人机物流",
       supernaturalRules: ["无魔法；'深渊信号'表现出近似智能的行为，来源不明"],
+    },
+    story: {
+      premise: "第 7 区是一座会继续运转的垂直城市：居民要交租、修义体、找工作，企业与自由联线争夺基础设施，而旧管道中的异常广播只是其中一条长期展开的线索。玩家的身份、目标和立场没有预设。",
+      centralConflict: "当城市的照明、医疗和身份系统都由少数势力控制时，谁有权决定信息公开到什么程度、谁来承担失控信号的代价？寰宇企业、自由联线、市场居民和信号本身都可能给出不同答案。",
+      canon: [
+        "第 7 区的地面服务由寰宇企业运营，地下市场与自治网络有自己的规矩；两方都不是铁板一块。",
+        "下层管道已封锁十年，三周前开始出现的信号会影响设备，但目前没有任何人能证明它的来源或意图。",
+        "义体改造需要维护，故障、债务和身份记录会带来现实代价；不存在突然出现的魔法或无代价升级。",
+        "玩家是否调查信号、加入势力、接取委托或只经营自己的生活，都由玩家决定。",
+      ],
+      milestones: [
+        { id: "na-broadcast", title: "广播扩散", situation: "市场终端偶尔收到同一段短讯，企业称是设备故障，自由联线则在收集录音；两种说法都需要证据。", questId: questMain },
+        { id: "na-district-pressure", title: "街区的生计", situation: "租金、诊所欠款和执法无人机持续影响居民。谁提供工作、保护或补给，会改变街区对各方的信任。" },
+        { id: "na-fragile-deals", title: "脆弱的交易", situation: "企业安保、自由联线和市场商户都需要情报，也都可能提出有条件的合作；承诺、背叛与利益应由实际行动造成。" },
+        { id: "na-belowground", title: "封锁线以下", situation: "管道入口、供电节点和废弃维护站提供调查、拾荒与高风险委托的机会。信号的真相只在玩家采取行动并找到证据后逐渐显露。" },
+        { id: "na-after-broadcast", title: "信号之后", situation: "无论信号最终被利用、公开、隔离还是被忽略，第 7 区仍有长期运行的市场、居民关系、势力冲突与新工作。" },
+      ],
+      divergencePolicy: "市场纠纷与深渊信号是可选入口，不是强制的新手路线。玩家可以做黑客、佣兵、商人、调查者、势力中间人，或暂时不接任务；根据玩家已做的事推进街区和势力的因果反应，不用新任务、强制事件或巧合把玩家拉回主线。信号谜底揭开后继续演绎后果与城市日常，不把世界当成通关即结束的关卡。",
     },
     ruleset: {
       ...createDefaultRuleset(),
@@ -182,7 +200,7 @@ export function buildNeonAbyssWorld(): WorldDefinition {
     intro: {
       openingTitle: "霓虹深渊 · 永夜上行",
       openingNarration:
-        "第 7 区的霓虹永远亮着，因为没人记得关。三周前，一段无法溯源的信号钻进了所有频段，寰宇企业称之为恐怖广播，自由联线称之为神谕，而你的脑机接口从昨晚开始发烫。你的信用点余额只剩两位数，悬赏栏上却挂着一条新活儿——霓虹市场雨棚下的摊主·阿岚，正被执法无人机逼得走投无路。雨点敲着市场的铁皮棚，先去那里站一会儿吧：在第 7 区，情报从来都是站着听来的。",
+        "第 7 区的霓虹永远亮着，因为没人记得关。三周前，一段无法溯源的信号钻进所有频段；有人说自己的义体因此失灵，也有人靠倒卖录音赚了第一笔钱。市场摊主阿岚正被执法无人机盯上，联络人零在找肯跑腿的人，黑诊所则贴出一张缺人护送的药品清单。你也可以先找住处、修理设备，或者沿着那段广播自己查起。悬赏栏上的活儿只是城市给出的机会，接不接由你决定。",
       tutorialSteps: [
         {
           id: "na-accept-quest",
@@ -246,7 +264,14 @@ export function buildNeonAbyssWorld(): WorldDefinition {
         endingInfluences: ["ending-ascend"],
       },
     ],
-    narrativeConfig: { ...createDefaultNarrativeConfig(), descriptionLength: "medium", conflictIntensity: "high" },
+    narrativeConfig: {
+      ...createDefaultNarrativeConfig(),
+      descriptionLength: "medium",
+      conflictIntensity: "high",
+      explorationFreedom: 0.9,
+      npcProactivity: 0.75,
+      freshness: 0.75,
+    },
     memoryConfig: createDefaultMemoryConfig(),
     createdAt: now,
     updatedAt: now,
@@ -258,6 +283,6 @@ export const neonAbyssTemplate: WorldTemplate = {
   id: "builtin.neon-abyss",
   name: "霓虹深渊",
   style: "sci_fi",
-  summary: "科幻 · 赛博朋克：企业塔与下层管道之间，一段来源不明的信号正在低语。",
+  summary: "科幻 · 赛博朋克开放世界：在企业、自由联线和街区居民的利益之间谋生、探索与选择；深渊信号是一条可追查的长期谜团。",
   build: buildNeonAbyssWorld,
 };

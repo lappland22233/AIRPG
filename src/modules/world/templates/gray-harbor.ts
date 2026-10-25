@@ -47,7 +47,7 @@ export function buildGrayHarborWorld(): WorldDefinition {
     id: uuid(),
     name: "灰鸦港的迷雾",
     description:
-      "北方海岸的港口小镇灰鸦港已连续三个月被海雾笼罩。渔船接连失踪，潮汐教团在灯塔下举行无人敢靠近的仪式，而商会的账本里藏着与雾有关的名字。",
+      "北方海岸的港口小镇灰鸦港已连续三个月被海雾笼罩。渔船接连失踪，潮汐教团在旧灯塔下举行仪式，商会则试图维持贸易与粮食供应。镇民仍要工作、治病、谈判和生活；调查失踪者只是一个入口，玩家也可以做水手、学者、商人、向导，或自行决定何时离开港口。",
     era: "迷雾历 412 年",
     geography: "北方悬崖海岸，港口背靠雾霭森林，退潮时露出沉船湾",
     socialStructure: "商会共治，潮汐教团掌握海事信仰，外来者受到猜忌",
@@ -61,6 +61,24 @@ export function buildGrayHarborWorld(): WorldDefinition {
       naturalLaws: ["魔法随潮汐涨落而增强或衰弱", "真名具有约束力"],
       techLevel: "中世纪早期",
       supernaturalRules: ["雾中不可点名，否则'它'会循声而来", "灯塔火光可驱散雾中形体"],
+    },
+    story: {
+      premise: "灰鸦港是一座被雾困住、却没有停止生活的港镇。商会要维持补给和航线，潮汐教团面对信仰分裂，渔民在失踪和生计之间挣扎；雾母与旧灯塔的传说只是一场更大局势的入口。",
+      centralConflict: "灰鸦港能否继续生存，取决于居民怎样处理贸易、信仰、失踪者与雾中的力量。商会希望控制风险和信息，潮汐教团内部对雾有不同解释，镇民则首先关心明天能否出海、买到药、找回亲人。",
+      canon: [
+        "海雾已持续三个月，海上航行危险但并非绝对不可能；每次出海都需要准备并承担风险。",
+        "真名与潮汐有关的法则确实存在，但具体边界尚不完全清楚；角色不能凭传闻掌握全部真相。",
+        "灯塔火光可以驱散附近的雾中形体，却无法自动解决贸易、信仰和失踪造成的所有问题。",
+        "潮汐教团和商会内部都有不同利益，玩家的出身、盟友与调查目标均未预设。",
+      ],
+      milestones: [
+        { id: "gh-empty-berths", title: "空荡的泊位", situation: "老盐仍守着女儿失踪前的泊位；现场线索、其他渔民的证词和他的选择都可能改变调查方向。", questId: questMain },
+        { id: "gh-short-supplies", title: "渐紧的补给", situation: "航线受阻让药品、木料和食物越来越贵，商会会寻找护送者，居民也会为有限的补给争论。" },
+        { id: "gh-tide-divisions", title: "教团的分歧", situation: "教团成员对灯塔、献名和雾母的理解并不一致；玩家可能谈判、帮忙、质疑，也可能选择绕开他们。" },
+        { id: "gh-low-tide", title: "退潮露出的旧物", situation: "退潮时沉船湾开放，残骸既能提供海图、物资和历史证据，也可能引来雾中危险。时间与准备会影响探索条件。" },
+        { id: "gh-after-the-mist", title: "雾后的港口", situation: "即使失踪案有了答案，港口仍要面对幸存者、航线、教团与商会的后续选择；不要把真相揭晓当作强制结局。" },
+      ],
+      divergencePolicy: "失踪者与灯塔是可选的故事入口，不是教程顺序或玩家必须承担的使命。允许玩家调查、谋生、加入一方、与双方周旋、探索森林和沉船湾，或尝试出港；让雾、潮汐、补给与人物关系根据玩家行动产生可信后果。玩家拒绝主线时继续响应其自选目标；主线真相揭开后继续演绎港镇重建或新的日常，不强行结束冒险。",
     },
     ruleset: {
       ...createDefaultRuleset(),
@@ -189,7 +207,7 @@ export function buildGrayHarborWorld(): WorldDefinition {
     intro: {
       openingTitle: "灰鸦港 · 雾起时",
       openingNarration:
-        "海雾在你踏上栈桥的那一刻合拢，把身后的船影吞得干干净净。灰鸦港已被这场雾困了三个月：渔船一艘接一艘地消失在近海，潮汐教团在熄灭多年的旧灯塔下彻夜低语，而商会的账本里，据说记着雾叫走的每一个名字。你兜里只剩几张潮乎乎的钞票和一封没人肯收的引荐信——码头上，那个晒了四十年网的老渔夫还守着空泊位，等他再也等不回来的女儿。顺着湿滑的石阶往下走吧，港口码头的灯火还在雾里亮着，那是你在灰鸦港的第一站。",
+        "海雾在你踏上栈桥的那一刻合拢，把身后的船影吞得只剩一盏暗灯。灰鸦港已被这场雾困了三个月：老盐守着女儿失踪前的空泊位，商会账房霍恩正为一批迟迟未到的药品发愁，旧灯塔附近则有人在夜里看见火光。你可以先找老盐问问海上的事，去商会接一份护送差事，打听教团的说法，也可以先安顿下来。雾带来了危险，也改变了这里的生意和关系；你要查什么、帮谁、是否留下，都由你决定。",
       tutorialSteps: [
         {
           id: "gh-accept-quest",
@@ -262,7 +280,12 @@ export function buildGrayHarborWorld(): WorldDefinition {
         endingInfluences: ["ending-sail"],
       },
     ],
-    narrativeConfig: createDefaultNarrativeConfig(),
+    narrativeConfig: {
+      ...createDefaultNarrativeConfig(),
+      explorationFreedom: 0.9,
+      npcProactivity: 0.75,
+      freshness: 0.75,
+    },
     memoryConfig: createDefaultMemoryConfig(),
     createdAt: now,
     updatedAt: now,
@@ -274,6 +297,6 @@ export const grayHarborTemplate: WorldTemplate = {
   id: "builtin.gray-harbor",
   name: "灰鸦港的迷雾",
   style: "fantasy",
-  summary: "奇幻 · 港口悬疑：连续三个月不散的海雾、失踪的渔民与灯塔下的秘教。",
+  summary: "奇幻开放世界：在迷雾、潮汐、贸易与信仰交错的港镇生活、调查或远行；失踪案与灯塔只是可选的长期故事入口。",
   build: buildGrayHarborWorld,
 };

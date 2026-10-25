@@ -3,7 +3,7 @@
  *
  * 故意不进 GameState / 不进存档：教程是「教玩家用界面」的一次性引导，
  * 不应参与事件溯源、回档与存档导入导出。持久化到 localStorage，
- * 键名约定 `lappland:tutorial:<worldId>`（与 settings 的 `lappland:theme` 同风格）。
+ * 键名约定 `worldloom:tutorial:<worldId>`（与 settings 的 `worldloom:theme` 同风格）。
  */
 
 import { defineStore } from "pinia";
@@ -24,7 +24,7 @@ export interface TutorialProgress {
   updatedAt: number;
 }
 
-const STORAGE_PREFIX = "lappland:tutorial:";
+const STORAGE_PREFIX = "worldloom:tutorial:";
 
 function storageKey(worldId: string): string {
   return STORAGE_PREFIX + worldId;

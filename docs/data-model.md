@@ -916,7 +916,7 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 
 ## 10. IndexedDB Schema（20 仓库）
 
-数据库名 `lappland`，版本常量在 `db/schema.ts`。升级只允许向前迁移（migration-manager）。
+数据库名 `worldloom`，版本常量在 `db/schema.ts`。升级只允许向前迁移（migration-manager）。
 
 | store | keyPath | 索引 | 说明 |
 | --- | --- | --- | --- |

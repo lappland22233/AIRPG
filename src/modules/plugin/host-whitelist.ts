@@ -6,7 +6,7 @@
  * 白名单是本地偏好（localStorage），不进存档、不参与回滚。
  */
 
-const STORAGE_KEY = "lappland:plugin-hosts";
+const STORAGE_KEY = "worldloom:plugin-hosts";
 
 /** 域名/主机格式：字母数字与点横线，至少一个点（禁止端口、协议、路径） */
 const HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;

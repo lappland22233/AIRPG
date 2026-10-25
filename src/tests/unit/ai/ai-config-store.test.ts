@@ -32,8 +32,8 @@ describe("ai-config store", () => {
     expect(saved.apiKey).toBe("sk-local-key-abcdef");
     expect(store.effectiveKey(saved)).toBe("sk-local-key-abcdef");
     // 双写已消除：localStorage 不再有任何密钥副本
-    expect(localStorage.getItem(`lappland:ai-key:${draft.id}`)).toBeNull();
-    expect(Object.keys(localStorage).filter((k) => k.startsWith("lappland:ai-key:"))).toHaveLength(0);
+    expect(localStorage.getItem(`worldloom:ai-key:${draft.id}`)).toBeNull();
+    expect(Object.keys(localStorage).filter((k) => k.startsWith("worldloom:ai-key:"))).toHaveLength(0);
 
     await store.deleteConfig(draft.id);
     const { aiConfigsRepository } = await import("@/db/repositories/ai-configs-repository");
@@ -42,12 +42,12 @@ describe("ai-config store", () => {
 
   it("P1-7 遗留明文键清理：clearLegacyLocalKeys 清空旧前缀", async () => {
     const { clearLegacyLocalKeys } = await import("@/modules/ai/secure-config");
-    localStorage.setItem("lappland:ai-key:legacy-1", "sk-legacy-plain");
-    localStorage.setItem("lappland:tutorial:w1", "{}");
+    localStorage.setItem("worldloom:ai-key:legacy-1", "sk-legacy-plain");
+    localStorage.setItem("worldloom:tutorial:w1", "{}");
     expect(clearLegacyLocalKeys()).toBe(1);
-    expect(localStorage.getItem("lappland:ai-key:legacy-1")).toBeNull();
+    expect(localStorage.getItem("worldloom:ai-key:legacy-1")).toBeNull();
     // 非密钥键不受影响
-    expect(localStorage.getItem("lappland:tutorial:w1")).toBe("{}");
+    expect(localStorage.getItem("worldloom:tutorial:w1")).toBe("{}");
   });
 
   it("连接测试：未设置密钥时明确失败", async () => {

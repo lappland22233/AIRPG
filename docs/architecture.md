@@ -147,7 +147,7 @@ AIService
 - `modules/guidance/` 是**纯推导层**：无副作用、不写状态、不入存档。输入是权威状态的只读快照，输出是 UI 派生类型（`GuidanceGoal` / `RecommendedAction`，见 data-model.md「引导派生类型」）。
   - `goal-guidance.ts`：`deriveCurrentGoal`（当前目标，含 ending/wrap_up/explore 兜底，永不返回「无内容」）、`questStageObjectives`（**回查 `QuestDefinition.stages[stage]` 对齐扁平 objectives 表**）、`sortQuestsForDisplay`（主线 > 周任务 > 支线 > 隐藏）、`matchTutorialCompletion`（事件 → 教程步骤完成判定）。
   - `action-suggester.ts`：`suggestActions`（把抽象目标翻译成可点的 `(actionType, parameters, targetIds)`，含两段式前置路径 `steps`）、`pathToward`（BFS 最短路径）。**纯本地推导，离线可用**；目标不在本区时给「先到 Y」的分段引导。兜底链保证按钮区永不空白。
-- **新手教程**属本地偏好（`app/stores/tutorial.ts`，localStorage `lappland:tutorial:<worldId>`），**不进 GameState、不参与事件溯源**：教程是「教玩家用界面」的一次性引导，不该被回档或随存档导出。老存档（`turnCount > 0`）自动视为已跳过，不打扰。
+- **新手教程**属本地偏好（`app/stores/tutorial.ts`，localStorage `worldloom:tutorial:<worldId>`），**不进 GameState、不参与事件溯源**：教程是「教玩家用界面」的一次性引导，不该被回档或随存档导出。老存档（`turnCount > 0`）自动视为已跳过，不打扰。
 - **开场旁白**（`WorldDefinition.intro.openingNarration`）在新游戏时作为 `seq: 0` 的 `NarrativeEntry` 注入叙事流（叙事条目本就不属于权威状态，走 narrativeHistoryRepository）。
 - **AI 建议选项**（`AIStoryResponse.suggestedChoices`）经 `suggestionToAction` 归一化后挂在 `NarrativeEntry.suggestedChoices`，与本地推荐合并去重（AI 项置顶）；离线时只剩本地推荐。
 - 终态兜底：教程完成/跳过、任务全完成（`explore`「自由探索」）、结局触发（`ending` + 存档入口）三种情况下第一屏都有内容，不会退回空白。

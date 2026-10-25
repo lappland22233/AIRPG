@@ -4,15 +4,18 @@
  * 存储位置只有两处（P1-7）：
  * - **会话内存**（默认；刷新即失效）；
  * - **IndexedDB 中的 AI 配置记录**（用户显式选择「本地保存」时写入 `AiConfig.apiKey`）——
- *   localStorage 路径已移除，历史遗留的 `lappland:ai-key:*` 明文键会被一次性清理。
+ *   localStorage 路径已移除，历史遗留的 `worldloom:ai-key:*` 明文键会被一次性清理。
  *
  * 导出存档、日志、错误信息一律不含完整密钥。
  */
 
 import type { AiConfig } from "@/types/ai";
 
-/** 旧版本双写时使用的 localStorage 前缀（仅用于清理遗留数据） */
-const LEGACY_KEY_PREFIX = "lappland:ai-key:";
+/**
+ * 旧版本双写时使用的 localStorage 前缀（仅用于清理遗留数据）。
+ * 首个为当前命名，其后为更名前的历史前缀——旧明文密钥同样必须被清除。
+ */
+const LEGACY_KEY_PREFIXES = ["worldloom:ai-key:", "lappland:ai-key:"];
 
 /** 会话内存密钥表（刷新即失效） */
 const memoryKeys = new Map<string, string>();
@@ -38,7 +41,7 @@ export function clearLegacyLocalKeys(): number {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (key?.startsWith(LEGACY_KEY_PREFIX)) keys.push(key);
+      if (key && LEGACY_KEY_PREFIXES.some((p) => key.startsWith(p))) keys.push(key);
     }
     for (const key of keys) localStorage.removeItem(key);
     return keys.length;
@@ -51,7 +54,7 @@ export function clearLegacyLocalKeys(): number {
 export function clearKeyEverywhere(configId: string): void {
   memoryKeys.delete(configId);
   try {
-    localStorage.removeItem(LEGACY_KEY_PREFIX + configId);
+    for (const prefix of LEGACY_KEY_PREFIXES) localStorage.removeItem(prefix + configId);
   } catch {
     /* localStorage 不可用时忽略 */
   }

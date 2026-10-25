@@ -3,7 +3,7 @@ import { ref, watch } from "vue";
 
 export type ThemeName = "dark" | "light";
 
-const STORAGE_KEY = "lappland:theme";
+const STORAGE_KEY = "worldloom:theme";
 
 function readStoredTheme(): ThemeName {
   try {

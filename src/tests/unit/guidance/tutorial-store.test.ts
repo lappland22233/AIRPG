@@ -172,7 +172,7 @@ describe("教程进度 store", () => {
   });
 
   it("localStorage 内容损坏时降级为「无记录」而不抛错", () => {
-    localStorage.setItem("lappland:tutorial:w10", "{ 不是合法 JSON");
+    localStorage.setItem("worldloom:tutorial:w10", "{ 不是合法 JSON");
     const store = useTutorialStore();
     expect(() => store.load("w10", STEPS, 0)).not.toThrow();
     expect(store.currentStepId).toBe("s-accept");
@@ -185,7 +185,7 @@ describe("教程进度 store", () => {
     store.onCommitted("w11", [event("QUEST_ACCEPTED")], [], STEPS);
     store.reset("w11");
     expect(store.progress).toBeNull();
-    expect(localStorage.getItem("lappland:tutorial:w11")).toBeNull();
+    expect(localStorage.getItem("worldloom:tutorial:w11")).toBeNull();
   });
 
   it("objectiveCompleted 步骤按任务状态判定", () => {

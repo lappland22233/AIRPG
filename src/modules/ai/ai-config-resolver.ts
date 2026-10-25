@@ -11,15 +11,41 @@ import type { AiConfig } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
 
+const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
+const AI_TASKS = ["narration", "dialogue", "memory"] as const;
+
 /**
  * 旧配置兼容：`narrativeMode` 是 2026-10-20 新增字段，缺失时按 `split` 处理。
  * 任何从仓库读出的配置都应先过这里，避免把 `undefined` 当成第三种模式。
  */
 export function normalizeAiConfig(config: AiConfig): AiConfig {
+  const taskReasoningEffort = Object.fromEntries(
+    AI_TASKS.flatMap((task) => {
+      const value = config.taskReasoningEffort?.[task];
+      return value === "provider-default" || REASONING_EFFORTS.has(value ?? "") ? [[task, value]] : [];
+    }),
+  ) as AiConfig["taskReasoningEffort"];
   return {
     ...config,
     narrativeMode: config.narrativeMode === "combined" ? "combined" : "split",
+    reasoningEffort: REASONING_EFFORTS.has(config.reasoningEffort ?? "") ? config.reasoningEffort : undefined,
+    taskReasoningEffort,
+    memoryAutoManagement: config.memoryAutoManagement === true,
   };
+}
+
+export function reasoningEffortForTask(config: AiConfig, task?: "narration" | "dialogue" | "memory"): AiConfig["reasoningEffort"] {
+  if (!task) return config.reasoningEffort;
+  const override = config.taskReasoningEffort?.[task];
+  if (override === "provider-default") return undefined;
+  return override ?? config.reasoningEffort;
+}
+
+/** 单次综合生成同时覆盖旁白和对白，选用两项中较高的有效强度。 */
+export function reasoningEffortForCombined(config: AiConfig): AiConfig["reasoningEffort"] {
+  const efforts = [reasoningEffortForTask(config, "narration"), reasoningEffortForTask(config, "dialogue")];
+  const rank: Record<NonNullable<AiConfig["reasoningEffort"]>, number> = { low: 1, medium: 2, high: 3 };
+  return efforts.filter((value): value is NonNullable<typeof value> => !!value).sort((a, b) => rank[b] - rank[a])[0];
 }
 
 /** 按优先级取配置：世界专属（最新的优先）→ 全局 → 任意；无配置返回 null */

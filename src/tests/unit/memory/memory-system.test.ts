@@ -4,7 +4,7 @@ import { MemoryIndex } from "@/modules/memory/memory-index";
 import { retrieve } from "@/modules/memory/retrieval-engine";
 import { summarizeEvents, verifySummary } from "@/modules/memory/summarizer";
 import { checkConflicts } from "@/modules/memory/conflict-checker";
-import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
+import { runIntegrityCheck, checkMemorySourceIntegrity } from "@/modules/memory/consistency-checker";
 import { InvertedIndex } from "@/modules/memory/inverted-index";
 import { assembleContext, estimateTokens } from "@/modules/ai/context-builder";
 import { generateSyntheticHistory } from "@/tests/fixtures/synthetic-history";
@@ -311,5 +311,20 @@ describe("一致性检查", () => {
   it("合成历史事件链完整", () => {
     const problems = runIntegrityCheck({} as GameState, history.events).problems.filter((p) => p.code === "seq_gap" || p.code === "duplicate_event");
     expect(problems).toEqual([]);
+  });
+});
+
+describe("记忆来源完整性", () => {
+  it("报告不存在和重复的来源事件，但保留可验证引用", () => {
+    const memory = toMemory(extractMemoriesFromEvents([
+      { id: "e1", timelineId: "main", turnId: "t", seq: 1, type: "PROMISE_MADE", targetIds: [], payload: { promiseId: "p1", description: "护送商队" }, occurredAt: 0, sourceActionId: "a", rulesetVersion: 1, importance: "S" },
+    ]))[0];
+    const problems = checkMemorySourceIntegrity([
+      { ...memory, sourceEventIds: ["e1", "missing", "e1"] },
+      { ...memory, id: "mem-empty", sourceEventIds: [] },
+    ], [
+      { id: "e1", timelineId: "main", turnId: "t", seq: 1, type: "PROMISE_MADE", targetIds: [], payload: { promiseId: "p1" }, occurredAt: 0, sourceActionId: "a", rulesetVersion: 1, importance: "S" },
+    ]);
+    expect(problems.map((problem) => problem.code)).toEqual(["memory_source_duplicate", "memory_source_missing", "memory_source_empty"]);
   });
 });

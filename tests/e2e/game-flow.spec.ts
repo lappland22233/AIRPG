@@ -20,6 +20,9 @@ test.describe("游戏主界面与子页面（离线本地叙事）", () => {
     // 三栏界面：行动面板与移动分组
     await expect(page.getByRole("heading", { name: "行动", exact: true })).toBeVisible();
     await expect(page.locator(".action-group", { hasText: "移动" })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
+    await page.locator(".usage-trigger").hover();
+    await expect(page.getByRole("heading", { name: "本世界 AI 用量" })).toBeVisible();
 
     // 休息：产生本地叙事（开场旁白在前，行动叙事在最后一条）
     await page.getByRole("button", { name: "休息", exact: true }).click();

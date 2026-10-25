@@ -13,6 +13,7 @@
 
 import type { AiConfig, TokenUsage } from "@/types/ai";
 import type {
+  AttributeDefinition,
   LocationConnection,
   LocationDefinition,
   NpcDefinition,
@@ -23,6 +24,7 @@ import type {
   WorldLore,
   WorldStory,
 } from "@/types";
+import { DEFAULT_ATTRIBUTES } from "@/modules/world/world-schema";
 import { requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
@@ -30,7 +32,8 @@ import { cacheParamsFor } from "./cache-manager";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
-import { writeRequestLog } from "./request-log";
+import { enforceRequestLogStorageLimit, writeRequestLog } from "./request-log";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 
 /** 生成调用的日志标记（用量面板里可按 promptVersion 区分世界生成与叙事生成） */
 export const WORLD_GEN_PROMPT_VERSION = "world-gen-v2";
@@ -60,6 +63,11 @@ const MAX_SOCIAL_LENGTH = 300;
 const MAX_TECH_LENGTH = 200;
 const MAX_LORE_ITEMS = 6;
 const MAX_LORE_ITEM_LENGTH = 200;
+const MAX_ATTRIBUTE_COUNT = 8;
+const MAX_ATTRIBUTE_NAME_LENGTH = 20;
+const MAX_ATTRIBUTE_DESCRIPTION_LENGTH = 120;
+const ATTRIBUTE_VALUE_MIN = 0;
+const ATTRIBUTE_VALUE_MAX = 1000;
 const WORLD_STYLES: ReadonlySet<string> = new Set([
   "fantasy",
   "sci_fi",
@@ -125,6 +133,7 @@ function worldBrief(world: WorldDefinition): string {
     `科技水平：${lore.techLevel || "（未填写）"}`,
     `自然法则：${lore.naturalLaws.filter(Boolean).join("；") || "（未填写）"}`,
     `超自然规则：${lore.supernaturalRules.filter(Boolean).join("；") || "（未填写）"}`,
+    `玩家属性：${world.attributeDefinitions.map((attribute) => `${attribute.name} ${attribute.min}~${attribute.max}（初始 ${attribute.defaultValue}）`).join("；") || "（未设置）"}`,
     world.story ? `剧情骨架（维持局势与事实，不替玩家决定）：${JSON.stringify(world.story)}` : "",
   ];
   if (world.factions.length > 0) {
@@ -407,6 +416,27 @@ export function normalizeGeneratedNpcs(raw: unknown, world: WorldDefinition, lim
 interface GenerationCallResult {
   payload: unknown;
   usage?: TokenUsage;
+  logId: string;
+}
+
+async function appendGenerationNormalization(
+  logId: string,
+  summary: string,
+  notes: string[],
+  dropped: string[],
+): Promise<void> {
+  try {
+    const log = await requestLogsRepository.get(logId);
+    if (!log?.diagnostics) return;
+    const details = [summary, notes.length ? `修正说明：${notes.join("；")}` : "", dropped.length ? `丢弃原因：${dropped.slice(0, 12).join("；")}` : ""]
+      .filter(Boolean)
+      .join("\n");
+    log.diagnostics.localParse = `${log.diagnostics.localParse}\n${details}`;
+    await requestLogsRepository.put(log);
+    await enforceRequestLogStorageLimit();
+  } catch {
+    // Diagnostic detail is helpful but must never turn a successful generation into a failure.
+  }
 }
 
 async function callGenerationModel(
@@ -418,17 +448,21 @@ async function callGenerationModel(
 ): Promise<GenerationCallResult> {
   const adapter = createAdapter(config);
   const startedAt = Date.now();
+  const messages = [
+    { role: "system" as const, content: prompt.system },
+    { role: "user" as const, content: prompt.user },
+  ];
+  let responseText = "";
+  let localParse = "尚未收到模型响应";
   try {
     const response = await managedChat(
       adapter,
       {
         model: config.modelName,
-        messages: [
-          { role: "system", content: prompt.system },
-          { role: "user", content: prompt.user },
-        ],
+        messages,
         temperature: Math.min(GENERATION_TEMPERATURE, config.temperature ?? GENERATION_TEMPERATURE),
         topP: config.topP,
+        reasoningEffort: config.reasoningEffort,
         maxTokens: config.maxOutputTokens && config.maxOutputTokens > 0 ? Math.max(config.maxOutputTokens, GENERATION_MAX_TOKENS) : GENERATION_MAX_TOKENS,
         jsonMode: true,
         stream: false,
@@ -442,16 +476,19 @@ async function callGenerationModel(
       signal,
       { maxRetries: 2 },
     );
+    responseText = response.content;
 
     // 先解析再记成功日志：否则「返回不可解析内容」会同时留下成功与失败两条日志（同一次调用记两笔）
     let payload: unknown;
     try {
       payload = JSON.parse(extractJsonPayload(response.content));
-    } catch {
+      localParse = "JSON 解析通过；随后由本地规则器校验字段、范围与引用。";
+    } catch (error) {
+      localParse = `JSON 解析失败：${(error as Error).message}`;
       throw new Error(`${label}失败：AI 返回的不是有效 JSON（可重试一次，或换用 JSON 模式支持更好的模型）`);
     }
 
-    await writeRequestLog({
+    const log = await writeRequestLog({
       worldId,
       timelineId: "world-gen",
       turnId: WORLD_GEN_TURN_ID,
@@ -463,11 +500,13 @@ async function callGenerationModel(
       durationMs: Date.now() - startedAt,
       status: "success",
       retryCount: response.retryCount,
+      diagnostics: { prompt: messages, responseText, localParse },
       errorMessageSanitized: undefined,
     });
-    return { payload, usage: response.usage };
+    return { payload, usage: response.usage, logId: log.id };
   } catch (error) {
     const aiError = toAiError(error, resolveApiKey(config) || undefined);
+    if (localParse === "尚未收到模型响应") localParse = `请求未完成：${aiError.type} · ${aiError.message}`;
     await writeRequestLog({
       worldId,
       timelineId: "world-gen",
@@ -480,6 +519,7 @@ async function callGenerationModel(
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount: 0,
+      diagnostics: { prompt: messages, responseText, localParse },
       errorType: aiError.type,
       errorMessageSanitized: aiError.message,
     });
@@ -495,14 +535,10 @@ export async function generateLocations(options: {
   signal?: AbortSignal;
 }): Promise<GeneratedLocations> {
   const count = clampCount(options.count, DEFAULT_LOCATION_COUNT, MAX_LOCATION_COUNT);
-  const { payload, usage } = await callGenerationModel(
-    options.config,
-    buildLocationPrompt(options.world, count),
-    options.world.id,
-    "生成地点",
-    options.signal,
-  );
-  return { ...normalizeGeneratedLocations(payload, options.world, count), usage };
+  const call = await callGenerationModel(options.config, buildLocationPrompt(options.world, count), options.world.id, "生成地点", options.signal);
+  const normalized = normalizeGeneratedLocations(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `地点规范化：采用 ${normalized.locations.length} 个、路线 ${normalized.connections.length} 条。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
 }
 
 /**
@@ -534,14 +570,16 @@ export async function generateNpcs(options: {
   signal?: AbortSignal;
 }): Promise<GeneratedNpcs> {
   const count = clampCount(options.count, DEFAULT_NPC_COUNT, MAX_NPC_COUNT);
-  const { payload, usage } = await callGenerationModel(
+  const call = await callGenerationModel(
     options.config,
     buildNpcPrompt(options.world, count),
     options.world.id,
     "生成 NPC",
     options.signal,
   );
-  return { ...normalizeGeneratedNpcs(payload, options.world, count), usage };
+  const normalized = normalizeGeneratedNpcs(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `NPC 规范化：采用 ${normalized.npcs.length} 人。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
 }
 
 /** 生成初始队友（含个性提示词与初始关系；全部标记 isCompanion） */
@@ -552,17 +590,18 @@ export async function generateCompanions(options: {
   signal?: AbortSignal;
 }): Promise<GeneratedNpcs> {
   const count = clampCount(options.count, 2, MAX_NPC_COUNT);
-  const { payload, usage } = await callGenerationModel(
+  const call = await callGenerationModel(
     options.config,
     buildCompanionPrompt(options.world, count),
     options.world.id,
     "生成初始队友",
     options.signal,
   );
-  const normalized = normalizeGeneratedNpcs(payload, options.world, count);
+  const normalized = normalizeGeneratedNpcs(call.payload, options.world, count);
   // 兜底：模型没勾 isCompanion 时按本入口的语义补齐（否则「生成初始队友」却没入队）
   const companions = normalized.npcs.map((npc) => ({ ...npc, isCompanion: true }));
-  return { ...normalized, npcs: companions, usage };
+  await appendGenerationNormalization(call.logId, `初始队友规范化：采用 ${companions.length} 人。`, normalized.notes, normalized.dropped);
+  return { ...normalized, npcs: companions, usage: call.usage };
 }
 
 // ---------------------------------------------------------------------------
@@ -578,6 +617,7 @@ export interface GeneratedSkeleton {
     socialStructure: string;
     style: WorldDefinition["style"];
     lore: WorldLore;
+    attributeDefinitions: AttributeDefinition[];
     story?: WorldStory;
   };
   dropped: string[];
@@ -593,6 +633,21 @@ export interface GeneratedQuests {
 }
 
 export function buildWorldPrompt(brief: string): { system: string; user: string } {
+  const attributeExample: AttributeDefinition[] = [
+    { id: "strength", name: "体能", abbreviation: "体能", min: 0, max: 10, defaultValue: 4, description: "攀爬、近战与搬运", isPrimary: true },
+    { id: "agility", name: "反应", abbreviation: "反应", min: 0, max: 10, defaultValue: 5, description: "潜行、闪避与快速动作", isPrimary: true },
+    { id: "constitution", name: "耐受", abbreviation: "耐受", min: 0, max: 10, defaultValue: 5, description: "疾病、饥饿与疲劳抵抗", isPrimary: true },
+    { id: "intelligence", name: "生存学识", abbreviation: "学识", min: 0, max: 10, defaultValue: 4, description: "辨认旧设备、制定计划与推理", isPrimary: true },
+    { id: "perception", name: "警觉", abbreviation: "警觉", min: 0, max: 10, defaultValue: 5, description: "发现足迹、伏击与环境变化", isPrimary: true },
+    { id: "charisma", name: "威望", abbreviation: "威望", min: 0, max: 10, defaultValue: 3, description: "谈判、建立信任与影响他人", isPrimary: true },
+    { id: "sanity", name: "理智", abbreviation: "SAN", min: 0, max: 100, defaultValue: 65, description: "抵御未知侵蚀的程度", isPrimary: false },
+  ];
+  const outputExample = {
+    name: "…", description: "…", era: "…", geography: "…", socialStructure: "…", style: "post_apocalyptic",
+    lore: { history: ["…"], techLevel: "…", naturalLaws: ["…"], supernaturalRules: ["…"] },
+    attributeDefinitions: attributeExample,
+    story: { premise: "…", centralConflict: "…", canon: ["…"], milestones: [{ id: "beat-1", title: "…", situation: "…" }], divergencePolicy: "尊重玩家的拒绝与改变，以行动后果调整局势" },
+  };
   return {
     system: "你是资深 TRPG 世界设定师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
     user: [
@@ -612,12 +667,90 @@ export function buildWorldPrompt(brief: string): { system: string; user: string 
       `10. lore.supernaturalRules：1-${MAX_LORE_ITEMS} 条超自然或类超自然规则（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字；若设定里没有超自然力量，就写清「不存在什么」以及被误认为超自然的机制）。`,
       "",
       "11. story：剧情骨架。premise 是开场处境；centralConflict 是核心冲突；canon 为 2-6 条不可随意改写的客观事实；milestones 为 2-5 个有序的局势节点（id/title/situation），只描述外界局势，不写玩家必定采取的行动；divergencePolicy 说明玩家拒绝、绕路或倒戈后按真实后果分支，不强行拉回。不要预定玩家台词、感情、选择或胜负。",
+      "12. attributeDefinitions：为玩家设计适合本世界的主属性，并给出名称、缩写、说明、最小值、最大值和开局默认值。必须保留 strength（体能/力量）、agility（灵活/速度）、constitution（耐力/韧性）、intelligence（知识/思维）、perception（观察/直觉）、charisma（交涉/影响）六个公式锚点 ID，但名称和说明要按世界观自然改写（例如无魔法世界可把 intelligence 表述为生存学识，把 charisma 表述为威望或谈判力）；可再增加至多 2 个世界专属属性，使用稳定的小写英文 slug ID。按题材选取有意义的刻度，范围必须是 0-1000 之间的整数且 min ≤ defaultValue ≤ max；低数值写实世界可用 0-10，常规冒险可用 1-100，宏大数值世界可用 0-1000，不要无理由套用统一的 1-100。默认值代表普通初始玩家，不代表满级角色。六个公式锚点必须设为 isPrimary:true。",
       "要求：忠于作者给的设定，不要替换题材、不要加入与设定矛盾的元素（作者说没有魔法就不要有魔法）；用中文输出。",
       "",
       "【输出格式】只输出：",
-      '{"name":"…","description":"…","era":"…","geography":"…","socialStructure":"…","style":"post_apocalyptic","lore":{"history":["…"],"techLevel":"…","naturalLaws":["…"],"supernaturalRules":["…"]},"story":{"premise":"…","centralConflict":"…","canon":["…"],"milestones":[{"id":"beat-1","title":"…","situation":"…"}],"divergencePolicy":"尊重玩家的拒绝与改变，以行动后果调整局势"}}',
+      JSON.stringify(outputExample),
     ].join("\n"),
   };
+}
+
+/**
+ * 数值 ID 仍保留规则公式依赖的六个锚点；名称、刻度和起始值由 AI 按题材设计。
+ * 另允许最多两个世界专属属性，供 UI、成长和叙事使用。
+ */
+export function normalizeGeneratedAttributes(
+  raw: unknown,
+  base: WorldDefinition,
+  notes: string[] = [],
+): AttributeDefinition[] {
+  const candidates = asArray(raw).map(asRecord);
+  const baseById = new Map(base.attributeDefinitions.map((attr) => [attr.id, attr]));
+  const defaultById = new Map(DEFAULT_ATTRIBUTES.map((attr) => [attr.id, attr]));
+  const used = new Set<string>();
+  const normalizeNumber = (value: unknown, fallback: number): number => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+    return Math.max(ATTRIBUTE_VALUE_MIN, Math.min(ATTRIBUTE_VALUE_MAX, Math.round(value)));
+  };
+  const cleanOne = (candidate: Record<string, unknown>, fallback: AttributeDefinition, forcePrimary: boolean): AttributeDefinition => {
+    let min = normalizeNumber(candidate.min, fallback.min);
+    let max = normalizeNumber(candidate.max, fallback.max);
+    if (typeof candidate.min === "number" && normalizeNumber(candidate.min, fallback.min) !== Math.round(candidate.min)) notes.push(`属性「${fallback.name}」最小值超出 0~1000，已收敛到允许范围`);
+    if (typeof candidate.max === "number" && normalizeNumber(candidate.max, fallback.max) !== Math.round(candidate.max)) notes.push(`属性「${fallback.name}」最大值超出 0~1000，已收敛到允许范围`);
+    if (min > max) {
+      [min, max] = [max, min];
+      notes.push(`属性「${fallback.name}」的最小值与最大值顺序颠倒，已自动调整`);
+    }
+    const defaultValue = Math.max(min, Math.min(max, normalizeNumber(candidate.defaultValue, fallback.defaultValue)));
+    if (typeof candidate.defaultValue === "number" && Number.isFinite(candidate.defaultValue) && defaultValue !== Math.round(candidate.defaultValue)) {
+      notes.push(`属性「${fallback.name}」的默认值超出范围，已调整到 ${defaultValue}`);
+    }
+    const abbreviation = text(candidate.abbreviation).slice(0, 6) || fallback.abbreviation;
+    const description = text(candidate.description).slice(0, MAX_ATTRIBUTE_DESCRIPTION_LENGTH) || fallback.description;
+    return {
+      id: fallback.id,
+      name: text(candidate.name).slice(0, MAX_ATTRIBUTE_NAME_LENGTH) || fallback.name,
+      abbreviation,
+      min,
+      max,
+      defaultValue,
+      description,
+      isPrimary: forcePrimary || candidate.isPrimary === true,
+    };
+  };
+
+  // Keep core formula identifiers even when an incomplete model response omits one.
+  const core = DEFAULT_ATTRIBUTES.map((standard) => {
+    const candidate = candidates.find((item) => item.id === standard.id);
+    const fallback = baseById.get(standard.id) ?? defaultById.get(standard.id) ?? standard;
+    if (!candidate) notes.push(`AI 未设计「${fallback.name}」属性，已保留默认定义`);
+    used.add(standard.id);
+    return cleanOne(candidate ?? {}, fallback, true);
+  });
+
+  const extras: AttributeDefinition[] = [];
+  for (const candidate of candidates) {
+    const id = text(candidate.id);
+    if (!id || used.has(id) || !/^[a-z][a-z0-9_-]{2,31}$/.test(id) || !text(candidate.name)) continue;
+    if (extras.length >= MAX_ATTRIBUTE_COUNT - core.length) {
+      notes.push("世界专属属性超过 2 项，只保留前 2 项");
+      break;
+    }
+    used.add(id);
+    const fallback: AttributeDefinition = {
+      id,
+      name: text(candidate.name).slice(0, MAX_ATTRIBUTE_NAME_LENGTH),
+      abbreviation: text(candidate.abbreviation).slice(0, 6) || id.slice(0, 6).toUpperCase(),
+      min: 0,
+      max: 100,
+      defaultValue: 10,
+      description: "",
+      isPrimary: false,
+    };
+    extras.push(cleanOne(candidate, fallback, false));
+  }
+  return [...core, ...extras];
 }
 
 /** 校验并规范化世界骨架（纯函数）：字段截断/上限、style 白名单，空值保留原设置 */
@@ -670,6 +803,7 @@ export function normalizeWorldSkeleton(raw: unknown, base: WorldDefinition): Gen
         techLevel: capText(loreRaw.techLevel, MAX_TECH_LENGTH, "科技水平") || base.lore.techLevel,
         supernaturalRules: supernaturalRules.length ? supernaturalRules : [...base.lore.supernaturalRules],
       },
+      attributeDefinitions: normalizeGeneratedAttributes(item.attributeDefinitions, base, notes),
       story: normalizeWorldStory(item.story, base, notes) ?? base.story,
     },
     dropped,
@@ -854,14 +988,16 @@ export async function generateWorldSkeleton(options: {
   config: AiConfig;
   signal?: AbortSignal;
 }): Promise<GeneratedSkeleton> {
-  const { payload, usage } = await callGenerationModel(
+  const call = await callGenerationModel(
     options.config,
     buildWorldPrompt(options.brief),
     options.base.id,
     "生成世界设定",
     options.signal,
   );
-  return { ...normalizeWorldSkeleton(payload, options.base), usage };
+  const normalized = normalizeWorldSkeleton(call.payload, options.base);
+  await appendGenerationNormalization(call.logId, `世界骨架规范化：采用《${normalized.patch.name}》，玩家属性 ${normalized.patch.attributeDefinitions.length} 项，剧情节点 ${normalized.patch.story?.milestones.length ?? 0} 项。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
 }
 
 export async function generateQuests(options: {
@@ -871,14 +1007,16 @@ export async function generateQuests(options: {
   signal?: AbortSignal;
 }): Promise<GeneratedQuests> {
   const count = clampCount(options.count, DEFAULT_QUEST_COUNT, MAX_QUEST_COUNT);
-  const { payload, usage } = await callGenerationModel(
+  const call = await callGenerationModel(
     options.config,
     buildQuestPrompt(options.world, count),
     options.world.id,
     "生成任务",
     options.signal,
   );
-  return { ...normalizeGeneratedQuests(payload, options.world, count), usage };
+  const normalized = normalizeGeneratedQuests(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `任务规范化：采用 ${normalized.quests.length} 条。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
 }
 
 export interface QuickWorldParams {
@@ -1060,7 +1198,8 @@ export async function completeWorldLore(options: {
   signal?: AbortSignal;
 }): Promise<{ world: WorldDefinition; notes: string[]; dropped: string[] }> {
   const prompt = buildWorldPrompt(`请补全下面世界的空白设定与剧情骨架。已有设定属于作者确认的事实，不能推翻或替换。\n${worldBrief(options.world)}\n作者补充：${options.brief?.trim() || "保持原有题材与风格"}`);
-  const { payload } = await callGenerationModel(options.config, prompt, options.world.id, "补全世界观与剧情骨架", options.signal);
-  const result = normalizeWorldSkeleton(payload, options.world);
+  const call = await callGenerationModel(options.config, prompt, options.world.id, "补全世界观与剧情骨架", options.signal);
+  const result = normalizeWorldSkeleton(call.payload, options.world);
+  await appendGenerationNormalization(call.logId, `世界观补全规范化：故事骨架 ${result.patch.story ? "通过" : "未提供"}；保留作者已填设定。`, result.notes, result.dropped);
   return { world: mergeWorldCompletion(options.world, result), notes: result.notes, dropped: result.dropped };
 }

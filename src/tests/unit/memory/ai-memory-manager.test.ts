@@ -1,0 +1,82 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AiConfig, GameEvent, MemoryRecord } from "@/types";
+import { memoriesRepository } from "@/db/repositories/memories-repository";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { resetDatabase } from "@/tests/helpers/engine-test-utils";
+import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
+
+const config: AiConfig = {
+  id: "cfg-memory", providerName: "openai-compatible", apiBaseUrl: "https://api.example.com/v1", apiKey: "sk-local-test-key", apiKeyStorage: "local",
+  modelName: "gpt-test", requestTimeoutMs: 5000, maxOutputTokens: 2000, temperature: 0.8, topP: 0.95,
+  streaming: false, jsonMode: true, customHeaders: {}, extraParams: {}, taskReasoningEffort: { memory: "high" },
+  modelProfile: { id: "p", providerId: "openai-compatible", modelName: "gpt-test", supportsJsonMode: true, supportsPromptCaching: "unknown", supportsStreaming: false, currency: "USD" },
+  cacheConfig: { supportsCaching: "unknown" }, createdAt: 1, updatedAt: 1,
+};
+
+const sourceEvent: GameEvent = {
+  id: "event-valid", timelineId: "main", turnId: "turn-1", seq: 1, type: "PROMISE_MADE", targetIds: [],
+  payload: { description: "玩家答应护送商队" }, occurredAt: 1, sourceActionId: "action-1", rulesetVersion: 1, importance: "S",
+};
+
+function memory(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
+  return {
+    id: "memory-1", worldId: "world-1", timelineId: "main", category: "promise", subjectIds: [], relatedEntityIds: [],
+    content: "玩家答应护送商队。", sourceEventIds: ["missing-event"], confidence: 0.9, importance: 0.8,
+    importanceLevel: "A", factKind: "certain", createdAt: 1, status: "active", tags: [], validFrom: 1,
+    ...overrides,
+  };
+}
+
+function modelResponse(memories: unknown[]): Response {
+  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ memories }) } }], usage: { prompt_tokens: 120, completion_tokens: 40 } }), { status: 200 });
+}
+
+describe("AI 记忆整理与完整性修复", () => {
+  beforeEach(async () => { await resetDatabase(); });
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("只更新检索元数据，修复来源到真实事件，并保留 S 级事实", async () => {
+    await memoriesRepository.put(memory({ importanceLevel: "S", importance: 1 }));
+    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", importance: 0.1, importanceLevel: "C", tags: ["商队", "承诺"], sourceEventIds: ["event-valid", "invented"] }])));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    const saved = await memoriesRepository.get("memory-1");
+    expect(result.repairedReferences).toBe(1);
+    expect(saved).toMatchObject({ content: "玩家答应护送商队。", importanceLevel: "S", importance: 1, sourceEventIds: ["event-valid"], tags: ["商队", "承诺"] });
+    expect((await requestLogsRepository.recent("world-1", 5))[0]).toMatchObject({ channel: "memory", status: "success" });
+  });
+
+  it("无可验证来源的记忆保留原文并转为存疑，不伪造事件引用", async () => {
+    await memoriesRepository.put(memory({ sourceEventIds: [] }));
+    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", importance: 0.5, importanceLevel: "B", tags: ["整理"], sourceEventIds: ["not-real"] }])));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    expect(result.disputedWithoutEvidence).toBe(1);
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({ content: "玩家答应护送商队。", sourceEventIds: [], status: "disputed", factKind: "speculation", confidence: 0.4 });
+  });
+
+  it("本地 JSON 解析失败会保存阶段原因、实际提示词与原始响应", async () => {
+    await memoriesRepository.put(memory());
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: "not-json" } }] }), { status: 200 })));
+
+    await expect(manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] })).rejects.toThrow("记忆整理失败");
+    const log = (await requestLogsRepository.recent("world-1", 5))[0];
+    expect(log.status).toBe("error");
+    expect(log.diagnostics?.localParse).toMatch(/JSON 解析失败/);
+    expect(log.diagnostics?.prompt).toHaveLength(2);
+    expect(log.diagnostics?.responseText).toBe("not-json");
+  });
+
+  it("修复没有取代者的失效状态并保留原记忆", async () => {
+    await memoriesRepository.put(memory({ status: "superseded", supersededBy: undefined, sourceEventIds: ["event-valid"], importanceLevel: "A" }));
+    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", importance: 0.8, importanceLevel: "A", tags: [], sourceEventIds: ["event-valid"] }])));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    expect(result.restoredSuperseded).toBe(1);
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({ status: "active", content: "玩家答应护送商队。", sourceEventIds: ["event-valid"] });
+    expect((await memoriesRepository.get("memory-1"))?.supersededBy).toBeUndefined();
+  });
+});

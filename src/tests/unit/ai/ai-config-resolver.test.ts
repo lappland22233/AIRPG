@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { resolveAiConfigForWorld, requireAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
+import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { setMemoryKey } from "@/modules/ai/secure-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -74,5 +74,16 @@ describe("AI 配置解析", () => {
     // 会话内存里补上密钥后即可用（这正是「仅内存」策略下的正常姿势）
     setMemoryKey("cfg-memory-no-key", "sk-session-12345678");
     expect((await requireAiConfigForWorld("world-none")).id).toBe("cfg-memory-no-key");
+  });
+
+  it("各任务独立覆盖思考强度，综合模式采用旁白与对白中更高的一档", () => {
+    const cfg = config({
+      reasoningEffort: "low",
+      taskReasoningEffort: { narration: "medium", dialogue: "high", memory: "provider-default" },
+    });
+    expect(reasoningEffortForTask(cfg, "narration")).toBe("medium");
+    expect(reasoningEffortForTask(cfg, "dialogue")).toBe("high");
+    expect(reasoningEffortForTask(cfg, "memory")).toBeUndefined();
+    expect(reasoningEffortForCombined(cfg)).toBe("high");
   });
 });

@@ -135,7 +135,6 @@ export function checkStateIntegrity(state: GameState, memories: MemoryRecord[] =
     }
   }
 
-  // 记忆引用的事件存在性（在事件日志内检查由调用方提供）
   for (const memory of memories) {
     if (memory.status === "superseded" && !memory.supersededBy) {
       problems.push({
@@ -149,8 +148,28 @@ export function checkStateIntegrity(state: GameState, memories: MemoryRecord[] =
   return problems;
 }
 
+/** 记忆来源必须能在当前时间线事件中追溯；检查只报告，不会改写事件历史。 */
+export function checkMemorySourceIntegrity(memories: MemoryRecord[], events: GameEvent[]): IntegrityProblem[] {
+  const eventIds = new Set(events.map((event) => event.id));
+  const problems: IntegrityProblem[] = [];
+  for (const memory of memories) {
+    const uniqueSources = new Set(memory.sourceEventIds);
+    if (uniqueSources.size !== memory.sourceEventIds.length) {
+      problems.push({ severity: "warning", code: "memory_source_duplicate", detail: `记忆 ${memory.id} 包含重复来源事件` });
+    }
+    const missing = memory.sourceEventIds.filter((id) => !eventIds.has(id));
+    if (missing.length) {
+      problems.push({ severity: "error", code: "memory_source_missing", detail: `记忆 ${memory.id} 引用了不存在的事件：${missing.join(", ")}` });
+    }
+    if (memory.sourceEventIds.length === 0) {
+      problems.push({ severity: "warning", code: "memory_source_empty", detail: `记忆 ${memory.id} 没有可追溯的来源事件` });
+    }
+  }
+  return problems;
+}
+
 /** 综合检查入口 */
 export function runIntegrityCheck(state: GameState, events: GameEvent[], memories: MemoryRecord[] = []): IntegrityReport {
-  const problems = [...checkEventChain(events), ...checkStateIntegrity(state, memories)];
+  const problems = [...checkEventChain(events), ...checkStateIntegrity(state, memories), ...checkMemorySourceIntegrity(memories, events)];
   return { ok: problems.every((p) => p.severity !== "error"), problems, checkedAt: Date.now() };
 }

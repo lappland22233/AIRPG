@@ -5,6 +5,10 @@
 import type { EntityId, EventId, QualityScore, TimelineId, TurnId, WorldId } from "./common";
 import type { GameAction } from "./events";
 
+export type ReasoningEffort = "low" | "medium" | "high";
+export type AiTask = "narration" | "dialogue" | "memory";
+export type TaskReasoningEffort = ReasoningEffort | "provider-default";
+
 export interface ModelProfile {
   id: string;
   providerId: string;
@@ -42,6 +46,12 @@ export interface AiConfig {
   maxOutputTokens: number;
   temperature: number;
   topP: number;
+  /** 通用思考强度；不设置时遵循服务商默认值 */
+  reasoningEffort?: ReasoningEffort;
+  /** 通道覆盖；provider-default 可显式忽略通用强度 */
+  taskReasoningEffort?: Partial<Record<AiTask, TaskReasoningEffort>>;
+  /** 开启后，每次行动生成新记忆时在后台自动整理其检索等级与标签 */
+  memoryAutoManagement?: boolean;
   streaming: boolean;
   jsonMode: boolean;
   /** 导出时剔除 Authorization 类 */
@@ -132,9 +142,15 @@ export interface RequestLog {
   modelName: string;
   promptVersion: string;
   /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
-  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade";
+  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade" | "memory";
   usage: TokenUsage;
   durationMs: number;
+  /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */
+  timeToFirstTokenMs?: number;
+  /** 从首个输出片段到流结束的时间；用于计算实际输出 token/s */
+  generationDurationMs?: number;
+  /** 本地调试快照；仅写入本机 IndexedDB，调用记录总量按 20 MB 字节预算保留 */
+  diagnostics?: RequestDiagnostics;
   status: "success" | "error" | "aborted" | "timeout";
   errorType?: string;
   errorMessageSanitized?: string;
@@ -151,6 +167,13 @@ export interface RequestLog {
   createdAt: number;
 }
 
+export interface RequestDiagnostics {
+  prompt: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  responseText: string;
+  localParse: string;
+  truncated?: boolean;
+}
+
 /** 供应商适配器接口 */
 export interface AiProviderAdapter {
   readonly id: string;
@@ -163,6 +186,7 @@ export interface AdapterChatRequest {
   messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
   temperature?: number;
   topP?: number;
+  reasoningEffort?: ReasoningEffort;
   maxTokens?: number;
   jsonMode: boolean;
   stream: boolean;

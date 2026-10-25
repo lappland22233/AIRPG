@@ -19,6 +19,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
+import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
 import { buildLocalDialogue, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
@@ -73,7 +74,7 @@ export const useGameStore = defineStore("game", () => {
   const proposals = ref<AiProposalRecord[]>([]);
   /** 运行时由 AI 新增的地点 id（LOCATION_ADDED 归约产物；地图页据此标注「AI 生成」） */
   const dynamicLocationIds = ref<string[]>([]);
-  /** 本局 AI 用量（token 口径；来源是持久化的请求日志，每次叙事生成后刷新） */
+  /** 本世界 AI 用量（含各分支与世界生成；来源是持久化请求日志） */
   const usage = ref<UsageReport | null>(null);
   /** 队伍成员 id（由 COMPANION_RECRUITED / COMPANION_DISMISSED 归约写入权威状态） */
   const partyIds = ref<string[]>([]);
@@ -486,7 +487,7 @@ export const useGameStore = defineStore("game", () => {
       return;
     }
     try {
-      usage.value = await loadUsageReport(worldId.value, timelineId.value);
+      usage.value = await loadUsageReport(worldId.value, timelineId.value, { scope: "world" });
     } catch (e) {
       console.warn("[worldloom] 读取 AI 用量失败：", e);
     }
@@ -774,7 +775,16 @@ export const useGameStore = defineStore("game", () => {
       memoryService.index.clear();
       await memoryService.load(id, tl);
       runtime.onAfterCommit(async (events) => {
-        await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+        const committed = await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+        const config = aiConfig;
+        if (!config?.memoryAutoManagement || committed.created.length === 0) return;
+        const memoryIds = committed.created.map((memory) => memory.id);
+        void eventsRepository.byTimeline(tl)
+          .then((eventHistory) => manageMemoriesWithAi({ worldId: id, timelineId: tl, config, events: eventHistory, memoryIds }))
+          .then(async () => {
+            if (worldId.value === id && timelineId.value === tl) await memoryService.load(id, tl);
+          })
+          .catch((error) => console.warn("[worldloom] 新记忆自动整理未完成：", (error as Error).message));
       });
       attachSnapshotPolicy(runtime);
 

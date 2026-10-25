@@ -17,6 +17,7 @@ export function buildStoryBaseline(state: GameState): string {
   const mainQuests = (state.world.quests ?? []).filter(q => q.type === 'main');
   const lines = ['【世界剧情基线】'];
   if (story) {
+    lines.push('这是可长期游玩的开放世界基线，不是新手教程脚本。教程只帮助玩家熟悉界面，不是剧情前置条件；里程碑描述持续局势与可选机会，不代表必须按顺序完成的任务。');
     lines.push(`前提：${story.premise}`, `核心冲突：${story.centralConflict}`);
     if (story.canon.length) lines.push('既定事实（不随即兴改写）：', ...story.canon.map(f => `- ${f}`));
     if (story.milestones.length) {

@@ -101,11 +101,14 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
   const attrIds = collectIds(world.attributeDefinitions);
   if (attrIds.size !== world.attributeDefinitions.length) err("attributes", "属性 ID 重复");
   for (const attr of world.attributeDefinitions) {
+    if (!Number.isInteger(attr.min) || !Number.isInteger(attr.max) || !Number.isInteger(attr.defaultValue)) {
+      err(`attributes.${attr.id}`, "属性取值必须是整数");
+    }
+    if (attr.min < 0 || attr.max > 1000) err(`attributes.${attr.id}`, "属性范围必须在 0~1000 内");
     if (attr.min > attr.max) err(`attributes.${attr.id}`, "最小值大于最大值");
     if (attr.defaultValue < attr.min || attr.defaultValue > attr.max) {
       err(`attributes.${attr.id}`, "默认值超出取值范围");
     }
-    if (attr.min < 1 || attr.max > 100) warn(`attributes.${attr.id}`, "提示词建议属性范围为 1~100");
   }
   if (world.attributeDefinitions.filter((a) => a.isPrimary).length === 0) {
     warn("attributes", "没有主属性，升级分配将不可用");

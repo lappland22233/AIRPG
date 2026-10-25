@@ -4,9 +4,18 @@
 
 import type { WorldTemplate } from "@/types";
 import { grayHarborTemplate } from "./templates/gray-harbor";
+import { longSummerTemplate } from "./templates/long-summer";
 import { neonAbyssTemplate } from "./templates/neon-abyss";
+import { saltRoadTemplate } from "./templates/salt-road";
+import { starFrontierTemplate } from "./templates/star-frontier";
 
-export const BUILTIN_TEMPLATES: WorldTemplate[] = [grayHarborTemplate, neonAbyssTemplate];
+export const BUILTIN_TEMPLATES: WorldTemplate[] = [
+  grayHarborTemplate,
+  neonAbyssTemplate,
+  starFrontierTemplate,
+  saltRoadTemplate,
+  longSummerTemplate,
+];
 
 const pluginTemplates = new Map<string, WorldTemplate>();
 

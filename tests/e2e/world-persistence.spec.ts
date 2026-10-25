@@ -24,7 +24,7 @@ test.describe("世界创建与本地持久化", () => {
     // 4. 修改世界名称并保存
     const nameInput = page.locator("#world-name");
     await nameInput.fill("灰鸦港的迷雾·测试");
-    await page.getByRole("button", { name: "保存" }).click();
+    await page.getByRole("button", { name: "保存", exact: true }).click();
     await expect(page.locator(".toast")).toHaveText("世界已保存");
     await expect(page.locator(".editor-title .chip")).toHaveText("已保存");
 
@@ -52,7 +52,7 @@ test.describe("世界创建与本地持久化", () => {
     await page.getByRole("button", { name: "自由创建世界" }).click();
     await expect(page.locator("#world-name")).toHaveValue("未命名世界");
     await page.locator("#world-name").fill("导入导出测试世界");
-    await page.getByRole("button", { name: "保存" }).click();
+    await page.getByRole("button", { name: "保存", exact: true }).click();
     await expect(page.locator(".toast")).toHaveText("世界已保存");
 
     // 导出（先注册下载监听，再点击——下载事件在点击期间同步触发）

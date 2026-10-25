@@ -62,6 +62,8 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       maxOutputTokens: 2000,
       temperature: 0.8,
       topP: 0.95,
+      taskReasoningEffort: {},
+      memoryAutoManagement: false,
       streaming: true,
       jsonMode: true,
       customHeaders: {},

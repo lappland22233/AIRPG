@@ -4,7 +4,7 @@ import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } fr
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
-import type { AiConfig } from "@/types";
+import type { AiConfig, AiTask } from "@/types";
 
 const store = useAiConfigStore();
 const game = useGameStore();
@@ -19,6 +19,7 @@ const testResult = ref<ConnectionTestResult | null>(null);
 const pendingDelete = ref<AiConfig | null>(null);
 
 const configs = computed(() => store.configs);
+const taskLabels: Record<AiTask, string> = { narration: "旁白", dialogue: "对话", memory: "记忆管理" };
 
 onMounted(() => {
   void store.loadConfigs();
@@ -43,6 +44,22 @@ function startEdit(config: AiConfig): void {
 function cancelEdit(): void {
   editing.value = null;
   keyInput.value = "";
+}
+
+function setDefaultReasoningEffort(event: Event): void {
+  if (!editing.value) return;
+  const value = (event.target as HTMLSelectElement).value;
+  if (value === "low" || value === "medium" || value === "high") editing.value.reasoningEffort = value;
+  else delete editing.value.reasoningEffort;
+}
+
+function setTaskReasoningEffort(task: AiTask, event: Event): void {
+  if (!editing.value) return;
+  const value = (event.target as HTMLSelectElement).value;
+  const next = { ...editing.value.taskReasoningEffort };
+  if (value === "provider-default" || value === "low" || value === "medium" || value === "high") next[task] = value;
+  else delete next[task];
+  editing.value.taskReasoningEffort = next;
 }
 
 async function save(): Promise<void> {
@@ -202,6 +219,22 @@ async function confirmDelete(): Promise<void> {
             单次生成：延续旧行为，更省钱，但旁白与台词容易互相污染。
           </p>
         </div>
+        <div class="field field-wide reasoning-settings">
+          <div class="field">
+            <label class="label" for="cfg-reasoning-default">通用思考强度</label>
+            <select id="cfg-reasoning-default" class="select" :value="editing.reasoningEffort ?? ''" @change="setDefaultReasoningEffort">
+              <option value="">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
+            </select>
+          </div>
+          <div v-for="task in (['narration', 'dialogue', 'memory'] as const)" :key="task" class="field">
+            <label class="label" :for="`cfg-reasoning-${task}`">{{ taskLabels[task] }}思考强度</label>
+            <select :id="`cfg-reasoning-${task}`" class="select" :value="editing.taskReasoningEffort?.[task] ?? ''" @change="setTaskReasoningEffort(task, $event)">
+              <option value="">跟随通用设置</option><option value="provider-default">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
+            </select>
+          </div>
+          <label class="check memory-auto-check"><input v-model="editing.memoryAutoManagement" type="checkbox" /> 自动整理新生成的记忆</label>
+          <p class="hint field-wide">强度以 reasoning_effort 参数发送；部分模型或兼容服务商可能不支持。自动整理只调整记忆检索等级与标签，并尝试修复可验证的记忆来源引用，不会改写或删除原始事件。</p>
+        </div>
       </div>
 
       <div class="editor-actions">
@@ -339,6 +372,25 @@ async function confirmDelete(): Promise<void> {
   grid-column: 1 / -1;
 }
 
+.reasoning-settings {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.reasoning-settings .field-wide,
+.memory-auto-check {
+  grid-column: 1 / -1;
+}
+
+.reasoning-settings > .hint {
+  margin: 0;
+}
+
 .checks {
   display: flex;
   flex-direction: column;
@@ -428,5 +480,6 @@ async function confirmDelete(): Promise<void> {
   .form-grid {
     grid-template-columns: 1fr;
   }
+  .reasoning-settings { grid-template-columns: 1fr; }
 }
 </style>

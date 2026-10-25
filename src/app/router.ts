@@ -18,6 +18,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "新建世界" },
   },
   {
+    path: "/worlds/generate",
+    name: "world-generate",
+    component: () => import("@/views/WorldGenerationView.vue"),
+    meta: { title: "AI 世界生成" },
+  },
+  {
     path: "/worlds/:worldId/edit",
     name: "world-edit",
     component: () => import("@/views/WorldEditorView.vue"),
@@ -94,6 +100,12 @@ const routes: RouteRecordRaw[] = [
     name: "settings",
     component: () => import("@/views/SettingsView.vue"),
     meta: { title: "设置" },
+  },
+  {
+    path: "/storage",
+    name: "storage",
+    component: () => import("@/views/StorageManagementView.vue"),
+    meta: { title: "存储管理" },
   },
   {
     path: "/settings/ai",

@@ -20,6 +20,7 @@ import type {
   GameAction,
   QualityScore,
   RequestLog,
+  RequestDiagnostics,
   RetrievalQuery,
   TokenUsage,
 } from "@/types";
@@ -60,6 +61,7 @@ import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-c
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
 import { writeRequestLog } from "./request-log";
+import { reasoningEffortForCombined, reasoningEffortForTask } from "./ai-config-resolver";
 import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
 import { computeNarrativeState, decideDirection } from "@/modules/narrative/narrative-director";
 import {
@@ -149,10 +151,15 @@ export class AiService {
   async generate(request: GenerateRequest): Promise<GenerateResult> {
     const startedAt = Date.now();
     const mode = this.resolveMode(request.config);
+    const diagnostics: RequestDiagnostics = { prompt: [], responseText: "", localParse: "请求尚未开始" };
     try {
-      return mode === "split" ? await this.generateSplit(request) : await this.generateCombined(request);
+      return mode === "split" ? await this.generateSplit(request, diagnostics) : await this.generateCombined(request, diagnostics);
     } catch (error) {
-      await this.logFailure(request, error, Date.now() - startedAt, mode);
+      if (diagnostics.localParse === "请求尚未开始" || diagnostics.localParse === "等待模型响应") {
+        const aiError = toAiError(error, resolveApiKey(request.config) || undefined);
+        diagnostics.localParse = `本地处理未完成：${aiError.type} · ${aiError.message}`;
+      }
+      await this.logFailure(request, error, Date.now() - startedAt, mode, diagnostics);
       throw error;
     }
   }
@@ -169,6 +176,7 @@ export class AiService {
     error: unknown,
     durationMs: number,
     mode: "split" | "combined",
+    diagnostics: RequestDiagnostics,
   ): Promise<void> {
     const aiError = toAiError(error, resolveApiKey(request.config) || undefined);
     const status: RequestLog["status"] =
@@ -183,6 +191,7 @@ export class AiService {
       channel: mode === "split" ? "narration" : "combined",
       usage: {},
       durationMs,
+      diagnostics,
       status,
       retryCount: 0,
       errorType: aiError.type,
@@ -194,7 +203,7 @@ export class AiService {
   // 旁白 + 对白（默认）
   // ---------------------------------------------------------------------------
 
-  private async generateSplit(request: GenerateRequest): Promise<GenerateResult> {
+  private async generateSplit(request: GenerateRequest, diagnostics: RequestDiagnostics): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
     const history = request.narrativeHistory ?? [];
     const narrativeState = computeNarrativeState(state, history, action);
@@ -256,13 +265,21 @@ export class AiService {
     let streamedOnce = false;
     let usage: TokenUsage | undefined;
     let retryCount = 0;
+    let timeToFirstTokenMs: number | undefined;
+    let generationDurationMs: number | undefined;
 
     const callNarration = async (messages: PromptMessage[], allowStream: boolean): Promise<string> => {
+      diagnostics.prompt = messages.map((message) => ({ ...message }));
+      diagnostics.responseText = "";
+      diagnostics.localParse = "等待模型响应";
+      timeToFirstTokenMs = undefined;
+      generationDurationMs = undefined;
       const baseRequest = {
         model: config.modelName,
         messages,
         temperature: config.temperature,
         topP: config.topP,
+        reasoningEffort: reasoningEffortForTask(config, "narration"),
         maxTokens: config.maxOutputTokens,
         jsonMode: config.jsonMode,
         stream: false,
@@ -279,27 +296,38 @@ export class AiService {
         const controller = new AbortController();
         const onAbort = (): void => controller.abort(signal?.reason);
         signal?.addEventListener("abort", onAbort, { once: true });
+        let raw = "";
         try {
           const extractor = new NarrationStreamExtractor();
-          let raw = "";
+          const streamStartedAt = performance.now();
+          let firstChunkAt: number | undefined;
           for await (const chunk of adapter.chatStream({ ...baseRequest, stream: true }, controller.signal)) {
             if (chunk.delta) {
+              if (firstChunkAt === undefined) {
+                firstChunkAt = performance.now();
+                timeToFirstTokenMs = firstChunkAt - streamStartedAt;
+              }
               raw += chunk.delta;
               const delta = extractor.push(chunk.delta);
               if (delta) onDelta(delta);
             }
             if (chunk.usage) usage = chunk.usage;
-            if (chunk.done) break;
+            if (chunk.done) {
+              if (firstChunkAt !== undefined) generationDurationMs = performance.now() - firstChunkAt;
+              break;
+            }
           }
           if (!raw) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
           return raw;
         } finally {
+          diagnostics.responseText = raw;
           signal?.removeEventListener("abort", onAbort);
         }
       }
       const result = await managedChat(adapter, baseRequest, signal, { maxRetries: 2 });
       usage = result.usage;
       retryCount = result.retryCount;
+      diagnostics.responseText = result.content;
       return result.content;
     };
 
@@ -311,7 +339,14 @@ export class AiService {
           ? [...baseContext.messages, { role: "user" as const, content: feedback }]
           : baseContext.messages;
         const text = await callNarration(messages, true);
-        const response = parseNarrationResponse(text);
+        let response: AIStoryResponse;
+        try {
+          response = parseNarrationResponse(text);
+          diagnostics.localParse = "JSON 与旁白 Schema 校验通过。";
+        } catch (error) {
+          diagnostics.localParse = `JSON / Schema 解析失败：${(error as Error).message}`;
+          throw error;
+        }
         response.narration = cleanNarration(response.narration);
         const validated = validateProposals(response, state);
         // 冲突检查只跑一次：评分与返回共用同一份结果
@@ -322,6 +357,7 @@ export class AiService {
           targetLength,
           history: history.map((sample) => sample.narration),
         }).issues;
+        diagnostics.localParse = `JSON 与旁白 Schema 通过；本地事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；叙事检查提示 ${narrationIssues.length} 项。${validated.rejected.length ? ` 拒绝原因：${validated.rejected.map((item) => item.reason).join("；")}` : ""}`;
         const currentSample: NarrativeSample = {
           turnId: action.turnId,
           narration: response.narration,
@@ -385,6 +421,9 @@ export class AiService {
       channel: "narration",
       usage: usage ?? {},
       durationMs: Date.now() - startedAt,
+      timeToFirstTokenMs,
+      generationDurationMs,
+      diagnostics,
       status: "success",
       retryCount,
       estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
@@ -473,6 +512,7 @@ export class AiService {
     let lastError: unknown = null;
     let usage: TokenUsage | undefined;
     let retryCount = 0;
+    const diagnostics: RequestDiagnostics = { prompt: [], responseText: "", localParse: "等待对白生成" };
     let rejected: Array<{ line: DialogueLine; reason: string }> = [];
     /** 首次尝试可能已产出可用台词：第二次失败时回退到它，而不是全丢 */
     let best: DialogueOutcome | null = null;
@@ -482,6 +522,9 @@ export class AiService {
         attempt === 0 || rejected.length === 0
           ? dialogueMessages
           : [...dialogueMessages, { role: "user" as const, content: buildDialogueFeedback(rejected) }];
+      diagnostics.prompt = messages.map((message) => ({ ...message }));
+      diagnostics.responseText = "";
+      diagnostics.localParse = "等待对白响应";
       try {
         const result = await managedChat(
           context.adapter,
@@ -490,6 +533,7 @@ export class AiService {
             messages,
             temperature: Math.min(1, config.temperature),
             topP: config.topP,
+            reasoningEffort: reasoningEffortForTask(config, "dialogue"),
             maxTokens: Math.min(800, config.maxOutputTokens),
             jsonMode: config.jsonMode,
             stream: false,
@@ -505,7 +549,15 @@ export class AiService {
         );
         usage = result.usage;
         retryCount = result.retryCount;
-        const parsed: DialogueResponse = parseDialogueResponse(result.content);
+        diagnostics.responseText = result.content;
+        let parsed: DialogueResponse;
+        try {
+          parsed = parseDialogueResponse(result.content);
+          diagnostics.localParse = "JSON 与对白 Schema 校验通过。";
+        } catch (error) {
+          diagnostics.localParse = `JSON / Schema 解析失败：${(error as Error).message}`;
+          throw error;
+        }
         const cleaned = cleanDialogueLines(parsed.lines ?? []);
         const verification = verifyDialogueLines({
           lines: cleaned,
@@ -515,6 +567,7 @@ export class AiService {
           maxLines: MAX_DIALOGUE_LINES,
         });
         rejected = verification.rejected;
+        diagnostics.localParse = `JSON 与对白 Schema 通过；本地对白引用检查：采用 ${verification.accepted.length} 句、拒绝 ${verification.rejected.length} 句.${verification.rejected.length ? ` 原因：${verification.rejected.map((item) => item.reason).join("；")}` : ""}`;
         const favorDelta = sanitizeFavorDelta({ favorDelta: parsed.favorDelta }, state);
         best = {
           lines: verification.accepted,
@@ -536,6 +589,7 @@ export class AiService {
           channel: "dialogue",
           usage: usage ?? {},
           durationMs: Date.now() - startedAt,
+          diagnostics,
           status: "success",
           retryCount,
           estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
@@ -544,6 +598,10 @@ export class AiService {
         return { ...best, log };
       } catch (error) {
         lastError = error;
+        if (diagnostics.localParse === "等待对白响应") {
+          const aiError = toAiError(error, resolveApiKey(config) || undefined);
+          diagnostics.localParse = `请求未完成：${aiError.type} · ${aiError.message}`;
+        }
         if ((error as Error).name === "AbortError" || signal?.aborted) break;
       }
     }
@@ -561,6 +619,7 @@ export class AiService {
         channel: "dialogue",
         usage: usage ?? {},
         durationMs: Date.now() - startedAt,
+        diagnostics,
         status: "success",
         retryCount,
         estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
@@ -582,6 +641,7 @@ export class AiService {
       channel: "dialogue",
       usage: {},
       durationMs: Date.now() - startedAt,
+      diagnostics,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount,
       errorType: aiError.type,
@@ -602,7 +662,7 @@ export class AiService {
   // 单次模式（兼容）
   // ---------------------------------------------------------------------------
 
-  private async generateCombined(request: GenerateRequest): Promise<GenerateResult> {
+  private async generateCombined(request: GenerateRequest, diagnostics: RequestDiagnostics): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
     const history = request.narrativeHistory ?? [];
     const narrativeState = computeNarrativeState(state, history, action);
@@ -652,13 +712,21 @@ export class AiService {
     let streamedOnce = false;
     let usage: TokenUsage | undefined;
     let retryCount = 0;
+    let timeToFirstTokenMs: number | undefined;
+    let generationDurationMs: number | undefined;
 
     const callModel = async (messages: PromptMessage[]): Promise<string> => {
+      diagnostics.prompt = messages.map((message) => ({ ...message }));
+      diagnostics.responseText = "";
+      diagnostics.localParse = "等待模型响应";
+      timeToFirstTokenMs = undefined;
+      generationDurationMs = undefined;
       const baseRequest = {
         model: config.modelName,
         messages,
         temperature: config.temperature,
         topP: config.topP,
+        reasoningEffort: reasoningEffortForCombined(config),
         maxTokens: config.maxOutputTokens,
         jsonMode: config.jsonMode,
         stream: false,
@@ -675,27 +743,38 @@ export class AiService {
         const controller = new AbortController();
         const onAbort = (): void => controller.abort(signal?.reason);
         signal?.addEventListener("abort", onAbort, { once: true });
+        let raw = "";
         try {
           const extractor = new NarrationStreamExtractor();
-          let raw = "";
+          const streamStartedAt = performance.now();
+          let firstChunkAt: number | undefined;
           for await (const chunk of adapter.chatStream({ ...baseRequest, stream: true }, controller.signal)) {
             if (chunk.delta) {
+              if (firstChunkAt === undefined) {
+                firstChunkAt = performance.now();
+                timeToFirstTokenMs = firstChunkAt - streamStartedAt;
+              }
               raw += chunk.delta;
               const delta = extractor.push(chunk.delta);
               if (delta) onDelta(delta);
             }
             if (chunk.usage) usage = chunk.usage;
-            if (chunk.done) break;
+            if (chunk.done) {
+              if (firstChunkAt !== undefined) generationDurationMs = performance.now() - firstChunkAt;
+              break;
+            }
           }
           if (!raw) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
           return raw;
         } finally {
+          diagnostics.responseText = raw;
           signal?.removeEventListener("abort", onAbort);
         }
       }
       const result = await managedChat(adapter, baseRequest, signal, { maxRetries: 2 });
       usage = result.usage;
       retryCount = result.retryCount;
+      diagnostics.responseText = result.content;
       return result.content;
     };
 
@@ -707,7 +786,14 @@ export class AiService {
           ? [...baseContext.messages, { role: "user" as const, content: feedback }]
           : baseContext.messages;
         const text = await callModel(messages);
-        const parsed = parseStoryResponse(text);
+        let parsed: AIStoryResponse;
+        try {
+          parsed = parseStoryResponse(text);
+          diagnostics.localParse = "JSON 与综合叙事 Schema 校验通过。";
+        } catch (error) {
+          diagnostics.localParse = `JSON / Schema 解析失败：${(error as Error).message}`;
+          throw error;
+        }
         parsed.narration = cleanNarration(parsed.narration);
         // 单次模式也清洗台词：去掉引号/「他说：」/纯动作
         const dialogueVerification = verifyDialogueLines({
@@ -726,6 +812,7 @@ export class AiService {
           targetLength,
           history: history.map((sample) => sample.narration),
         }).issues;
+        diagnostics.localParse = `JSON 与综合叙事 Schema 通过；本地事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；冲突 ${conflicts.conflicts.length}；叙事检查提示 ${narrationIssues.length} 项.${validated.rejected.length ? ` 拒绝原因：${validated.rejected.map((item) => item.reason).join("；")}` : ""}`;
         const currentSample: NarrativeSample = {
           turnId: action.turnId,
           narration: parsed.narration,
@@ -776,6 +863,9 @@ export class AiService {
       channel: "combined",
       usage: usage ?? {},
       durationMs: Date.now() - startedAt,
+      timeToFirstTokenMs,
+      generationDurationMs,
+      diagnostics,
       status: "success",
       retryCount,
       estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },

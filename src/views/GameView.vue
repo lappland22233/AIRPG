@@ -605,10 +605,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         <PluginPanelHost location="game-right" :revision="game.revision" />
       </aside>
 
-      <!-- 底部通栏：本局 AI token 消耗（实时；失败调用也计入） -->
-      <div class="usage-wrap">
-        <TokenUsagePanel />
-      </div>
+      <TokenUsagePanel />
     </template>
   </div>
 </template>
@@ -616,15 +613,17 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 <style scoped>
 .game-view {
   max-width: 1360px;
+  height: calc(100dvh - var(--topbar-h) - var(--contextbar-h) - var(--statusbar-h) - var(--space-6) - 2px);
   margin: 0 auto;
-  padding: var(--space-4) var(--space-5) var(--space-8);
+  padding: var(--space-3) var(--space-5) 0;
   display: grid;
-  grid-template-columns: 260px minmax(0, 1fr) 320px;
-  gap: var(--space-4);
-  align-items: start;
+  grid-template-columns: minmax(210px, 250px) minmax(300px, 1fr) minmax(280px, 320px);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-3);
+  align-items: stretch;
+  overflow: hidden;
 }
 
-/* 底部通栏：AI token 消耗面板（横跨三栏） */
 .trade-num {
   width: 74px;
 }
@@ -668,10 +667,6 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   margin-bottom: var(--space-2);
 }
 
-.usage-wrap {
-  grid-column: 1 / -1;
-}
-
 /* 队伍列表 */
 .party-list {
   display: flex;
@@ -695,8 +690,10 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 }
 
 .col {
-  padding: var(--space-4);
+  padding: var(--space-3);
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .col-left h2,
@@ -748,8 +745,9 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 .col-center {
   display: flex;
   flex-direction: column;
-  min-height: 60vh;
-  max-height: calc(100vh - var(--topbar-h) - var(--space-8));
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .stream-head {
@@ -763,6 +761,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 
 .stream {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: var(--space-4) 0;
   display: flex;
@@ -906,13 +905,29 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   border-radius: var(--radius-md);
 }
 
-@media (max-width: 1080px) {
+@media (min-width: 861px) and (max-width: 1080px) {
   .game-view {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(185px, 210px) minmax(260px, 1fr) minmax(250px, 280px);
+    padding-right: var(--space-3);
+    padding-left: var(--space-3);
   }
+}
 
+@media (max-width: 860px) {
+  .game-view {
+    width: 100%;
+    height: auto;
+    min-height: calc(100dvh - var(--topbar-h) - var(--tabbar-h));
+    padding: var(--space-3);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    overflow: visible;
+  }
+  .col { max-height: none; overflow: visible; }
   .col-center {
-    max-height: none;
+    height: min(66vh, 680px);
+    min-height: 440px;
+    overflow: hidden;
   }
 }
 </style>

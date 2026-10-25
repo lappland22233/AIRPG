@@ -6,7 +6,7 @@
  * 物品存在、数量足够、货币足够），承诺走 `PROMISE_MADE` 事件，因此不会凭空造物。
  */
 
-import { AiServiceError, type AiConfig } from "@/types/ai";
+import { AiServiceError, type AiConfig, type RequestDiagnostics } from "@/types/ai";
 import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
@@ -428,17 +428,20 @@ export async function negotiateTrade(options: {
   const startedAt = Date.now();
   // 提示词只构造一次（修前在 messages 里调了两次 buildTradePrompt）
   const prompt = buildTradePrompt(options.state, options.npcId, options.want, options.offer);
+  const messages = [
+    { role: "system" as const, content: prompt.system },
+    { role: "user" as const, content: prompt.user },
+  ];
+  const diagnostics: RequestDiagnostics = { prompt: messages, responseText: "", localParse: "等待交易协商响应" };
   try {
     const response = await managedChat(
       adapter,
       {
         model: options.config.modelName,
-        messages: [
-          { role: "system", content: prompt.system },
-          { role: "user", content: prompt.user },
-        ],
+        messages,
         temperature: 0.7,
         topP: options.config.topP,
+        reasoningEffort: options.config.reasoningEffort,
         maxTokens: 1600,
         jsonMode: true,
         stream: false,
@@ -454,14 +457,19 @@ export async function negotiateTrade(options: {
     );
     // 解析：容忍代码围栏、前后废话、尾逗号（模型最常见的三种坏格式）
     const content = response.content ?? "";
+    diagnostics.responseText = content;
     let payload: unknown;
     try {
       payload = parseTradePayload(content);
-    } catch {
+      diagnostics.localParse = "JSON 解析通过；正在进行本地交易条款与物品/人物引用校验。";
+    } catch (error) {
+      diagnostics.localParse = `JSON 解析失败：${(error as Error).message}`;
       throw new Error(
         `协商失败：AI 返回的不是有效 JSON（响应 ${content.length} 字，${content.trim().startsWith("{") ? "看起来像 JSON 但解析失败" : "不是 JSON 结构"}，可重试或换个模型）`,
       );
     }
+    const normalized = normalizeTradeDeal(payload, options.state, options.want, options.offer, options.npcId);
+    diagnostics.localParse = `JSON 解析通过；交易条款本地校验完成，判定：${normalized.deal.decision}。${normalized.dropped.length ? `未采用内容：${normalized.dropped.join("；")}` : "未发现被丢弃条款。"}`;
     await writeRequestLog({
       worldId: options.state.worldId,
       timelineId: options.state.timelineId,
@@ -474,12 +482,14 @@ export async function negotiateTrade(options: {
       durationMs: Date.now() - startedAt,
       status: "success",
       retryCount: response.retryCount,
+      diagnostics,
     });
-    return normalizeTradeDeal(payload, options.state, options.want, options.offer, options.npcId);
+    return normalized;
   } catch (error) {
     // 已经是可读的业务错误（如「AI 返回的不是有效 JSON」）不要被 toAiError 脱敏成「未知错误」
     if (!(error instanceof AiServiceError)) {
       const message = error instanceof Error ? error.message : String(error);
+      if (diagnostics.localParse === "等待交易协商响应") diagnostics.localParse = `请求未完成：${message}`;
       await writeRequestLog({
         worldId: options.state.worldId,
         timelineId: options.state.timelineId,
@@ -492,12 +502,14 @@ export async function negotiateTrade(options: {
         durationMs: Date.now() - startedAt,
         status: "error",
         retryCount: 0,
+        diagnostics,
         errorType: "invalid_json",
         errorMessageSanitized: message.slice(0, 200),
       });
       throw message.startsWith("协商失败") ? new Error(message) : new Error(`协商失败：${message}`);
     }
     const aiError = toAiError(error, resolveApiKey(options.config) || undefined);
+    if (diagnostics.localParse === "等待交易协商响应") diagnostics.localParse = `请求未完成：${aiError.type} · ${aiError.message}`;
     await writeRequestLog({
       worldId: options.state.worldId,
       timelineId: options.state.timelineId,
@@ -510,6 +522,7 @@ export async function negotiateTrade(options: {
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount: 0,
+      diagnostics,
       errorType: aiError.type,
       errorMessageSanitized: aiError.message,
     });

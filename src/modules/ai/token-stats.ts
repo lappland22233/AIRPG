@@ -97,6 +97,8 @@ export interface UsageSummary {
   providerReportsCache: boolean;
   /** 缓存读取 / 总输入（供应商未报告缓存字段时为 null） */
   cacheHitRate: number | null;
+  /** 缓存写入 / 总输入（供应商未报告缓存字段时为 null） */
+  cacheWriteRate: number | null;
   cacheNote: string;
   /** 最近一次调用（无记录为 null） */
   last: {
@@ -107,7 +109,11 @@ export interface UsageSummary {
     promptTokens: number;
     completionTokens: number;
     cachedReadTokens: number;
+    cachedWriteTokens: number;
     errorType?: string;
+    timeToFirstTokenMs?: number;
+    generationDurationMs?: number;
+    tokensPerSecond?: number;
   } | null;
 }
 
@@ -119,6 +125,9 @@ export interface UsageSummary {
 export function summarizeUsage(logs: RequestLog[]): UsageSummary {
   const totals = aggregateUsage(logs);
   const rates = cacheHitRates(totals);
+  const cacheWriteRate = !totals.providerReportsCache || totals.promptTokens === 0
+    ? null
+    : totals.cachedWriteTokens / totals.promptTokens;
   let success = 0;
   let failed = 0;
   let aborted = 0;
@@ -139,6 +148,7 @@ export function summarizeUsage(logs: RequestLog[]): UsageSummary {
     cachedWriteTokens: totals.cachedWriteTokens,
     providerReportsCache: totals.providerReportsCache,
     cacheHitRate: rates.tokenRate,
+    cacheWriteRate,
     cacheNote: rates.note,
     last: latest
       ? {
@@ -149,7 +159,13 @@ export function summarizeUsage(logs: RequestLog[]): UsageSummary {
           promptTokens: latest.usage.promptTokens ?? 0,
           completionTokens: latest.usage.completionTokens ?? 0,
           cachedReadTokens: latest.usage.cachedReadTokens ?? 0,
+          cachedWriteTokens: latest.usage.cachedWriteTokens ?? 0,
           errorType: latest.errorType,
+          timeToFirstTokenMs: latest.timeToFirstTokenMs,
+          generationDurationMs: latest.generationDurationMs,
+          tokensPerSecond: latest.generationDurationMs && latest.usage.completionTokens !== undefined
+            ? latest.usage.completionTokens / (latest.generationDurationMs / 1000)
+            : undefined,
         }
       : null,
   };

@@ -1,14 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { Search, Brain, ShieldCheck, Filter, Info } from "@lucide/vue";
+import { Search, Brain, ShieldCheck, Filter, Info, Sparkles, Eye, Tag, Link2 } from "@lucide/vue";
 import { memoryService } from "@/modules/memory/memory-service";
 import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
+import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { useWorldStore } from "@/app/stores/world";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { mainTimelineId } from "@/modules/save/save-query";
-import type { MemoryRecord, RetrievalHit } from "@/types";
+import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
+import { useToast } from "@/app/composables/useToast";
+import { EventStore } from "@/modules/engine/event-store";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import type { AiConfig, MemoryRecord, RetrievalHit } from "@/types";
+import type { RequestLog } from "@/types/ai";
+import { formatDateTime } from "@/utils/format";
 
 const worldStore = useWorldStore();
+const { showError, showSuccess } = useToast();
 const keywordInput = ref("");
 const entityFilter = ref("");
 const loading = ref(false);
@@ -16,10 +24,19 @@ const loaded = ref(false);
 const hits = ref<RetrievalHit[]>([]);
 const excluded = ref<Array<{ memoryId: string; reason: string }>>([]);
 const integrityProblems = ref<string[]>([]);
+const integrityChecked = ref(false);
 
 const allMemories = ref<MemoryRecord[]>([]);
+const activeWorldId = ref("");
+const activeTimelineId = ref("");
+const activeConfig = ref<AiConfig | null>(null);
+const parseFailureReports = ref<RequestLog[]>([]);
+const managing = ref(false);
+const selectedMemoryId = ref<string | null>(null);
 const indexSize = computed(() => memoryService.index.size);
 const indexVersion = computed(() => memoryService.index.Version);
+const sortedMemories = computed(() => [...allMemories.value].sort((a, b) => b.createdAt - a.createdAt));
+const selectedMemory = computed(() => allMemories.value.find((memory) => memory.id === selectedMemoryId.value) ?? null);
 
 const importanceLabels: Record<string, string> = { S: "S 不可丢失", A: "A 长期", B: "B 按需", C: "C 可压缩" };
 
@@ -27,26 +44,29 @@ onMounted(async () => {
   await worldStore.loadWorlds();
   const world = worldStore.worlds[0];
   if (!world) return;
+  activeWorldId.value = world.id;
   loading.value = true;
   try {
     const runtime = await GameRuntime.load(world.id, mainTimelineId(world.id));
     if (runtime) {
+      activeTimelineId.value = runtime.timelineId;
       await memoryService.load(world.id, runtime.timelineId);
-      runtime.onAfterCommit(async (events) => {
-        await memoryService.onEventsCommitted(world.id, runtime.timelineId, events);
-      });
       allMemories.value = memoryService.allMemories();
       loaded.value = true;
+      activeConfig.value = await resolveAiConfigForWorld(world.id);
+      await refreshParseFailureReports();
     }
+  } catch (error) {
+    showError(`记忆加载失败：${(error as Error).message}`);
   } finally {
     loading.value = false;
   }
 });
 
 async function runSearch(): Promise<void> {
-  const world = worldStore.worlds[0];
+  const world = worldStore.worlds.find((item) => item.id === activeWorldId.value);
   if (!world) return;
-  const runtime = await GameRuntime.load(world.id, mainTimelineId(world.id));
+  const runtime = await GameRuntime.load(world.id, activeTimelineId.value || mainTimelineId(world.id));
   if (!runtime) return;
   const state = runtime.getState();
   const result = memoryService.search({
@@ -63,15 +83,60 @@ async function runSearch(): Promise<void> {
   excluded.value = result.excluded;
 }
 
+async function refreshParseFailureReports(): Promise<void> {
+  if (!activeWorldId.value) return;
+  const logs = await requestLogsRepository.getAll();
+  parseFailureReports.value = logs
+    .filter((log) => log.worldId === activeWorldId.value && log.channel === "memory" && log.diagnostics)
+    .filter((log) => /解析失败|校验失败|结构校验失败|字段校验/u.test(log.diagnostics?.localParse ?? ""))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
 async function runIntegrity(): Promise<void> {
-  const world = worldStore.worlds[0];
+  const world = worldStore.worlds.find((item) => item.id === activeWorldId.value);
   if (!world) return;
-  const runtime = await GameRuntime.load(world.id, mainTimelineId(world.id));
+  const runtime = await GameRuntime.load(world.id, activeTimelineId.value || mainTimelineId(world.id));
   if (!runtime) return;
-  const { EventStore } = await import("@/modules/engine/event-store");
   const events = await new EventStore(world.id, runtime.timelineId).loadAll();
   const report = runIntegrityCheck(runtime.getState(), events, memoryService.allMemories());
   integrityProblems.value = report.problems.map((p) => `[${p.severity}] ${p.code}: ${p.detail}`);
+  integrityChecked.value = true;
+}
+
+async function runAiManagement(): Promise<void> {
+  if (!activeWorldId.value || !activeTimelineId.value || managing.value) return;
+  managing.value = true;
+  try {
+    const config = activeConfig.value ?? await resolveAiConfigForWorld(activeWorldId.value);
+    if (!config) throw new Error("尚未配置 AI 模型，请先到 AI 设置添加可用配置。");
+    activeConfig.value = config;
+    const events = await new EventStore(activeWorldId.value, activeTimelineId.value).loadAll();
+    const result = await manageMemoriesWithAi({
+      worldId: activeWorldId.value,
+      timelineId: activeTimelineId.value,
+      config,
+      events,
+    });
+    await refreshParseFailureReports();
+    await memoryService.load(activeWorldId.value, activeTimelineId.value);
+    allMemories.value = memoryService.allMemories();
+    selectedMemoryId.value = selectedMemoryId.value && allMemories.value.some((memory) => memory.id === selectedMemoryId.value)
+      ? selectedMemoryId.value
+      : null;
+    const runtime = await GameRuntime.load(activeWorldId.value, activeTimelineId.value);
+    if (runtime) {
+      const report = runIntegrityCheck(runtime.getState(), events, allMemories.value);
+      integrityProblems.value = report.problems.map((p) => `[${p.severity}] ${p.code}: ${p.detail}`);
+      integrityChecked.value = true;
+    }
+    const unresolved = result.disputedWithoutEvidence;
+    showSuccess(`AI 整理完成：更新 ${result.updated} 条，修复来源 ${result.repairedReferences} 处，恢复 ${result.restoredSuperseded} 条；${unresolved ? `${unresolved} 条缺少证据，已标为存疑` : `跳过 ${result.skipped} 条无法安全更新的记忆`}`);
+  } catch (error) {
+    await refreshParseFailureReports();
+    showError((error as Error).message);
+  } finally {
+    managing.value = false;
+  }
 }
 </script>
 
@@ -80,12 +145,46 @@ async function runIntegrity(): Promise<void> {
     <header class="page-header">
       <h1><Brain :size="22" /> 记忆检索</h1>
       <p class="hint">第三层结构化长期记忆。事件历史永不破坏性压缩；摘要仅为检索辅助。S 级事实不会因摘要丢失。</p>
+      <div class="memory-actions">
+        <span class="automation-state" :class="{ enabled: activeConfig?.memoryAutoManagement }"><Sparkles :size="14" /> 新记忆自动管理{{ activeConfig?.memoryAutoManagement ? "已开启" : "未开启" }}</span>
+        <RouterLink to="/settings/ai" class="btn btn-sm">AI 设置</RouterLink>
+        <button class="btn btn-primary btn-sm" :disabled="!loaded || managing || !activeConfig" :title="activeConfig ? 'AI 整理记忆标签和检索等级，并修复可验证的完整性问题' : '请先配置可用 AI 模型'" @click="runAiManagement"><Sparkles :size="14" /> {{ managing ? "AI 整理与修复中…" : "AI 整理并修复" }}</button>
+      </div>
     </header>
 
     <section class="panel stats-bar">
       <span class="stat"><strong>{{ indexSize }}</strong> 条记忆</span>
       <span class="stat">索引版本 <strong>v{{ indexVersion }}</strong></span>
-      <span class="stat hint">索引随事件提交增量更新；任何变更递增版本号（上下文缓存失效依据）</span>
+      <span class="stat">主线记忆 <strong>{{ activeWorldId ? worldStore.worlds.find((world) => world.id === activeWorldId)?.name : "—" }}</strong></span>
+      <span class="stat hint">索引随事件提交更新；完整性修复只接受现存事件引用，不改写事件史</span>
+    </section>
+
+    <section class="memory-library panel" aria-labelledby="memory-library-title">
+      <header><div><h2 id="memory-library-title"><Eye :size="16" /> 全部记忆</h2><p class="hint">点选任意条目查看完整内容、来源与属性。</p></div><span class="count-badge">{{ allMemories.length }} 条</span></header>
+      <p v-if="!loaded" class="hint">{{ loading ? "正在读取记忆…" : "先创建一个世界并开始冒险。" }}</p>
+      <div v-else-if="allMemories.length" class="memory-list">
+        <button v-for="memory in sortedMemories" :key="memory.id" class="memory-row" :class="{ selected: selectedMemoryId === memory.id }" @click="selectedMemoryId = selectedMemoryId === memory.id ? null : memory.id">
+          <span class="memory-row-level" :class="`level-${memory.importanceLevel.toLowerCase()}`">{{ memory.importanceLevel }}</span>
+          <span class="memory-row-main"><strong>{{ memory.category }} · {{ memory.content }}</strong><small>{{ memory.subjectIds.join(", ") || "无主体" }} · {{ formatDateTime(memory.createdAt) }}</small></span>
+          <span class="chip" :class="memory.status === 'active' ? 'chip-success' : 'chip-warning'">{{ memory.status }}</span>
+        </button>
+      </div>
+      <p v-else class="empty-memory hint">还没有结构化记忆，随着冒险推进会自动从事件中生成。</p>
+    </section>
+
+    <section v-if="selectedMemory" class="memory-detail panel" aria-labelledby="memory-detail-title">
+      <header><div><span class="eyebrow">MEMORY RECORD</span><h2 id="memory-detail-title">{{ selectedMemory.category }} · {{ selectedMemory.importanceLevel }} 级</h2></div><button class="btn btn-sm" @click="selectedMemoryId = null">关闭详情</button></header>
+      <p class="detail-content">{{ selectedMemory.content }}</p>
+      <dl class="detail-grid">
+        <div><dt>事实类型</dt><dd>{{ selectedMemory.factKind }}</dd></div><div><dt>状态</dt><dd>{{ selectedMemory.status }}</dd></div>
+        <div><dt>重要性</dt><dd>{{ selectedMemory.importance.toFixed(2) }}</dd></div><div><dt>可信度</dt><dd>{{ selectedMemory.confidence.toFixed(2) }}</dd></div>
+        <div><dt>有效起始</dt><dd>{{ selectedMemory.validFrom }}</dd></div><div><dt>有效结束</dt><dd>{{ selectedMemory.validUntil ?? "仍有效" }}</dd></div>
+        <div><dt>记录时间</dt><dd>{{ formatDateTime(selectedMemory.createdAt) }}</dd></div><div><dt>最近访问</dt><dd>{{ selectedMemory.lastAccessedAt ? formatDateTime(selectedMemory.lastAccessedAt) : "未记录" }}</dd></div>
+        <div class="detail-wide"><dt><Tag :size="13" /> 标签</dt><dd>{{ selectedMemory.tags.join("、") || "无" }}</dd></div>
+        <div><dt>主体 ID</dt><dd>{{ selectedMemory.subjectIds.join("、") || "无" }}</dd></div><div><dt>关联实体 ID</dt><dd>{{ selectedMemory.relatedEntityIds.join("、") || "无" }}</dd></div>
+        <div class="detail-wide"><dt><Link2 :size="13" /> 来源事件（{{ selectedMemory.sourceEventIds.length }}）</dt><dd><code v-for="id in selectedMemory.sourceEventIds" :key="id">{{ id }}</code><span v-if="!selectedMemory.sourceEventIds.length">无来源</span></dd></div>
+        <div v-if="selectedMemory.supersededBy" class="detail-wide"><dt>取代者</dt><dd>{{ selectedMemory.supersededBy }}</dd></div>
+      </dl>
     </section>
 
     <section class="panel search-panel">
@@ -149,11 +248,24 @@ async function runIntegrity(): Promise<void> {
 
     <section v-if="integrityProblems.length > 0" class="integrity panel">
       <h2>完整性问题（{{ integrityProblems.length }}）</h2>
+      <p class="hint">AI 只会自动修复有真实事件依据的记忆来源、重复来源与无取代者的记忆状态。事件链、任务和物品状态仍只报告问题，不交给模型改写。</p>
       <ul>
         <li v-for="problem in integrityProblems" :key="problem">{{ problem }}</li>
       </ul>
     </section>
-    <section v-else-if="integrityProblems.length === 0 && loaded" class="hint">完整性检查未发现问题（点击按钮执行）。</section>
+    <section v-else-if="integrityChecked && loaded" class="hint">完整性检查未发现问题。</section>
+
+    <section class="parse-report panel" aria-labelledby="parse-report-title">
+      <header><div><h2 id="parse-report-title"><Info :size="16" /> AI 记忆管理解析失败报告</h2><p class="hint">单独复盘模型调用、本地 JSON 解析和字段校验失败。失败记录保存在本机。</p></div><span class="count-badge">{{ parseFailureReports.length }} 条</span></header>
+      <p v-if="!parseFailureReports.length" class="hint">当前世界没有已记录的记忆管理解析失败。</p>
+      <article v-for="report in parseFailureReports" :key="report.id" class="parse-report-row">
+        <div class="parse-report-head"><strong>{{ report.errorType ?? (report.status === "success" ? "本地校验失败" : report.status) }}</strong><span>{{ formatDateTime(report.createdAt) }} · {{ report.modelName }}</span></div>
+        <p class="parse-cause">{{ report.diagnostics?.localParse || report.errorMessageSanitized || "未记录本地解析结果" }}</p>
+        <p v-if="report.errorMessageSanitized" class="hint">请求错误：{{ report.errorMessageSanitized }}</p>
+        <details v-if="report.diagnostics?.responseText" class="parse-trace"><summary>模型原始响应</summary><pre>{{ report.diagnostics.responseText }}</pre></details>
+        <details v-if="report.diagnostics?.prompt.length" class="parse-trace"><summary>触发该结果的实际提示词</summary><pre v-for="(message, index) in report.diagnostics.prompt" :key="index"><strong>{{ message.role }}</strong>{{ message.content }}</pre></details>
+      </article>
+    </section>
   </div>
 </template>
 
@@ -175,6 +287,12 @@ async function runIntegrity(): Promise<void> {
   margin-bottom: var(--space-2);
 }
 
+.page-header { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px var(--space-4); }
+.page-header h1,.page-header > .hint { grid-column: 1; }
+.memory-actions { grid-column: 2; grid-row: 1 / span 2; display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
+.automation-state { display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 10px; }.automation-state.enabled { color: var(--success); }
+.eyebrow { color: var(--text-muted); font-size: 9px; font-weight: 700; letter-spacing: .14em; }
+
 .stats-bar {
   display: flex;
   gap: var(--space-6);
@@ -187,6 +305,19 @@ async function runIntegrity(): Promise<void> {
   color: var(--accent);
   font-family: var(--font-mono);
 }
+
+.memory-library,.memory-detail { padding: var(--space-5); }
+.memory-library > header,.memory-detail > header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-3); margin-bottom: var(--space-3); }
+.memory-library h2,.memory-detail h2 { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-lg); }
+.memory-library header p { margin: 4px 0 0; font-size: var(--text-xs); }
+.count-badge { color: var(--accent); font: 600 var(--text-sm) var(--font-mono); }
+.memory-list { display: grid; gap: 4px; max-height: 400px; overflow: auto; }
+.memory-row { min-width: 0; display: grid; grid-template-columns: 30px minmax(0,1fr) auto; align-items: center; gap: var(--space-3); padding: 9px; color: var(--text-primary); text-align: left; background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); cursor: pointer; }
+.memory-row:hover,.memory-row.selected { background: var(--bg-hover); border-color: var(--border-subtle); }
+.memory-row-level { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; color: var(--accent); background: var(--accent-dim); font: 700 11px var(--font-mono); }.level-s { color: var(--danger); background: var(--danger-dim); }.level-a { color: var(--warning); background: var(--warning-dim); }
+.memory-row-main { min-width: 0; display: grid; gap: 3px; }.memory-row-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }.memory-row-main small { color: var(--text-muted); font-size: 10px; }.empty-memory { padding: var(--space-4) 0; }
+.detail-content { padding: var(--space-4); margin: 0; border-left: 2px solid var(--accent); background: var(--bg-inset); white-space: pre-wrap; line-height: 1.65; font-size: var(--text-sm); }
+.detail-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin: 0; }.detail-grid > div { min-width: 0; padding: 9px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); }.detail-grid dt { display: flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 10px; }.detail-grid dd { margin: 4px 0 0; color: var(--text-primary); font-size: 11px; overflow-wrap: anywhere; }.detail-wide { grid-column: 1 / -1; }.detail-grid code { display: inline-block; margin: 2px 6px 2px 0; color: var(--accent); font: 10px var(--font-mono); }
 
 .search-panel {
   padding: var(--space-5);
@@ -285,4 +416,8 @@ async function runIntegrity(): Promise<void> {
   padding: var(--space-5);
   border-color: rgba(229, 100, 94, 0.3);
 }
+
+.integrity > .hint { font-size: var(--text-xs); }
+.parse-report { padding: var(--space-5); }.parse-report > header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }.parse-report h2 { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-lg); }.parse-report header p { margin: 4px 0 var(--space-3); font-size: var(--text-xs); }.parse-report-row { display: grid; gap: 6px; padding: var(--space-3) 0; border-top: 1px solid var(--border-subtle); }.parse-report-head { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-muted); font-size: 10px; }.parse-report-head strong { color: var(--danger); }.parse-cause { margin: 0; color: var(--text-primary); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }.parse-report-row > .hint { margin: 0; font-size: var(--text-xs); }.parse-trace { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); overflow: hidden; }.parse-trace summary { padding: 7px 9px; background: var(--bg-inset); color: var(--text-secondary); font-size: 10px; cursor: pointer; }.parse-trace pre { max-height: 260px; overflow: auto; margin: 0; padding: 9px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.5 var(--font-mono); }
+@media (max-width: 760px) { .page-header { grid-template-columns: 1fr; }.memory-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }.memory-row { grid-template-columns: 28px minmax(0,1fr); }.memory-row > .chip { grid-column: 2; justify-self: start; }.detail-grid { grid-template-columns: 1fr; }.detail-wide { grid-column: 1; } }
 </style>

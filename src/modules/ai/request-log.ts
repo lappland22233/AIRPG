@@ -7,6 +7,8 @@
 
 import type { RequestLog } from "@/types/ai";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { REQUEST_LOG_STORAGE_LIMIT_BYTES, fitRequestLogWithinBytes, requestLogSizeBytes } from "./request-log-storage";
+import { notifyLocalStorageUpdated } from "@/modules/save/storage-events";
 
 export async function writeRequestLog(
   entry: Omit<RequestLog, "id" | "requestId" | "createdAt">,
@@ -15,14 +17,24 @@ export async function writeRequestLog(
   const suffix = Math.random().toString(36).slice(2, 8);
   const log: RequestLog = {
     ...entry,
+    diagnostics: entry.diagnostics,
     id: `req_${now}_${suffix}`,
     requestId: `req_${now}_${suffix}`,
     createdAt: now,
   };
   try {
-    await requestLogsRepository.put(log);
+    const fitted = fitRequestLogWithinBytes(log);
+    await requestLogsRepository.put(fitted);
+    await enforceRequestLogStorageLimit();
+    return fitted;
   } catch {
     console.warn("[worldloom] 请求日志写入失败");
   }
   return log;
+}
+
+/** Reapply the total byte budget after a stored diagnostic is updated in place. */
+export async function enforceRequestLogStorageLimit(): Promise<void> {
+  await requestLogsRepository.pruneToByteLimit(REQUEST_LOG_STORAGE_LIMIT_BYTES, requestLogSizeBytes);
+  notifyLocalStorageUpdated();
 }

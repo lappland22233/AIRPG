@@ -145,12 +145,27 @@ describe("AI 用量记账（失败调用与汇总）", () => {
     expect(report.cachedReadTokens).toBe(400);
     expect(report.cacheHitRate).toBeCloseTo(0.8, 5);
     expect(report.last?.status).toBe("error");
+    const failedCall = report.recent.find((row) => row.status === "error");
+    expect(failedCall?.errorType).toBe("http_5xx");
+    expect(failedCall?.errorMessageSanitized).toBeTruthy();
     expect(report.byModel).toEqual([
       { modelName: "gpt-test", requests: 2, promptTokens: 500, completionTokens: 120, cachedReadTokens: 400 },
     ]);
     // 其它时间线不计入
     const other = await loadUsageReport(world.id, "main-other");
     expect(other.requests).toBe(0);
+
+    await requestLogsRepository.put({
+      id: "worldgen-log", requestId: "worldgen-log", worldId: world.id, timelineId: "world-gen",
+      providerId: "openai-compatible", modelName: "gpt-test", promptVersion: "world-gen-v2",
+      channel: "world-gen", usage: { promptTokens: 20, completionTokens: 5 }, durationMs: 100,
+      status: "success", retryCount: 0, createdAt: Date.now(),
+      diagnostics: { prompt: [{ role: "user", content: "测试设定" }], responseText: "{}", localParse: "解析通过" },
+    });
+    const worldReport = await loadUsageReport(world.id, runtime.timelineId, { scope: "world" });
+    expect(worldReport.requests).toBe(3);
+    expect(worldReport.scope).toBe("world");
+    expect(worldReport.recent.find((row) => row.id === "worldgen-log")?.diagnostics?.localParse).toBe("解析通过");
   });
 
   it("供应商未返回缓存字段时命中率显示为未知（不冒充 0）", async () => {
@@ -260,7 +275,7 @@ describe("AiService 端到端（Mock API）", () => {
     const story = { narration: "码头商人把铜护符推过柜台，指节在木面上磕出一声闷响。", proposedEvents: [] };
     const chunks = [
       `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(0, 10).replace(/"/g, '\\"')}"}}]}\n\n`,
-      `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(10).replace(/"/g, '\\"')}"},"finish_reason":"stop"}]}\n\n`,
+      `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(10).replace(/"/g, '\\"')}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":120,"completion_tokens":24}}\n\n`,
       "data: [DONE]\n\n",
     ];
     const stream = new ReadableStream({
@@ -280,6 +295,13 @@ describe("AiService 端到端（Mock API）", () => {
     // 流式增量是「纯旁白文本」（从 JSON 的 narration 字段增量解码），不是原始 JSON
     expect(deltas.join("")).toBe(story.narration);
     expect(result.response.narration).toBe(story.narration);
+    expect(result.log.timeToFirstTokenMs).toBeDefined();
+    expect(result.log.generationDurationMs).toBeDefined();
+    expect(result.log.diagnostics?.prompt.length).toBeGreaterThan(0);
+    expect(result.log.diagnostics?.responseText).toContain(story.narration);
+    expect(result.log.diagnostics?.localParse).toContain("Schema 通过");
+    const report = await loadUsageReport(world.id, runtime.timelineId);
+    expect(report.averageTokensPerSecond).toBeGreaterThan(0);
   });
 
   it("P2-10 流式只跑首次尝试：质量重试不再回吐拼接文本，且日志记录 retryCount", async () => {

@@ -3,7 +3,7 @@ import type { RequestLog } from "@/types/ai";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
 import { fitRequestLogWithinBytes, requestLogSizeBytes } from "@/modules/ai/request-log-storage";
-import { compressRequestLogs } from "@/modules/ai/request-log-management";
+import { clampPageIndex, compressRequestLogs } from "@/modules/ai/request-log-management";
 
 function log(id: string, createdAt: number, prompt = ""): RequestLog {
   return {
@@ -15,6 +15,13 @@ function log(id: string, createdAt: number, prompt = ""): RequestLog {
 
 describe("AI 调用记录按字节管理", () => {
   beforeEach(resetDatabase);
+
+  it("刷新或删除后把页码夹回仍有记录的最后一页", () => {
+    // 51 条记录时第 2 页只有一条；删掉后 50 条只剩 1 页。
+    expect(clampPageIndex(1, 1)).toBe(0);
+    expect(clampPageIndex(1, 2)).toBe(1);
+    expect(clampPageIndex(0, 0)).toBe(0);
+  });
 
   it("正常大小记录保留完整提示词和响应，不按字符数预先截断", () => {
     const original = log("normal", 1, "世界设定".repeat(10_000));

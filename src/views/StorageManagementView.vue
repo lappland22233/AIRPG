@@ -6,6 +6,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { estimateStorageUsage } from "@/modules/save/maintenance-service";
 import {
   compressRequestLogs,
+  clampPageIndex,
   deleteRequestLogs,
   formatStorageBytes,
   loadRequestLogStorageReport,
@@ -135,6 +136,10 @@ function datedName(prefix: string): string {
 }
 
 watch([filterText, statusFilter], () => { page.value = 0; });
+watch(pageCount, (count) => {
+  // A refresh or deletion can remove the last row on the current page.
+  page.value = clampPageIndex(page.value, count);
+});
 onMounted(() => { void refresh(); });
 </script>
 

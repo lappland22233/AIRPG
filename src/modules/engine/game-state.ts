@@ -321,6 +321,18 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       if (runtime) runtime.visitedCount += 1;
       break;
     }
+    case "NPC_MOVED": {
+      const npc = state.characters.get(String(p.characterId));
+      if (!npc || npc.kind !== "npc" || !npc.alive) break;
+      npc.locationId = String(p.toLocationId);
+      const runtime = state.locationRuntime.get(npc.locationId);
+      if (runtime) {
+        runtime.visitedCount += 1;
+        runtime.lastVisitedAt = state.worldTime;
+        runtime.occurredEventIds.push(event.id);
+      }
+      break;
+    }
     case "LOCATION_ADDED": {
       // AI 随剧情新增地点（auto 层级）。归约是**幂等**的：同 id 已存在则整体忽略
       // ——重放/快照叠加都会再次遇到同一事件，重复 push 会造成地点重复与连接翻倍。

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AiConfig, GameEvent, MemoryRecord } from "@/types";
+import type { AiConfig, GameEvent, MemoryRecord, RequestLog } from "@/types";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -27,8 +27,20 @@ function memory(overrides: Partial<MemoryRecord> = {}): MemoryRecord {
   };
 }
 
-function modelResponse(memories: unknown[]): Response {
-  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ memories }) } }], usage: { prompt_tokens: 120, completion_tokens: 40 } }), { status: 200 });
+function modelResponse(memories: unknown[], extra: Record<string, unknown> = {}): Response {
+  return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ memories, ...extra }) } }], usage: { prompt_tokens: 120, completion_tokens: 40 } }), { status: 200 });
+}
+
+function narrationConflictLog(): RequestLog {
+  return {
+    id: "req_narration_conflict", requestId: "req_narration_conflict", worldId: "world-1", timelineId: "main",
+    providerId: "openai-compatible", modelName: "gpt-test", promptVersion: "narration-v2", channel: "narration",
+    usage: {}, durationMs: 50, status: "success", retryCount: 0, createdAt: 2,
+    diagnostics: {
+      prompt: [{ role: "user", content: "本轮状态与行动" }], responseText: "{}", localParse: "解析通过",
+      narrativeConflicts: [{ turnId: "turn-old", kind: "item_not_owned", detail: "叙述声称消耗了玩家未持有的药剂", action: "reject" }],
+    },
+  };
 }
 
 describe("AI 记忆整理与完整性修复", () => {
@@ -78,5 +90,65 @@ describe("AI 记忆整理与完整性修复", () => {
     expect(result.restoredSuperseded).toBe(1);
     expect(await memoriesRepository.get("memory-1")).toMatchObject({ status: "active", content: "玩家答应护送商队。", sourceEventIds: ["event-valid"] });
     expect((await memoriesRepository.get("memory-1"))?.supersededBy).toBeUndefined();
+  });
+
+  it("没有来源证据时不把无取代者的 superseded 记忆恢复为 active", async () => {
+    await memoriesRepository.put(memory({ status: "superseded", sourceEventIds: [], importanceLevel: "A" }));
+    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", sourceEventIds: ["invented"] }])));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    expect(result.disputedWithoutEvidence).toBe(1);
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({ status: "disputed", sourceEventIds: [], factKind: "speculation" });
+  });
+
+  it("AI 整理期间事件提交 supersede 记忆时，只合并标签等元数据", async () => {
+    await memoriesRepository.put(memory({ status: "active", sourceEventIds: ["event-valid"] }));
+    let releaseResponse!: (response: Response) => void;
+    let markFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    vi.stubGlobal("fetch", vi.fn(() => {
+      markFetchStarted();
+      return new Promise<Response>((resolve) => { releaseResponse = resolve; });
+    }));
+
+    const pending = manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+    await fetchStarted;
+    await memoriesRepository.put(memory({
+      status: "superseded", supersededBy: "memory-2", validUntil: 20,
+      sourceEventIds: ["event-valid"], tags: ["事件提交"] as string[],
+    }));
+    releaseResponse(modelResponse([{ id: "memory-1", tags: ["AI 分类"], sourceEventIds: ["event-valid"] }]));
+    await pending;
+
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({
+      status: "superseded", supersededBy: "memory-2", validUntil: 20, tags: ["AI 分类"],
+    });
+  });
+
+  it("把本时间线的叙述冲突送入记忆反思并记录校验后的关联报告", async () => {
+    await memoriesRepository.put(memory({ sourceEventIds: ["event-valid"] }));
+    const sourceLog = narrationConflictLog();
+    await requestLogsRepository.put(sourceLog);
+    let promptInput: { narrativeConflicts: Array<{ id: string; kind: string; detail: string }> } | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      promptInput = JSON.parse(body.messages[1].content) as typeof promptInput;
+      return modelResponse(
+        [{ id: "memory-1", importance: 0.8, importanceLevel: "A", tags: ["承诺"], sourceEventIds: ["event-valid"] }],
+        { narrativeConflictReflections: [{ conflictId: `${sourceLog.id}:0`, relatedMemoryIds: ["memory-1", "unknown-memory"], assessment: "该叙述与来源记忆无关，不能据此改写承诺事实。" }] },
+      );
+    }));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    expect(promptInput?.narrativeConflicts).toEqual([expect.objectContaining({
+      id: `${sourceLog.id}:0`, kind: "item_not_owned", detail: "叙述声称消耗了玩家未持有的药剂",
+    })]);
+    expect(result.narrativeConflictsReviewed).toBe(1);
+    const managementLog = (await requestLogsRepository.recent("world-1", 10)).find((log) => log.channel === "memory");
+    expect(managementLog?.diagnostics?.narrativeConflictReflections).toEqual([{
+      conflictId: `${sourceLog.id}:0`, relatedMemoryIds: ["memory-1"], assessment: "该叙述与来源记忆无关，不能据此改写承诺事实。",
+    }]);
   });
 });

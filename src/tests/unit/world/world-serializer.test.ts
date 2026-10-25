@@ -38,6 +38,7 @@ describe("world-serializer", () => {
       const parsed = parseWorldJson(serializeWorld(world));
       expect(parsed.ok).toBe(true);
       expect(validateWorld(parsed.world!).errors).toEqual([]);
+      expect(world.ruleset.endingConditions).toEqual([]);
     }
   });
 });

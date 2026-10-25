@@ -82,12 +82,13 @@ export function buildCombinedOutputConstraintText(state: GameState, maxOutputTok
   ].join("\n");
 }
 
-/** 组装三段式 Prompt（不含记忆检索；记忆注入见 context-builder） */
+/** 组装分层 Prompt（不含记忆检索；记忆注入见 context-builder） */
 export function buildCombinedPrompt(state: GameState, action: GameAction, config: AiConfig): BuiltPrompt {
   const messages: PromptMessage[] = [
     buildCombinedStablePrefixMessage(state),
-    { role: "user", content: `${buildStateSceneText(state)}\n\n${buildPlayerActionText(action)}` },
-    { role: "user", content: buildCombinedOutputConstraintText(state, config.maxOutputTokens) },
+    { role: "system", content: buildCombinedOutputConstraintText(state, config.maxOutputTokens) },
+    { role: "user", content: buildStateSceneText(state) },
+    { role: "user", content: buildPlayerActionText(action) },
   ];
   return {
     messages,

@@ -58,13 +58,17 @@ function baseConfig(): AiConfig {
   };
 }
 
-function queueResponses(payloads: unknown[]): void {
-  let index = 0;
+function stubChannelResponses(responses: Partial<Record<"dialogue" | "interaction" | "narration", unknown[]>>): void {
+  const indexes: Record<"dialogue" | "interaction" | "narration", number> = { dialogue: 0, interaction: 0, narration: 0 };
   vi.stubGlobal(
     "fetch",
-    vi.fn(async () => {
-      const payload = payloads[Math.min(index, payloads.length - 1)];
-      index += 1;
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
+      const channel = system.includes("镜头叙述者") ? "narration" : system.includes("交谈行动规划 agent") ? "interaction" : "dialogue";
+      const payloads = responses[channel] ?? [{ foo: "unexpected request" }];
+      const payload = payloads[Math.min(indexes[channel], payloads.length - 1)];
+      indexes[channel] += 1;
       return new Response(
         JSON.stringify({
           choices: [{ message: { content: JSON.stringify(payload) } }],
@@ -104,13 +108,13 @@ describe("双通道叙事（Store 接线）", () => {
     });
     await gameRuntime.spawnCharacter(npc);
 
-    queueResponses([
-      { narration: NARRATION, proposedEvents: [] },
-      {
+    stubChannelResponses({
+      dialogue: [{
         lines: [{ characterId: npc.id, text: "今天潮水不错。", emotion: "平静" }],
         favorDelta: [{ characterId: npc.id, delta: 3, reason: "搭话" }],
-      },
-    ]);
+      }],
+      narration: [{ narration: NARRATION, proposedEvents: [] }],
+    });
 
     const result = await game.submitAction("talk", { topic: "海雾" }, [npc.id]);
     expect(result.ok).toBe(true);
@@ -136,7 +140,10 @@ describe("双通道叙事（Store 接线）", () => {
     const npc = createNpcCharacter(world, timelineId, { name: "老盐", locationId: player.locationId });
     await gameRuntime.spawnCharacter(npc);
 
-    queueResponses([{ narration: NARRATION, proposedEvents: [] }, { foo: "bar" }]);
+    stubChannelResponses({
+      dialogue: [{ foo: "bar" }, { foo: "bar" }],
+      narration: [{ narration: NARRATION, proposedEvents: [] }],
+    });
 
     const result = await game.submitAction("talk", { topic: "海雾" }, [npc.id]);
     expect(result.ok).toBe(true);

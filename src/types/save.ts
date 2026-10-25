@@ -111,6 +111,12 @@ export interface NarrativeEntry {
   turnId: TurnId;
   seq: number;
   sceneTitle?: string;
+  /** 行动结算时玩家所在地点，用于按地点折叠历史（旧记录缺省）。 */
+  locationId?: EntityId;
+  /** 玩家本轮实际输入，保留连续对话的上下文与历史。 */
+  playerMessage?: string;
+  /** 本轮明确交互对象，NPC 没有发言时也能归入人物历史。 */
+  targetCharacterIds?: EntityId[];
   narration: string;
   dialogue: Array<{ characterId: EntityId; text: string; emotion?: string }>;
   eventIds: EventId[];

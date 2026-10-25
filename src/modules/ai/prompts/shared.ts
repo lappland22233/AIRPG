@@ -66,11 +66,37 @@ export function worldRulesSection(state: GameState): string {
     `- 暴击: ${(rules.formulas.critChance * 100).toFixed(0)}% / ×${rules.formulas.critMultiplier}`,
     `- 经验: ${rules.formulas.expRequired}，等级上限 ${rules.formulas.levelCap}`,
     "",
+    locationRelationsSection(state),
+    "",
+    builtInActionToolsSection(),
+    "",
     buildStoryBaseline(state),
     "",
     `【叙事配置】语言 ${world.narrativeConfig.language}；长度 ${narrationLengthTarget(state)} 字；节奏 ${world.narrativeConfig.pacing}；冲突强度 ${world.narrativeConfig.conflictIntensity}`,
   ];
   return lines.join("\n");
+}
+
+/** Stable location graph: keep authored place and route relationships in the system prefix. */
+export function locationRelationsSection(state: GameState): string {
+  const nameOf = (id: string): string => state.world.locations.find((location) => location.id === id)?.name ?? id;
+  const locations = state.world.locations.slice(0, 24).map((location) => `- ${location.name} [${location.id}]`);
+  const routes = state.world.connections.slice(0, 36).map((route) =>
+    `- ${nameOf(route.fromId)} [${route.fromId}] → ${nameOf(route.toId)} [${route.toId}]${route.bidirectional ? "（双向）" : ""}`,
+  );
+  return ["【地点与路线关系·固定设定】", ...(locations.length ? locations : ["- 尚未设定地点"]), "路线：", ...(routes.length ? routes : ["- 尚未设定路线"])].join("\n");
+}
+
+/** Fixed action-tool contract. Tools propose player choices; the engine owns every state change. */
+export function builtInActionToolsSection(): string {
+  return [
+    "【内置行动工具·固定规则】",
+    "游戏状态只能通过结构化事件或已登记行动交给本地规则引擎修改；自然语言叙述不是状态写入接口。",
+    "需要玩家作决定的后续行动，放入 suggestedChoices；它们只会显示为可选按钮，只有玩家点击后才执行。",
+    "可建议的行动：move(toLocationId)、recruit_companion(characterId)、trade(give/receive gold or items)、start_combat(targetIds)、dismiss_companion(characterId)、summon_companion(characterId)。",
+    "NPC 到场使用 NPC_ADDED；NPC 离场/换地点使用 NPC_MOVED；NPC 接受明确的同行邀请时可提议 COMPANION_RECRUITED。所有事件先经本地 Schema、权限与世界状态校验。",
+    "start_combat 是玩家确认的行动选项，不是 AI 可直接写入的战斗事件；交易也必须经玩家确认和原子规则结算。",
+  ].join("\n");
 }
 
 /**
@@ -274,7 +300,7 @@ export function referenceRules(state: GameState): string[] {
     rules.aiMayProposeIrreversibleEvents
       ? "- 允许提议不可逆事件（仍需玩家确认）。"
       : "- 禁止提议不可逆事件（死亡、永久失去等）。",
-    "- 引用一律用上文给出的 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
+    "- 引用必须使用本轮权威状态快照中的既有 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
       "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
     "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略，不必为此担心。",
     "- 即兴空间：按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、ITEM_ADDED（新物品）、" +

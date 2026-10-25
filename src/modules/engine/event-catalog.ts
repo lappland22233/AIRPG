@@ -259,6 +259,13 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "conditional",
   },
   {
+    type: "NPC_MOVED",
+    description: "NPC 离开当前地点或移至另一处相连地点；位置变化经规则引擎校验后记录",
+    payloadSchema: object({ characterId: idStr, fromLocationId: idStr, toLocationId: idStr, reason: str }, ["characterId", "fromLocationId", "toLocationId", "reason"]),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
     type: "COMPANION_DISMISSED",
     description: "队友离队：从队伍中移除（离开、散伙、被赶走、契约终止等），reason 里写清原因。",
     payloadSchema: object({ characterId: idStr, reason: str }, ["characterId"]),

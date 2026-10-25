@@ -37,7 +37,7 @@ import { buildGreetings } from "@/modules/relations/greetings";
 import { negotiateTrade as negotiateTradeWithAi, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
-import type { AIStoryResponse, AiConfig, CharacterState, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
+import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
 import type { AiProposalRecord } from "@/types/save";
 
 export interface ActionResult {
@@ -56,6 +56,8 @@ export const useGameStore = defineStore("game", () => {
   const quests = ref<QuestState[]>([]);
   const locations = ref<LocationRuntime[]>([]);
   const entries = ref<NarrativeEntry[]>([]);
+  /** 显示已通过本地清洗的并行 AI 输出，不写入存档，最终条目提交后清除。 */
+  const generationPreview = ref<{ narration: string; dialogue: DialogueLine[]; suggestedChoices: AiActionChoice[] } | null>(null);
   const worldTime = ref(0);
   const turnCount = ref(0);
   const lastEventSeq = ref(0);
@@ -841,6 +843,11 @@ export const useGameStore = defineStore("game", () => {
   ): Promise<NarrativeEntry> {
     const state = runtime!.getState();
     const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, events, state);
+    const actionSnapshot = lastAction.value;
+    const playerText = actionSnapshot?.parameters.message ?? actionSnapshot?.parameters.intent;
+    entry.playerMessage = typeof playerText === "string" && playerText.trim() ? playerText.trim().slice(0, 1000) : undefined;
+    const targetCharacters = actionSnapshot?.targetIds.filter((id) => state.characters.get(id)?.kind === "npc") ?? [];
+    entry.targetCharacterIds = targetCharacters.length ? [...targetCharacters] : undefined;
     /** 本地叙述器草稿：AI 叙事被冲突判为拒绝时回退到它（叙事不得与权威事实矛盾） */
     const localDraft = entry.narration;
     const landProposalsEnabled = options.landProposals !== false;
@@ -857,6 +864,9 @@ export const useGameStore = defineStore("game", () => {
       eventTypes: item.eventTypes ?? [],
       npcActions: (item.dialogue ?? []).filter((line) => line.text.length >= 6).map((line) => line.text),
       sceneTitle: item.sceneTitle,
+      playerMessage: item.playerMessage,
+      targetCharacterIds: item.targetCharacterIds,
+      dialogue: item.dialogue.map((line) => ({ characterId: line.characterId, text: line.text })),
     }));
     // 每个 NPC 最近三条台词：让对白通道避免口头禅复读（只取长度 ≥6 的有效台词）
     const recentNpcLines: Record<string, string[]> = {};
@@ -872,6 +882,7 @@ export const useGameStore = defineStore("game", () => {
       try {
         abortController = new AbortController();
         generating.value = true;
+        generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
         const action: GameAction = {
           id: uuid(),
           turnId,
@@ -901,8 +912,17 @@ export const useGameStore = defineStore("game", () => {
           narrativeHistory,
           eventTypes: events.map((event) => event.type),
           recentNpcLines,
-          onDelta: () => {
-            // 流式增量只用于触发滚动；旁白正文在解析成功后一次性写入（避免原始 JSON 泄漏）
+          onDelta: (delta) => {
+            // 服务端已从 JSON 流中抽取纯旁白；预览不落库，解析失败时不会污染历史。
+            if (generationPreview.value) generationPreview.value.narration += delta;
+            revision.value += 1;
+          },
+          onDialogueReady: (partial) => {
+            // 对白 agent 独立校验完成后马上显示，不等待旁白的质量重试。
+            if (generationPreview.value) {
+              generationPreview.value.dialogue = partial.lines;
+              generationPreview.value.suggestedChoices = partial.suggestedChoices;
+            }
             revision.value += 1;
           },
         });
@@ -1011,6 +1031,7 @@ export const useGameStore = defineStore("game", () => {
     }
     await narrativeHistoryRepository.put(entry);
     entries.value = [...entries.value, entry];
+    generationPreview.value = null;
     // favorDelta 落地在叙事条目落库之后：落地失败只丢好感度批次，玩家回合与叙事绝不回滚
     if (landProposalsEnabled && favorDelta && favorDelta.length > 0) {
       try {
@@ -1100,6 +1121,7 @@ export const useGameStore = defineStore("game", () => {
     quests.value = [];
     locations.value = [];
     entries.value = [];
+    generationPreview.value = null;
     proposals.value = [];
     endingId.value = null;
     revision.value += 1;
@@ -1118,6 +1140,7 @@ export const useGameStore = defineStore("game", () => {
     refreshUsage,
     refreshAiConfig,
     entries,
+    generationPreview,
     worldTime,
     turnCount,
     lastEventSeq,

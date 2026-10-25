@@ -80,6 +80,24 @@ export interface DialogueLine {
 export interface DialogueResponse {
   lines: DialogueLine[];
   favorDelta?: FavoriteDelta[];
+  /** 对话中的可选内置行动；只展示为玩家选择，不会由台词直接改状态。 */
+  suggestedChoices?: AiActionChoice[];
+}
+
+export interface AIInteractionResponse {
+  proposedEvents: AIStoryResponse["proposedEvents"];
+  suggestedChoices?: AiActionChoice[];
+}
+
+export interface AiActionChoice {
+  id: string;
+  text: string;
+  action: {
+    type: string;
+    actorId?: EntityId;
+    targetIds?: EntityId[];
+    parameters?: Record<string, unknown>;
+  };
 }
 
 /** 好感度变化建议（对白通道专用；不是事件提议） */
@@ -103,7 +121,7 @@ export interface AIStoryResponse {
     reason: string;
     importance: number;
   }>;
-  suggestedChoices?: Array<{ id: string; text: string; action: GameAction }>;
+  suggestedChoices?: AiActionChoice[];
   continuityNotes?: Array<{ subjectIds: EntityId[]; claim: string; sourceEventIds?: EventId[] }>;
   unresolvedQuestions?: string[];
   /**
@@ -142,7 +160,7 @@ export interface RequestLog {
   modelName: string;
   promptVersion: string;
   /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
-  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade" | "memory";
+  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory";
   usage: TokenUsage;
   durationMs: number;
   /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */
@@ -172,6 +190,21 @@ export interface RequestDiagnostics {
   responseText: string;
   localParse: string;
   truncated?: boolean;
+  /** 本地叙事一致性检查发现的问题；这些是模型输出的诊断，不是权威世界事实。 */
+  narrativeConflicts?: Array<{
+    id?: string;
+    turnId?: TurnId;
+    createdAt?: number;
+    kind: string;
+    detail: string;
+    action: "reject" | "revise";
+  }>;
+  /** 记忆整理 AI 将叙事冲突与当前批次记忆对照后的只读反思记录。 */
+  narrativeConflictReflections?: Array<{
+    conflictId: string;
+    relatedMemoryIds: string[];
+    assessment: string;
+  }>;
 }
 
 /** 供应商适配器接口 */

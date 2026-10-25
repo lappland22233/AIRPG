@@ -86,6 +86,13 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         parts.push(`你前往${locationName(state, String(p.toLocationId))}。`);
         sceneTitle = locationName(state, String(p.toLocationId));
         break;
+      case "NPC_MOVED": {
+        const npcName = nameOf(state, String(p.characterId));
+        const destination = locationName(state, String(p.toLocationId));
+        parts.push(`${npcName}离开了这里，前往${destination}。`);
+        sceneTitle = destination;
+        break;
+      }
       case "PLAYER_INTENT_DECLARED":
         parts.push(`你尝试：${String(p.intent)}。这次尝试已记录，结果尚未判定。`);
         break;
@@ -93,9 +100,8 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         const npcId = String(p.characterId);
         const speaker = nameOf(state, npcId);
         const topic = String(p.topic ?? "").trim();
-        const message = String(p.message ?? "").trim();
         dialogue.push({ characterId: npcId, text: localLineFor(state, npcId, topic, event.seq) });
-        parts.push(message ? `你对${speaker}说：“${message}”` : `你与${speaker}交谈。`);
+        parts.push(`你与${speaker}交谈。`);
         break;
       }
       case "RELATION_CHANGED": {
@@ -212,6 +218,7 @@ export function buildNarrativeEntry(
     turnId,
     seq: lastSeq,
     sceneTitle: narration.sceneTitle,
+    locationId: findPlayerIn(state.characters.values())?.locationId,
     narration: narration.narration,
     dialogue: narration.dialogue,
     eventIds: events.map((e) => e.id),

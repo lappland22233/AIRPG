@@ -20,7 +20,7 @@ describe("结局触发", () => {
     await resetDatabase();
   });
 
-  it("主线完成后回到灯塔触发「雾散天明」，只触发一次且可重建", async () => {
+  it("默认世界主线完成后仍可继续游玩，不自动触发终结", async () => {
     const world = buildGrayHarborWorld();
     const runtime = await startTemplateWorld(world);
     const playerId = runtime.getPlayer()!.id;
@@ -38,7 +38,6 @@ describe("结局触发", () => {
       parameters: { questId: mainQuest.id, objectiveId: "find-missing", progress: 1 },
     });
 
-    // 主线完成但人不在灯塔：结局未达成
     expect(runtime.getState().quests.get(mainQuest.id)!.status).toBe("completed");
     expect(runtime.getState().currentEndingId).toBeUndefined();
 
@@ -47,16 +46,16 @@ describe("结局触发", () => {
       actorId: playerId,
       parameters: { toLocationId: locationNamed(world, "旧灯塔").id },
     });
-    expect(runtime.getState().currentEndingId).toBe("ending-dawn");
+    expect(runtime.getState().currentEndingId).toBeUndefined();
 
-    // 继续行动不会重复触发
+    // 默认模板没有自动结束规则，玩家仍能在后续回合行动。
     await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
     const events = await new EventStore(world.id, mainTimelineId(world.id)).loadAll();
-    expect(events.filter((e) => e.type === "ENDING_TRIGGERED")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "ENDING_TRIGGERED")).toHaveLength(0);
 
-    // 刷新重载后由事件溯源恢复
+    // 重载后仍然没有被强制结束。
     const reloaded = await GameRuntime.load(world.id);
-    expect(reloaded!.getState().currentEndingId).toBe("ending-dawn");
+    expect(reloaded!.getState().currentEndingId).toBeUndefined();
   });
 
   it("条件为空的结局规则不会在开局自动触发", async () => {

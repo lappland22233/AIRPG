@@ -123,7 +123,7 @@ export const router = createRouter({
   },
 });
 
-const BASE_TITLE = "lappland Engine";
+const BASE_TITLE = "Worldloom Engine";
 
 router.afterEach((to) => {
   const title = to.meta.title as string | undefined;

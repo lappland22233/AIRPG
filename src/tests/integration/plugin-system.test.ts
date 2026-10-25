@@ -15,7 +15,7 @@ import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-dat
 import { exportSaveJson, importSaveFile } from "@/modules/save";
 import type { PluginModule, WorldDefinition } from "@/types";
 
-const EXAMPLE_ID = "lappland.example.alchemy-pack";
+const EXAMPLE_ID = "worldloom.example.alchemy-pack";
 
 let world: WorldDefinition;
 let runtime: GameRuntime;

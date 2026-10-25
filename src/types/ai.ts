@@ -49,14 +49,42 @@ export interface AiConfig {
   extraParams: Record<string, unknown>;
   modelProfile: ModelProfile;
   cacheConfig: ProviderCacheConfig;
+  /**
+   * 叙事生成方式（2026-10-20 拆分）：
+   * - `split`（默认）：旁白与对白两次独立调用，旁白禁止台词、对白禁止复述旁白；
+   * - `combined`：旧的一次调用同时产出旁白与对白，省费用/延迟，但容易互相污染。
+   * 旧配置没有此字段时按 `split` 处理（见 ai-config-resolver 的 normalize）。
+   */
+  narrativeMode?: "split" | "combined";
   createdAt: number;
   updatedAt: number;
 }
 
-/** AI 结构化输出（推荐格式） */
+/** 对白通道输出：只含在场 NPC 台词与好感度建议 */
+export interface DialogueLine {
+  characterId: EntityId;
+  text: string;
+  emotion?: string;
+}
+
+export interface DialogueResponse {
+  lines: DialogueLine[];
+  favorDelta?: FavoriteDelta[];
+}
+
+/** 好感度变化建议（对白通道专用；不是事件提议） */
+export interface FavoriteDelta {
+  characterId: EntityId;
+  /** 单条建议幅度，-10..10；引擎会截断 */
+  delta: number;
+  /** 变化理由（进日志与记忆） */
+  reason?: string;
+}
+
+/** AI 结构化输出（单次模式 + 拆分模式的合并结果；推荐格式） */
 export interface AIStoryResponse {
   narration: string;
-  dialogue?: Array<{ characterId: EntityId; text: string; emotion?: string }>;
+  dialogue?: DialogueLine[];
   proposedEvents: Array<{
     type: string;
     actorId?: EntityId;
@@ -72,13 +100,7 @@ export interface AIStoryResponse {
    * 好感度变化建议：AI 根据本轮对话判断 NPC 对玩家好感的升降。
    * **不是事件提议**（不走四级权限），由引擎转译成 `FAVORABILITY_CHANGED` 落地。
    */
-  favorDelta?: Array<{
-    characterId: EntityId;
-    /** 单条建议幅度，-10..10；引擎会截断 */
-    delta: number;
-    /** 变化理由（进日志与记忆） */
-    reason?: string;
-  }>;
+  favorDelta?: FavoriteDelta[];
 }
 
 /** 事件权限分级 */
@@ -109,6 +131,8 @@ export interface RequestLog {
   providerId: string;
   modelName: string;
   promptVersion: string;
+  /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
+  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade";
   usage: TokenUsage;
   durationMs: number;
   status: "success" | "error" | "aborted" | "timeout";

@@ -49,7 +49,7 @@ export async function runNarrativeHooks(
       }
       if (result.narration) merged.narration = result.narration;
     } catch (error) {
-      console.warn(`[lappland] 叙事钩子 ${hook.id} 执行失败：`, error);
+      console.warn(`[worldloom] 叙事钩子 ${hook.id} 执行失败：`, error);
     }
   }
   return merged;

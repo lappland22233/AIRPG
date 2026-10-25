@@ -53,6 +53,8 @@ function baseConfig(): AiConfig {
       supportsJsonMode: true, supportsPromptCaching: "unknown", supportsStreaming: true, currency: "USD",
     },
     cacheConfig: { supportsCaching: "unknown" },
+    // 本文件覆盖 favorDelta 落地与打招呼注入（与生成方式无关），用单次模式保持既有断言口径
+    narrativeMode: "combined",
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };

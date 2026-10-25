@@ -20,8 +20,9 @@ import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
-import { buildNarrativeEntry } from "@/modules/narrative/local-narrator";
+import { buildLocalDialogue, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
+import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 import { aiService } from "@/modules/ai/ai-service";
@@ -32,7 +33,6 @@ import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 import { buildGreetings } from "@/modules/relations/greetings";
-import { detectVagueness, sanitizeNarration } from "@/modules/narrative/style-guard";
 import { negotiateTrade as negotiateTradeWithAi, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
@@ -485,7 +485,7 @@ export const useGameStore = defineStore("game", () => {
     try {
       usage.value = await loadUsageReport(worldId.value, timelineId.value);
     } catch (e) {
-      console.warn("[lappland] 读取 AI 用量失败：", e);
+      console.warn("[worldloom] 读取 AI 用量失败：", e);
     }
   }
 
@@ -536,7 +536,7 @@ export const useGameStore = defineStore("game", () => {
     if (landable.length > 0) {
       const check = verifyProposalEvents(landable, runtime.getState());
       for (const r of check.rejected) {
-        console.warn(`[lappland] AI 提议被复核剔除（${r.event.type}）：${r.reason}`);
+        console.warn(`[worldloom] AI 提议被复核剔除（${r.event.type}）：${r.reason}`);
       }
       // P2-6：复核剔除不再只写 console——显式提示玩家「哪些提议没落地、为什么」
       if (check.rejected.length > 0) {
@@ -547,7 +547,7 @@ export const useGameStore = defineStore("game", () => {
       }
       const reachable = await filterUnreachableKnowledge(check.accepted);
       for (const dropped of reachable.dropped) {
-        console.warn(`[lappland] AI 提议被知识可达性检查剔除：${dropped}`);
+        console.warn(`[worldloom] AI 提议被知识可达性检查剔除：${dropped}`);
       }
       if (reachable.dropped.length > 0) {
         toast.show(`AI 有 ${reachable.dropped.length} 条知识注入缺少可靠来源，已剔除`, "warning");
@@ -572,7 +572,7 @@ export const useGameStore = defineStore("game", () => {
           }
         } catch (e) {
           // schema / 归约抛错 → 整批丢弃（草稿销毁、内存状态与事件日志不变），保留本地叙事
-          console.warn("[lappland] AI 提议落地失败，已忽略：", e);
+          console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
           toast.show("AI 提议落地失败，已忽略", "warning");
         }
       }
@@ -600,11 +600,11 @@ export const useGameStore = defineStore("game", () => {
     // 3) restricted 与校验拒绝：仅记原因（不入库、不落地）
     for (const d of validated.decisions) {
       if (d.decision.tier === "restricted") {
-        console.warn(`[lappland] AI 提议被拒（restricted）：${d.event.type}——${d.decision.reason}`);
+        console.warn(`[worldloom] AI 提议被拒（restricted）：${d.event.type}——${d.decision.reason}`);
       }
     }
     for (const r of validated.rejected) {
-      console.warn(`[lappland] AI 提议未通过输出校验（${r.event.type}）：${r.reason}`);
+      console.warn(`[worldloom] AI 提议未通过输出校验（${r.event.type}）：${r.reason}`);
     }
 
     // replacePendingForTurn 按 turnId 整体替换 pending 卡片（已决保留）；空数组时显式清空该回合 pending
@@ -717,7 +717,7 @@ export const useGameStore = defineStore("game", () => {
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       // schema / 归约抛错 → 整批（单条）丢弃：内存状态与事件日志不变，叙事条目不受影响
-      console.warn("[lappland] AI 提议落地失败，已忽略：", e);
+      console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
       toast.show("AI 提议落地失败，已忽略", "warning");
       return { ok: false, error: (e as Error).message };
     }
@@ -834,6 +834,25 @@ export const useGameStore = defineStore("game", () => {
     let validated: ValidatedProposal | null = null;
     // favorDelta（AI 对话好感度变化；轻校验后转译成 FAVORABILITY_CHANGED 落地，见 landFavorDelta）
     let favorDelta: AIStoryResponse["favorDelta"];
+    /** AI 旁白是否真正采用（失败/冲突/空转时保持 false，用于补本地对白） */
+    let aiApplied = false;
+    // 历史窗口（P0-1）：最近 8 条叙事 → 重复检测/反模板输入。只读内存，不查库。
+    const narrativeHistory: NarrativeSample[] = entries.value.slice(-8).map((item) => ({
+      turnId: item.turnId,
+      narration: item.narration,
+      eventTypes: item.eventTypes ?? [],
+      npcActions: (item.dialogue ?? []).filter((line) => line.text.length >= 6).map((line) => line.text),
+      sceneTitle: item.sceneTitle,
+    }));
+    // 每个 NPC 最近三条台词：让对白通道避免口头禅复读（只取长度 ≥6 的有效台词）
+    const recentNpcLines: Record<string, string[]> = {};
+    for (const item of entries.value.slice(-12)) {
+      for (const line of item.dialogue ?? []) {
+        if (line.text.length < 6) continue;
+        (recentNpcLines[line.characterId] ??= []).push(line.text);
+      }
+    }
+    for (const id of Object.keys(recentNpcLines)) recentNpcLines[id] = recentNpcLines[id].slice(-3);
     // 可选 AI 叙事（配置存在时覆盖本地草稿；失败则保留本地叙事）
     if (aiConfig && lastAction.value) {
       try {
@@ -864,27 +883,42 @@ export const useGameStore = defineStore("game", () => {
           config: aiConfig,
           signal: abortController.signal,
           promptAddendum: beforeHook.promptAddendum,
-          onDelta: (delta) => {
-            entry.narration += delta;
+          // P0-1：把真实历史窗口接进导演/重复检测；P0-4：对白通道需要每个 NPC 的近期台词
+          narrativeHistory,
+          eventTypes: events.map((event) => event.type),
+          recentNpcLines,
+          onDelta: () => {
+            // 流式增量只用于触发滚动；旁白正文在解析成功后一次性写入（避免原始 JSON 泄漏）
             revision.value += 1;
           },
         });
-        if (result.response?.narration) {
-          // 去套路词（AI 味）：只替换句内套话，不改事实
-          entry.narration = sanitizeNarration(result.response.narration);
-          // 空转检测：短、无对话、无提议事件的纯氛围描写 → 回退本地叙述（否则玩家不知道发生了什么）
-          const vague = detectVagueness({
-            narration: entry.narration,
-            dialogueCount: result.response.dialogue?.length ?? 0,
-            proposedEventCount: result.response.proposedEvents?.length ?? 0,
-          });
-          if (vague.vague) {
-            // 只提示、不推翻 AI 叙事（宁可保留信息，也不要因为启发式误判丢掉整段文本）
-            useToast().show(`本轮叙述信息偏少（${vague.reason}），可用右侧推荐行动推进`, "warning");
+
+        // 旁白复核硬问题（空/空转）：按「叙事不得含糊」原则回退本地，不让玩家读到无信息段落
+        const hardIssue = result.narrationIssues.find((issue) => issue.severity === "hard");
+        if (hardIssue || !result.response.narration.trim()) {
+          entry.narration = localDraft;
+          // 单次模式的 facts_only 降级会清空旁白但保留对白：不要连带丢掉可用台词
+          entry.dialogue = result.response.dialogue?.length
+            ? result.response.dialogue
+            : buildLocalDialogue(events, state);
+          if (entry.suggestedChoices) delete entry.suggestedChoices;
+          validated = null;
+          favorDelta = undefined;
+          useToast().show(`AI 旁白信息不足，已改用本地叙事：${hardIssue?.detail ?? "旁白为空"}`, "warning");
+        } else {
+          entry.narration = result.response.narration;
+          entry.dialogue = result.response.dialogue ?? [];
+          favorDelta = result.response.favorDelta;
+          validated = result.validated;
+          aiApplied = true;
+          // 对白通道失败：旁白保留，对白改用本地生成（只提示一次）
+          if (result.dialogueFallback) {
+            entry.dialogue = buildLocalDialogue(events, state);
+            useToast().show("NPC 对白未通过生成或复核，本回合改用本地对白", "warning");
+          } else if (result.dialogueRejected.length > 0) {
+            console.warn("[worldloom] 对白复核剔除：", result.dialogueRejected);
           }
         }
-        if (result.response?.dialogue) entry.dialogue = result.response.dialogue;
-        favorDelta = result.response?.favorDelta;
         if (result.quality) entry.qualityScore = result.quality;
 
         // P2-8：冲突检查结果真正被消费——判为 reject 的冲突回退到本地叙事并丢弃本次 AI 提议；
@@ -894,10 +928,11 @@ export const useGameStore = defineStore("game", () => {
           const blocking = conflictReport.conflicts.filter((c) => c.action === "reject");
           if (blocking.length > 0) {
             entry.narration = localDraft;
-            entry.dialogue = [];
+            entry.dialogue = buildLocalDialogue(events, state);
             if (entry.suggestedChoices) delete entry.suggestedChoices;
             validated = null;
             favorDelta = undefined;
+            aiApplied = false;
             useToast().show(`AI 叙事与权威事实冲突，已改用本地叙事：${blocking[0].detail}`, "warning");
           } else {
             useToast().show(
@@ -925,10 +960,14 @@ export const useGameStore = defineStore("game", () => {
         }
         validated = result.validated;
       } catch (e) {
+        // P0-3：无论失败原因（含解析失败/中止），叙事必须回到本地草稿——
+        // 修前流式增量已写进 entry.narration，解析失败时会把 `{"narration":…` 原样入库。
+        entry.narration = localDraft;
+        entry.dialogue = buildLocalDialogue(events, state);
         // 失败必须让玩家看见：修前只写 console.warn，界面上与「AI 未配置」完全无法区分
         // （表现为「NPC 只会沉默点头」）。分类文案来自白名单，不含供应商原文或密钥。
         if ((e as Error).name !== "AbortError") {
-          console.warn("[lappland] AI 叙事失败，使用本地叙事：", e);
+          console.warn("[worldloom] AI 叙事失败，使用本地叙事：", e);
           const aiError = toAiError(e, resolveApiKey(aiConfig) || undefined);
           useToast().show(`AI 生成失败，本回合改用本地叙事：${errorMessage(aiError.type)}`, "warning");
         }
@@ -939,6 +978,10 @@ export const useGameStore = defineStore("game", () => {
         await refreshUsage();
       }
     }
+    // 离线 / AI 失败 / AI 合法沉默：本地对白兜底只补「空」的情况，不覆盖模型明确给的空数组语义
+    if (!aiApplied && (!entry.dialogue || entry.dialogue.length === 0)) {
+      entry.dialogue = buildLocalDialogue(events, state);
+    }
     // NPC 主动打招呼注入：本次事件含 PLAYER_MOVED 时，按最后一个 PLAYER_MOVED 的目的地生成招呼，
     // 并进 entry.dialogue 最前面（AI 对白之前）。离线（无 AI）与 AI 覆盖之后都从这里走，
     // 保证最终 entry.dialogue = [...招呼, ...AI/本地对白]。
@@ -947,7 +990,10 @@ export const useGameStore = defineStore("game", () => {
     const arriveAt = lastMove ? String(lastMove.payload.toLocationId ?? "") : "";
     if (arriveAt) {
       const greetings = buildGreetings(state, arriveAt, 3);
-      if (greetings.length > 0) entry.dialogue = [...greetings, ...(entry.dialogue ?? [])];
+      // 本地对白兜底可能已经生成了同一批招呼：按「角色 + 文本」去重，避免重复注入
+      const existing = new Set((entry.dialogue ?? []).map((line) => `${line.characterId}#${line.text}`));
+      const fresh = greetings.filter((line) => !existing.has(`${line.characterId}#${line.text}`));
+      if (fresh.length > 0) entry.dialogue = [...fresh, ...(entry.dialogue ?? [])];
     }
     await narrativeHistoryRepository.put(entry);
     entries.value = [...entries.value, entry];
@@ -956,7 +1002,7 @@ export const useGameStore = defineStore("game", () => {
       try {
         await landFavorDelta(turnId as TurnId, favorDelta);
       } catch (e) {
-        console.warn("[lappland] 好感度落地失败，已忽略：", e);
+        console.warn("[worldloom] 好感度落地失败，已忽略：", e);
         useToast().show("好感度落地失败，已忽略", "warning");
       }
     }
@@ -965,7 +1011,7 @@ export const useGameStore = defineStore("game", () => {
       try {
         await landProposals(turnId as TurnId, validated);
       } catch (e) {
-        console.warn("[lappland] AI 提议落地失败，已忽略：", e);
+        console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
         useToast().show("AI 提议落地失败，已忽略", "warning");
       }
     }

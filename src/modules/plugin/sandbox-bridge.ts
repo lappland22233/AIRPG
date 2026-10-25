@@ -9,7 +9,7 @@
  * 校验是纯函数（不依赖 DOM），因此可以在单元测试里直接验证越权与畸形消息被拒。
  */
 
-export const SANDBOX_PROTOCOL = "lappland-plugin-sandbox/1";
+export const SANDBOX_PROTOCOL = "worldloom-plugin-sandbox/1";
 
 /** 宿主支持被沙箱调用的方法（宿主侧逐调用做权限检查） */
 export type SandboxRequestMethod =

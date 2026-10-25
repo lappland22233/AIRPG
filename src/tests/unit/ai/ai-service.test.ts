@@ -34,6 +34,8 @@ const baseConfig = (): AiConfig => ({
     supportsJsonMode: true, supportsPromptCaching: "unknown", supportsStreaming: true, currency: "USD",
   },
   cacheConfig: { supportsCaching: "unknown" },
+  // 这些用例覆盖的是单次模式（密钥/用量/流式）；双通道另有 split-generation.test.ts
+  narrativeMode: "combined",
   createdAt: Date.now(),
   updatedAt: Date.now(),
 });
@@ -254,7 +256,8 @@ describe("AiService 端到端（Mock API）", () => {
   });
 
   it("流式模式：onDelta 逐段回调并完成结构化解析", async () => {
-    const story = { narration: "雾散了一些。", proposedEvents: [] };
+    // 用具体动作的叙述（避免被空转守卫判为硬问题而触发质量重试）
+    const story = { narration: "码头商人把铜护符推过柜台，指节在木面上磕出一声闷响。", proposedEvents: [] };
     const chunks = [
       `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(0, 10).replace(/"/g, '\\"')}"}}]}\n\n`,
       `data: {"choices":[{"delta":{"content":"${JSON.stringify(story).slice(10).replace(/"/g, '\\"')}"},"finish_reason":"stop"}]}\n\n`,
@@ -274,8 +277,9 @@ describe("AiService 端到端（Mock API）", () => {
       config: { ...config, streaming: true },
       onDelta: (d) => deltas.push(d),
     });
-    expect(deltas.join("")).toBe(JSON.stringify(story));
-    expect(result.response.narration).toBe("雾散了一些。");
+    // 流式增量是「纯旁白文本」（从 JSON 的 narration 字段增量解码），不是原始 JSON
+    expect(deltas.join("")).toBe(story.narration);
+    expect(result.response.narration).toBe(story.narration);
   });
 
   it("P2-10 流式只跑首次尝试：质量重试不再回吐拼接文本，且日志记录 retryCount", async () => {
@@ -319,7 +323,7 @@ describe("AiService 端到端（Mock API）", () => {
 
     // 流式仅一次；重试走非流式（网络请求会再发，但不会再次触发 onDelta）
     expect(streamCalls).toBe(1);
-    expect(deltas.join("")).toBe(JSON.stringify(story));
+    expect(deltas.join("")).toBe("短。");
     expect(result.qualityRetries).toBeGreaterThan(0);
     expect(result.log.retryCount).toBe(0);
   });

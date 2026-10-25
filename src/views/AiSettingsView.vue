@@ -109,7 +109,7 @@ async function confirmDelete(): Promise<void> {
       <div v-if="configs.length === 0" class="hint">尚无配置。点击"新建配置"添加第一个服务商。</div>
       <table v-else class="config-table">
         <thead>
-          <tr><th>服务商</th><th>模型</th><th>接口地址</th><th>密钥</th><th>流式</th><th></th></tr>
+          <tr><th>服务商</th><th>模型</th><th>接口地址</th><th>密钥</th><th>生成方式</th><th>流式</th><th></th></tr>
         </thead>
         <tbody>
           <tr v-for="config in configs" :key="config.id">
@@ -117,6 +117,7 @@ async function confirmDelete(): Promise<void> {
             <td><code>{{ config.modelName }}</code></td>
             <td class="url-cell">{{ config.apiBaseUrl }}</td>
             <td>{{ store.keyDisplay(config) }}</td>
+            <td>{{ config.narrativeMode === "combined" ? "单次" : "旁白/对白分开" }}</td>
             <td>{{ config.streaming ? "是" : "否" }}</td>
             <td class="actions">
               <button class="btn btn-sm" @click="startEdit(config)">编辑</button>
@@ -188,6 +189,18 @@ async function confirmDelete(): Promise<void> {
             <option value="true">支持</option>
             <option value="false">不支持</option>
           </select>
+        </div>
+        <div class="field field-wide">
+          <label class="label" for="cfg-mode">叙事生成方式</label>
+          <select id="cfg-mode" v-model="editing.narrativeMode" class="select">
+            <option value="split">旁白与对白分开生成（推荐）</option>
+            <option value="combined">单次生成（省费用）</option>
+          </select>
+          <p class="hint">
+            分开生成：每回合先写旁白、再单独写 NPC 台词，旁白里不会混入引号对话，台词也不会复述旁白；
+            代价是每回合多一次调用（费用与延迟约增加三到五成，无 NPC 时自动跳过）。
+            单次生成：延续旧行为，更省钱，但旁白与台词容易互相污染。
+          </p>
         </div>
       </div>
 

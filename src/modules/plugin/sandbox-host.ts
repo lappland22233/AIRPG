@@ -57,7 +57,7 @@ const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 /** 沙箱引导页（宿主内联生成，插件自身代码只从白名单 https 入口加载） */
 export function buildSandboxDocument(channel: string, entry: string): string {
   return `<!doctype html>
-<html><head><meta charset="utf-8"><title>lappland plugin sandbox</title></head>
+<html><head><meta charset="utf-8"><title>worldloom plugin sandbox</title></head>
 <body><script type="module">
 const PROTOCOL = ${JSON.stringify(SANDBOX_PROTOCOL)};
 const CHANNEL = ${JSON.stringify(channel)};

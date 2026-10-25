@@ -171,7 +171,7 @@ export async function runInTransaction<T>(
   }
   if (!failed && finished) {
     console.warn(
-      "[lappland] 事务在回调返回前已结束：work 中 await 了非 IndexedDB 的 Promise，本次写入可能未包含在该事务中",
+      "[worldloom] 事务在回调返回前已结束：work 中 await 了非 IndexedDB 的 Promise，本次写入可能未包含在该事务中",
     );
   }
   try {

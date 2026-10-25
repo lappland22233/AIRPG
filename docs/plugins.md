@@ -1,4 +1,4 @@
-# lappland Engine 插件开发指南
+# Worldloom Engine 插件开发指南
 
 > 版本：v0.2（阶段 7 已落地；接口实现见 `src/modules/plugin/`，类型契约以 `src/types/plugin.ts` 为准）
 
@@ -22,7 +22,7 @@
 
 ## 1. 概述
 
-插件是 lappland Engine 的一等扩展公民：在不修改核心代码的前提下扩展规则、行动、事件、叙事、记忆、AI 适配、UI 与世界模板。
+插件是 Worldloom Engine 的一等扩展公民：在不修改核心代码的前提下扩展规则、行动、事件、叙事、记忆、AI 适配、UI 与世界模板。
 
 铁律：
 
@@ -56,7 +56,7 @@
 
 ```json
 {
-  "id": "lappland.example.rule-pack",
+  "id": "worldloom.example.rule-pack",
   "name": "示例规则扩展包",
   "version": "1.0.0",
   "engineRange": ">=0.1.0 <1.0.0",
@@ -71,7 +71,7 @@
   "dependencies": {},
   "conflicts": [],
   "description": "演示如何注册行动类型与公式覆写",
-  "author": "lappland"
+  "author": "worldloom"
 }
 ```
 
@@ -79,7 +79,7 @@
 
 ```json
 {
-  "id": "lappland.example.rule-pack",
+  "id": "worldloom.example.rule-pack",
   "name": "示例规则扩展包",
   "version": "1.0.0",
   "engineRange": ">=0.1.0 <1.0.0",
@@ -94,7 +94,7 @@
   "dependencies": {},
   "conflicts": [],
   "description": "演示如何注册行动类型与公式覆写",
-  "author": "lappland"
+  "author": "worldloom"
 }
 ```
 

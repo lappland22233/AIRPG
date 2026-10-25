@@ -3,6 +3,10 @@
  * 升级只允许向前（migration-manager 登记迁移）。
  */
 
+/**
+ * 库名沿用历史值（旧名 lappland）：改名会让使用者既有本地存档"消失"，
+ * 故品牌更名（Worldloom）时保持存储标识符不变。localStorage 键同理（见各 store）。
+ */
 export const DB_NAME = "lappland";
 export const DB_VERSION = 3;
 

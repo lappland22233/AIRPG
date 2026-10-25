@@ -9,7 +9,7 @@ import AlchemyPanel from "./AlchemyPanel.vue";
 import AlchemyTrace from "./AlchemyTrace.vue";
 
 export const manifest: PluginManifest = {
-  id: "lappland.example.alchemy-pack",
+  id: "worldloom.example.alchemy-pack",
   name: "示例：炼金扩展包",
   version: "1.0.0",
   engineRange: ">=0.1.0 <1.0.0",
@@ -38,7 +38,7 @@ export const manifest: PluginManifest = {
   ],
   saveData: "included",
   description: "演示插件扩展点：新行动类型、插件事件归约、任务条件、记忆抽取、叙事钩子与 UI 面板",
-  author: "lappland",
+  author: "worldloom",
 };
 
 export function setup(api: PluginApi): void {

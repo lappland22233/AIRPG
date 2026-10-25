@@ -158,7 +158,7 @@ describe("沙箱协议信封校验（P1-6）", () => {
 
   it("结构校验：协议 / 通道 / 方向 / kind / id / method 缺一不可", () => {
     expect(isSandboxEnvelope(envelope())).toBe(true);
-    expect(isSandboxEnvelope(envelope({ protocol: "lappland-plugin-sandbox/0" }))).toBe(false);
+    expect(isSandboxEnvelope(envelope({ protocol: "worldloom-plugin-sandbox/0" }))).toBe(false);
     expect(isSandboxEnvelope(envelope({ channel: "" }))).toBe(false);
     expect(isSandboxEnvelope(envelope({ from: "external" }))).toBe(false);
     expect(isSandboxEnvelope(envelope({ kind: "reply" }))).toBe(false); // reply 缺 ok

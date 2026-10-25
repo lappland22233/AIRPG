@@ -138,7 +138,7 @@ async function rollbackWritten(written: WrittenRecords): Promise<void> {
     await timelinesRepository.deleteMany(written.timelines);
     await worldsRepository.deleteMany(written.worlds);
   } catch (error) {
-    console.error("[lappland] 导入回滚未完成，可能残留部分数据：", error);
+    console.error("[worldloom] 导入回滚未完成，可能残留部分数据：", error);
   }
 }
 

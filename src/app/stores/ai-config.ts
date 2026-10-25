@@ -16,6 +16,7 @@ import {
   stripSecrets,
 } from "@/modules/ai/secure-config";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
+import { normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
 import type { AiConfig } from "@/types";
 
 export interface ConnectionTestResult {
@@ -35,7 +36,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     loading.value = true;
     error.value = null;
     try {
-      configs.value = await aiConfigsRepository.getAll();
+      configs.value = (await aiConfigsRepository.getAll()).map(normalizeAiConfig);
     } catch (e) {
       error.value = (e as Error).message;
     } finally {
@@ -75,6 +76,8 @@ export const useAiConfigStore = defineStore("ai-config", () => {
         currency: "USD",
       },
       cacheConfig: { supportsCaching: "unknown" },
+      // 默认拆成「旁白 / 对白」两次调用：一致性更好，也是去 AI 味的结构性前提
+      narrativeMode: "split",
       createdAt: now,
       updatedAt: now,
     };

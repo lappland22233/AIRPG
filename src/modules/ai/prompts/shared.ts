@@ -1,0 +1,293 @@
+/**
+ * 提示词共享层：世界规则、状态场景、事件类型、去 AI 味纪律。
+ *
+ * 拆分原则（2026-10-20）：
+ * - 旁白通道与对白通道各自持有**稳定前缀**（system），内容互不复用可变状态；
+ * - 前缀内只放世界设定/规则/Schema，不含时间戳、随机 id、近期文本；
+ * - 「去 AI 味」规则写成**可执行的正面要求**，负面禁令只保留最容易复发的几条。
+ */
+
+import type { CharacterState, JsonSchema, LocationDefinition } from "@/types";
+import type { GameState } from "@/modules/engine/game-state";
+import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
+import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
+import { findPlayer } from "@/modules/engine/state-utils";
+
+export interface PromptMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface BuiltPrompt {
+  messages: PromptMessage[];
+  /** 稳定前缀的 FNV-1a 哈希（缓存键组成部分；仅作键，不用于安全场景） */
+  stablePrefixHash: string;
+  promptVersion: string;
+}
+
+/** 提示词中列出的地点条数上限（控制上下文预算） */
+const MAX_PROMPT_LOCATIONS = 12;
+
+/** 叙事目标字数（世界配置 → 提示词与长度判定共用同一口径） */
+export function narrationLengthTarget(state: GameState): number {
+  const length = state.world.narrativeConfig.descriptionLength;
+  return length === "short" ? 150 : length === "long" ? 500 : 300;
+}
+
+/** 稳定前缀中的世界规则部分（序列化稳定：字段顺序固定） */
+export function worldRulesSection(state: GameState): string {
+  const world = state.world;
+  const rules = world.ruleset;
+  const lines: string[] = [
+    `【世界】${world.name}（${world.style}）`,
+    world.description,
+    `时代：${world.era || "未设定"}；地理：${world.geography || "未设定"}；社会结构：${world.socialStructure || "未设定"}`,
+    "",
+    "【历史】",
+    ...world.lore.history.map((h) => `- ${h}`),
+    "",
+    "【自然法则】",
+    ...world.lore.naturalLaws.map((l) => `- ${l}`),
+    "",
+    "【超自然规则】",
+    ...world.lore.supernaturalRules.map((l) => `- ${l}`),
+    "",
+    "【数值公式】",
+    `- 生命上限: ${rules.formulas.maxHp}`,
+    `- 魔力上限: ${rules.formulas.maxMp}`,
+    `- 攻击: ${rules.formulas.attack}`,
+    `- 防御: ${rules.formulas.defense}`,
+    `- 命中率: ${rules.formulas.hitChance}`,
+    `- 伤害: ${rules.formulas.damage}`,
+    `- 暴击: ${(rules.formulas.critChance * 100).toFixed(0)}% / ×${rules.formulas.critMultiplier}`,
+    `- 经验: ${rules.formulas.expRequired}，等级上限 ${rules.formulas.levelCap}`,
+    "",
+    `【叙事配置】语言 ${world.narrativeConfig.language}；长度 ${narrationLengthTarget(state)} 字；节奏 ${world.narrativeConfig.pacing}；冲突强度 ${world.narrativeConfig.conflictIntensity}`,
+  ];
+  return lines.join("\n");
+}
+
+/**
+ * 紧凑世界简报（对白通道用）：只保留「说话方式从何而来」需要的信息，
+ * 不把全量历史/数值公式塞进对白前缀——那是一笔纯浪费的输入 token。
+ */
+export function worldBriefSection(state: GameState): string {
+  const world = state.world;
+  return [
+    `【世界】${world.name}（${world.style}）`,
+    world.description,
+    `时代：${world.era || "未设定"}；地理：${world.geography || "未设定"}；社会结构：${world.socialStructure || "未设定"}`,
+    `科技：${world.lore.techLevel || "未设定"}；语言：${world.narrativeConfig.language}`,
+    world.lore.naturalLaws.length > 0 ? `法则：${world.lore.naturalLaws.slice(0, 4).join("；")}` : "",
+    world.lore.supernaturalRules.length > 0
+      ? `超自然：${world.lore.supernaturalRules.slice(0, 4).join("；")}`
+      : "",
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
+}
+
+/** 可提议的事件类型（稳定顺序，来自注册表） */
+export function eventTypesSection(): string {
+  return eventTypeRegistry
+    .list()
+    .map((e) => `- ${e.type}: ${e.description}`)
+    .join("\n");
+}
+
+/** 输出 Schema 说明（稳定序列化） */
+export function schemaSection(schema: JsonSchema, options: { events?: boolean } = {}): string {
+  const lines = ["【输出 JSON 结构】", JSON.stringify(schema, null, 1)];
+  if (options.events !== false) {
+    lines.push("", "【可提议的事件类型】", eventTypesSection());
+  }
+  return lines.join("\n");
+}
+
+/** 两个角色之间是否已有任一方向的关系记录（关系行排序用：有记录的 NPC 优先） */
+function related(a: CharacterState, b: CharacterState): boolean {
+  return Boolean(a.relationships[b.id] ?? b.relationships[a.id]);
+}
+
+/** 已知地点清单（确定性顺序）：当前 → 可达 → 动态新增 → 其余 */
+export function promptLocationList(state: GameState): LocationDefinition[] {
+  const player = findPlayer(state);
+  const current = player?.locationId;
+  const reachable = new Set<string>();
+  if (current) {
+    for (const conn of state.world.connections) {
+      if (conn.fromId === current) reachable.add(conn.toId);
+      if (conn.toId === current) reachable.add(conn.fromId);
+    }
+  }
+  const dynamicIds = new Set(state.dynamicLocations.map((l) => l.id));
+  const rank = (id: string): number => (id === current ? 0 : reachable.has(id) ? 1 : dynamicIds.has(id) ? 2 : 3);
+  return state.world.locations
+    .map((loc, index) => ({ loc, index }))
+    .sort((a, b) => rank(a.loc.id) - rank(b.loc.id) || a.index - b.index)
+    .slice(0, MAX_PROMPT_LOCATIONS)
+    .map((entry) => entry.loc);
+}
+
+/** 当前场景快照（旁白/单次通道共用）：玩家/关系/地点/在场角色/队伍/任务/时间 */
+export function buildStateSceneText(state: GameState): string {
+  const player = findPlayer(state);
+  const location = state.world.locations.find((l) => l.id === player?.locationId);
+  const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.locationId === player?.locationId);
+  const activeQuests = [...state.quests.values()].filter((q) => q.status === "active");
+  const availableQuests = [...state.quests.values()].filter((q) => q.status === "available");
+
+  const lines: string[] = [];
+  if (player) {
+    lines.push(`【玩家】${player.name} Lv.${player.level} HP ${player.hp}/${player.maxHp} MP ${player.mp}/${player.maxMp} 体力 ${player.stamina}/${player.maxStamina}`);
+    const attrs = Object.entries(player.finalAttributes)
+      .map(([id, v]) => `${state.world.attributeDefinitions.find((a) => a.id === id)?.name ?? id} ${v}`)
+      .join("，");
+    lines.push(`属性：${attrs}`);
+    const inventory = player.inventory
+      .map((s) => `${state.world.items.find((i) => i.id === s.itemId)?.name ?? s.itemId}×${s.quantity}`)
+      .join("，");
+    lines.push(`背包：${inventory || "空"}`);
+    // 关系行：四维 + 好感度档位（只列 NPC，最多 5 个以免撑爆上下文）。
+    const relationNpcs = [...state.characters.values()]
+      .filter((c) => c.kind === "npc")
+      .sort((a, b) => Number(related(b, player)) - Number(related(a, player)))
+      .slice(0, 5);
+    const relations = relationNpcs
+      .map((npc) => {
+        const dims = player.relationships[npc.id]?.dimensions;
+        const favor = favorabilityOf(state, npc.id, player.id);
+        const tier = favorabilityTier(favor);
+        return `${npc.name}(信任${dims?.trust ?? 0}/敌意${dims?.hostility ?? 0}/尊重${dims?.respect ?? 0}/好感${favor}·${tier.label})`;
+      })
+      .join("，");
+    if (relations) lines.push(`关系：${relations}`);
+  }
+  lines.push(`【地点】${location?.name ?? "未知"}——${location?.description ?? ""}`);
+  lines.push(
+    `【已知地点】${promptLocationList(state)
+      .map((l) => `${l.name}(${l.id})${l.id === player?.locationId ? "·当前" : ""}`)
+      .join("；")}`,
+  );
+  const personalityOf = (id: string): string =>
+    state.characters.get(id)?.personality?.trim() ||
+    (state.world.npcs ?? []).find((n) => n.id === id)?.personality?.trim() ||
+    "";
+  lines.push(
+    `【在场角色】${
+      npcsHere
+        .map((n) => {
+          const personality = personalityOf(n.id);
+          const base = n.description || "无描述";
+          return `${n.name}（${base}${personality ? `；个性：${personality.slice(0, 80)}` : ""}）`;
+        })
+        .join("；") || "无"
+    }`,
+  );
+  const partyMembers = state.party
+    .map((id) => state.characters.get(id))
+    .filter((c): c is CharacterState => !!c && c.alive);
+  if (partyMembers.length > 0) {
+    lines.push(
+      `【队伍】${partyMembers
+        .map((m) => {
+          const personality = (state.world.npcs ?? []).find((n) => n.id === m.id)?.personality?.trim();
+          return `${m.name}（${m.locationId === player?.locationId ? "在你身边" : "在别处"}${personality ? `；个性：${personality.slice(0, 40)}` : ""}）`;
+        })
+        .join("；")}`,
+    );
+  }
+  lines.push(
+    "【队伍规则】招募队友需对方在场且自愿（可用报酬、人情、救命之恩、条件交换等说服）；" +
+      "召唤随从的表现形式必须贴合世界设定——无超自然力量的世界用呼喊、哨声、传讯、信号、宠物呼唤或机械联络，" +
+      "只有设定允许超自然时才可用法术或仪式。队友保留自己的意志与好感度，不得写成绝对服从的工具。",
+  );
+  if (activeQuests.length > 0) {
+    lines.push("【进行中的任务】");
+    for (const q of activeQuests) {
+      const objectives = q.objectives
+        .filter((o) => !o.completed)
+        .map((o) => `${o.description} ${o.current}/${o.required}`)
+        .join("；");
+      lines.push(`- ${q.title}（阶段 ${q.stage + 1}）${objectives ? `：${objectives}` : ""}`);
+    }
+  }
+  if (availableQuests.length > 0) {
+    lines.push(`【可接受的任务】${availableQuests.map((q) => q.title).join("；")}`);
+  }
+  lines.push(`【世界时间】第 ${Math.floor(state.worldTime / (24 * 60)) + 1} 天`);
+  return lines.join("\n");
+}
+
+/**
+ * 去 AI 味：正面写作纪律（旁白通道）。
+ * 这些要求都可直接执行，避免「不要写套话」这种模型无法落地的负面指令。
+ */
+export const NARRATION_DISCIPLINE = [
+  "【写法】",
+  "1. 每段至少一个具体信息：谁做了什么、结果是什么、环境哪一处具体细节变了（门轴声、铁锈味、灯闪了一下）。",
+  "2. 镜头贴着动作走：先动作、后结果；多用名词与动词，少用形容词与比喻。",
+  "3. 句长必须有变化：连续三句不得字数相近，连续两句不得用同一种开头。",
+  "4. 开头不得用天气、光线、时间或氛围（除非它直接改变了行动）；每轮开头必须与最近三轮不同。",
+  "5. 只写玩家看得见/听得见/摸得着的外部现象；不替玩家或 NPC 规定内心（不写「你感到一阵寒意」，改写「风从门缝里灌进来」）。",
+  "6. 不解释设定、不总结主题、不评价人物、不替读者下结论；允许留白。",
+  "7. 没有推进时，用一句话点明卡在哪里（缺什么、谁在等、时间在流逝），不要用氛围凑字数。",
+  "8. 旁白里不出现人物台词：任何开口都交给对白通道，不要写引号对话，也不要写「他说……」或「她低声道」。",
+  "9. 舞台说明只写外部动作，不写括号里的心理与神态（如「（犹豫了一下）」）。",
+  "",
+  "【禁用】",
+  "- 套话：仿佛在诉说、空气中弥漫着、不禁微微一颤、一丝不易察觉的、嘴角勾起一抹弧度、眼中闪过、心中五味杂陈、深吸一口气、命运的齿轮、这一切、某种难以言喻的。",
+  "- 排比三连、段尾金句、强行转折、强行引入新角色/秘密/危机。",
+  "- 过度使用破折号与省略号：一段最多一个。",
+].join("\n");
+
+/** 去 AI 味：角色扮演纪律（对白通道） */
+export const DIALOGUE_DISCIPLINE = [
+  "【台词规则】",
+  "1. 只能让【声音卡】里的角色开口；不能让玩家说话，不能新增角色。",
+  "2. 每人最多一条，总数不超过上限；可以只有一个人开口，也可以没人开口（返回空数组）。",
+  "3. 每句都要有目的：试探、拒绝、交换、催促、隐瞒、转移话题、讨价还价。不要为了填满场面而说话。",
+  "4. 有潜台词：不要直说情绪与动机（不说「我很担心你」「我生气了」），用回避、反问、半句话、答非所问表达。",
+  "5. 口语化：短句、断句、口气词可以有，但同一角色不得连续两轮用同一句口头禅。",
+  "6. 只回应本轮已经发生的事；不得复述旁白，不得解释设定，不得预言未发生的事。",
+  "7. 不写动作、神态与心理，不写「他说：」「她低声道：」，不要引号，不要括号。",
+  "",
+  "【禁止】",
+  "- 每个 NPC 都说一句、每句都礼貌完整、每句都总结道理。",
+  "- 把旁白里的比喻或形容词再说一遍。",
+  "- 所有角色同一种腔调；必须体现声音卡里的身份、个性与对你的态度。",
+].join("\n");
+
+/** 本轮输出约束里共用的「引用与即兴」规则 */
+export function referenceRules(state: GameState): string[] {
+  const rules = state.world.ruleset.eventLegality;
+  return [
+    `- 提议事件数不超过 ${rules.maxAiProposedEventsPerTurn} 个。`,
+    rules.aiMayProposeIrreversibleEvents
+      ? "- 允许提议不可逆事件（仍需玩家确认）。"
+      : "- 禁止提议不可逆事件（死亡、永久失去等）。",
+    "- 引用一律用上文给出的 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
+      "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
+    "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略，不必为此担心。",
+    "- 即兴空间：按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、ITEM_ADDED（新物品）、" +
+      "COMPANION_RECRUITED（招募）、COMPANION_SUMMONED（召唤）——只要符合世界观并给出理由即可；" +
+      "同时不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
+  ];
+}
+
+/** 角色引用提示（对白通道不生成事件，但需要合法的 characterId） */
+export function characterIdHint(state: GameState): string {
+  const player = findPlayer(state);
+  const ids = [...state.characters.values()]
+    .filter((c) => c.kind === "npc" && c.alive && (!player || c.locationId === player.locationId))
+    .map((c) => `${c.name}=${c.id}`)
+    .join("；");
+  return ids ? `可用 characterId：${ids}` : "当前没有可用 characterId。";
+}
+
+/** 供外部构造提示词时复用（避免各处重复算长度） */
+export function outputLengthLine(state: GameState): string {
+  return `- 旁白长度约 ${narrationLengthTarget(state)} 字。`;
+}
+
+

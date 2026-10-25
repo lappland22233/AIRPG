@@ -71,7 +71,7 @@ onUnmounted(() => {
       <div class="topbar-inner">
         <RouterLink to="/" class="brand" @click="closeMobileNav">
           <span class="brand-mark">LP</span>
-          <span class="brand-name">lappland Engine</span>
+          <span class="brand-name">Worldloom Engine</span>
         </RouterLink>
 
         <nav class="topbar-nav" aria-label="主导航">
@@ -148,7 +148,7 @@ onUnmounted(() => {
 
     <footer class="statusbar" v-if="!isHome">
       <span class="status-item"><HardDrive :size="13" /> 本地存储 {{ storageLabel }}</span>
-      <span class="status-item status-dim">lappland Engine v0.1.0</span>
+      <span class="status-item status-dim">Worldloom Engine v0.1.0</span>
     </footer>
 
     <!-- 移动端底部标签栏 -->

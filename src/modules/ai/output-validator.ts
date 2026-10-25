@@ -6,6 +6,7 @@
 
 import type {
   AIStoryResponse,
+  DialogueResponse,
   EventPermissionDecision,
   GameAction,
   ProposedEvent,
@@ -13,7 +14,12 @@ import type {
 import type { GameState } from "@/modules/engine/game-state";
 import { validateAgainstSchema } from "@/modules/engine/schema-validator";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
-import { AI_STORY_RESPONSE_SCHEMA, extractJsonPayload } from "./output-schema";
+import {
+  AI_DIALOGUE_SCHEMA,
+  AI_NARRATION_SCHEMA,
+  AI_STORY_RESPONSE_SCHEMA,
+  extractJsonPayload,
+} from "./output-schema";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 import { AiServiceError } from "@/types/ai";
 
@@ -34,7 +40,44 @@ export class OutputValidationError extends AiServiceError {
   }
 }
 
-/** 解析 + Schema 校验 */
+/** 旁白通道：解析 + Schema 校验（不含 dialogue 字段） */
+export function parseNarrationResponse(raw: string): AIStoryResponse {
+  const payload = extractJsonPayload(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new OutputValidationError("invalid_json", "AI 输出不是有效 JSON");
+  }
+  const result = validateAgainstSchema(parsed, AI_NARRATION_SCHEMA);
+  if (!result.ok) {
+    throw new OutputValidationError("schema_violation", `旁白输出不符合 Schema：${result.errors.join("；")}`);
+  }
+  const response = parsed as AIStoryResponse;
+  if (response.narration.length >= 7900) {
+    throw new OutputValidationError("truncated_output", "AI 输出可能被 Token 上限截断");
+  }
+  return response;
+}
+
+/** 对白通道：解析 + Schema 校验 */
+export function parseDialogueResponse(raw: string): DialogueResponse {
+  const payload = extractJsonPayload(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new OutputValidationError("invalid_json", "对白输出不是有效 JSON");
+  }
+  const result = validateAgainstSchema(parsed, AI_DIALOGUE_SCHEMA);
+  if (!result.ok) {
+    throw new OutputValidationError("schema_violation", `对白输出不符合 Schema：${result.errors.join("；")}`);
+  }
+  const response = parsed as DialogueResponse;
+  return { lines: Array.isArray(response.lines) ? response.lines : [], favorDelta: response.favorDelta };
+}
+
+/** 解析 + Schema 校验（单次模式） */
 export function parseStoryResponse(raw: string): AIStoryResponse {
   const payload = extractJsonPayload(raw);
   let parsed: unknown;

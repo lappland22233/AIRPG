@@ -64,6 +64,11 @@ onMounted(async () => {
   await nextTick();
   scrollStreamToBottom(true);
 });
+
+/** 台词说话人名字：找不到角色时显示「某人」，不要把内部 id 直接亮给玩家 */
+function speakerName(characterId: string): string {
+  return game.characters.find((c) => c.id === characterId)?.name ?? "某人";
+}
 const tutorial = useTutorialStore();
 const { goal, recommendations } = useGoalGuidance();
 const { showError } = useToast();
@@ -329,8 +334,8 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
             <p class="narration">{{ entry.narration }}</p>
             <div v-if="entry.dialogue?.length" class="dialogue">
-              <p v-for="(line, i) in entry.dialogue" :key="i">
-                <strong>{{ game.characters.find((c) => c.id === line.characterId)?.name ?? line.characterId }}：</strong>{{ line.text }}
+              <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
+                <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
               </p>
             </div>
           </article>
@@ -837,6 +842,28 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 
 .dialogue p {
   margin: 0 0 var(--space-1);
+}
+
+.dialogue-line {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.dialogue-line .speaker {
+  color: var(--text-primary);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dialogue-line .emotion {
+  padding: 0 var(--space-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
 }
 
 .stream-actions {

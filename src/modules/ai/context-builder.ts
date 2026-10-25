@@ -36,8 +36,14 @@ export function estimateTokens(text: string): number {
   let ascii = 0;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
-    if (code >= 0x2e80 && code <= 0x9fff && code < 0x10000) cjk += 1;
-    else if (code > 0x1f) ascii += 1;
+    if (
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0x3400 && code <= 0x4dbf) || // CJK 扩展 A
+      (code >= 0xf900 && code <= 0xfaff) || // 兼容表意文字
+      (code >= 0xff00 && code <= 0xffef) // 全角标点/字母
+    ) {
+      cjk += 1;
+    } else if (code > 0x1f) ascii += 1;
   }
   return Math.ceil(cjk + ascii * 0.3);
 }
@@ -49,6 +55,8 @@ export interface ContextBuildInput {
   stateSceneText: string;
   recentText: string;
   retrieval: RetrievalResult | null;
+  /** 本轮输出约束（放在动态消息最后，避免和状态上下文混在一起） */
+  constraintText?: string;
   maxContextTokens: number;
   ratios: { fixedPrefixRatio: number; stateSceneRatio: number; recentRatio: number; memoryRatio: number; outputReserveRatio: number };
 }
@@ -146,6 +154,7 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   if (recent) dynamicParts.push(recent);
   if (memoriesText) dynamicParts.push(`【检索到的历史记忆】\n${memoriesText}`);
   dynamicParts.push(`【本轮玩家行动】${action.type} ${JSON.stringify(action.parameters)}`);
+  if (input.constraintText?.trim()) dynamicParts.push(input.constraintText.trim());
   messages.push({ role: "user", content: dynamicParts.join("\n\n") });
 
   return { messages, report, injectedMemories: injected };

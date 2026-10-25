@@ -22,7 +22,7 @@ export async function writeRequestLog(
   try {
     await requestLogsRepository.put(log);
   } catch {
-    console.warn("[lappland] 请求日志写入失败");
+    console.warn("[worldloom] 请求日志写入失败");
   }
   return log;
 }

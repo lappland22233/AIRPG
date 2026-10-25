@@ -1,30 +1,67 @@
 /**
- * AI 服务编排（阶段 5 完整版）：
- * 叙事导演 → 记忆检索 → 上下文组装（预算/降级）→ 请求（适配器 + 网络重试）
- * → 解析 → 输出校验 → 冲突检查 → 重复检测/质量评分 → 有限质量重试 → 降级 → 日志。
- * 质量重试只重跑未提交的叙事草稿，不重复执行任何游戏行动。
+ * AI 服务编排（2026-10-20 双通道版）。
+ *
+ * `config.narrativeMode = "split"`（默认）：
+ *   旁白通道（镜头叙述 + 事件提议 + 推荐行动 + 连续性）
+ *   → 对白通道（在场 NPC 台词 + 好感度建议，以旁白为只读上下文）
+ *   → 合并返回；对白失败不抛错，交给 store 用本地对白兜底。
+ *
+ * `config.narrativeMode = "combined"`：
+ *   保留旧的一次调用模式（省费用/延迟），但同样经过旁白/对白守卫清洗。
+ *
+ * 两条通道各自有：独立提示词版本、独立上下文缓存键、独立请求日志（channel 字段）。
  */
 
-import type { AiConfig, GameAction, QualityScore, RequestLog, RetrievalQuery, TokenUsage } from "@/types";
+import type {
+  AiConfig,
+  AIStoryResponse,
+  DialogueLine,
+  DialogueResponse,
+  GameAction,
+  QualityScore,
+  RequestLog,
+  RetrievalQuery,
+  TokenUsage,
+} from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
-import { buildStablePrefixMessage, buildStateSceneText, PROMPT_VERSION } from "./prompt-builder";
+import {
+  buildOutputConstraintText,
+  buildStablePrefixMessage,
+  buildStateSceneText,
+  PROMPT_VERSION,
+} from "./prompt-builder";
+import {
+  buildNarrationStablePrefixMessage,
+  buildNarrationStateText,
+  buildNarrationConstraintText,
+  NARRATION_PROMPT_VERSION,
+} from "./prompts/narration-prompt";
+import {
+  buildDialoguePrompt,
+  DIALOGUE_PROMPT_VERSION,
+  MAX_DIALOGUE_LINES,
+  presentNpcCharacters,
+} from "./prompts/dialogue-prompt";
 import { assembleContext, type AssembledContext } from "./context-builder";
-import { parseStoryResponse, validateProposals, type ValidatedProposal } from "./output-validator";
+import {
+  parseDialogueResponse,
+  parseNarrationResponse,
+  parseStoryResponse,
+  sanitizeFavorDelta,
+  validateProposals,
+  type ValidatedProposal,
+} from "./output-validator";
 import { resolveApiKey } from "./secure-config";
 import { errorMessage, toAiError } from "./error-classifier";
-import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-checker";
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
 import { writeRequestLog } from "./request-log";
 import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
-import {
-  computeNarrativeState,
-  decideDirection,
-} from "@/modules/narrative/narrative-director";
+import { computeNarrativeState, decideDirection } from "@/modules/narrative/narrative-director";
 import {
   detectRepetition,
   type NarrativeSample,
@@ -32,28 +69,38 @@ import {
 } from "@/modules/narrative/repetition-detector";
 import { scoreNarrative } from "@/modules/narrative/quality-scorer";
 import { QualityRetryManager, applyDegrade, type DegradeDecision } from "@/modules/narrative/retry-manager";
-import { styleDirectives } from "@/modules/narrative/style-controller";
-import type { PromptMessage } from "./prompt-builder";
+import { narrationStyleDirectives, dialogueStyleDirectives, styleDirectives } from "@/modules/narrative/style-controller";
+import { cleanNarration, verifyNarration, type NarrationIssue } from "@/modules/narrative/narration-guard";
+import { cleanDialogueLines, verifyDialogueLines } from "@/modules/narrative/dialogue-guard";
+import { buildDialogueFeedback, buildNarrationFeedback } from "@/modules/narrative/quality-feedback";
+import { NarrationStreamExtractor } from "@/modules/narrative/narration-stream";
+import { narrationLengthTarget } from "./prompts/shared";
+import { fnv1a32Hex } from "@/utils/hash";
 import { findPlayer } from "@/modules/engine/state-utils";
+import type { PromptMessage } from "./prompts/shared";
 
 export interface GenerateRequest {
   state: GameState;
   action: GameAction;
   config: AiConfig;
   signal?: AbortSignal;
-  /** 流式增量回调（仅首次尝试） */
+  /** 流式增量回调（仅旁白通道首次尝试；内容是纯旁白文本，不是原始 JSON） */
   onDelta?: (delta: string) => void;
   /** 近期叙事样本（重复检测/停滞判定的历史窗口） */
   narrativeHistory?: NarrativeSample[];
+  /** 本轮已提交的事件类型（停滞检测用；缺省时退回 action.type） */
+  eventTypes?: string[];
+  /** 每个 NPC 最近说过的台词（对白通道用于避免口头禅复读） */
+  recentNpcLines?: Record<string, string[]>;
   /** 质量重试策略（默认最多 2 次） */
   retryPolicy?: { maxRetries: number; acceptThreshold: number };
-  /** 插件叙事钩子（before_generate）追加的提示词文本；参与上下文缓存键 */
+  /** 插件叙事钩子（before_generate）追加的提示词文本；只进旁白通道并参与缓存键 */
   promptAddendum?: string;
 }
 
 export interface GenerateResult {
   raw: string;
-  response: ReturnType<typeof parseStoryResponse>;
+  response: AIStoryResponse;
   validated: ValidatedProposal;
   conflicts: ConflictReport;
   repetition: RepetitionReport;
@@ -65,27 +112,63 @@ export interface GenerateResult {
   context: AssembledContext;
   /** 叙事导演决策（调试可见） */
   direction: { mode: string; directive: string; reason: string };
+  /** 实际使用的生成方式（对白连续失败时会自动回落 combined） */
+  narrativeMode: "split" | "combined";
+  /** 对白通道是否失败并需要本地兜底 */
+  dialogueFallback: boolean;
+  /** 被本地复核剔除的台词（供 toast/调试） */
+  dialogueRejected: Array<{ line: DialogueLine; reason: string }>;
+  /** 对白失败的分类（脱敏），无失败时为空 */
+  dialogueErrorType?: string;
+  /** 旁白复核问题（软问题已用于重试反馈） */
+  narrationIssues: NarrationIssue[];
+  /** 本次产生的全部请求日志（旁白 + 对白） */
+  logs: RequestLog[];
+}
+
+interface DialogueOutcome {
+  lines: DialogueLine[];
+  favorDelta: AIStoryResponse["favorDelta"];
+  rejected: Array<{ line: DialogueLine; reason: string }>;
+  fallback: boolean;
+  errorType?: string;
+  log?: RequestLog;
+}
+
+/** 连续对白失败达到该次数后，本次会话自动回落单次模式（只存内存，刷新即重置） */
+const DIALOGUE_FAILURE_LIMIT = 3;
+let consecutiveDialogueFailures = 0;
+
+/** 测试辅助：重置会话级失败计数 */
+export function resetAiSessionStateForTests(): void {
+  consecutiveDialogueFailures = 0;
 }
 
 export class AiService {
-  /**
-   * 生成叙事（结构化输出 + 质量控制全流程）。
-   *
-   * 失败也会落一条请求日志（P3 遗留项：修前只有成功路径写日志，排障时没有任何失败记录；
-   * 用量面板也因此看不到失败调用的 token 消耗）。
-   */
   async generate(request: GenerateRequest): Promise<GenerateResult> {
     const startedAt = Date.now();
+    const mode = this.resolveMode(request.config);
     try {
-      return await this.generateInner(request);
+      return mode === "split" ? await this.generateSplit(request) : await this.generateCombined(request);
     } catch (error) {
-      await this.logFailure(request, error, Date.now() - startedAt);
+      await this.logFailure(request, error, Date.now() - startedAt, mode);
       throw error;
     }
   }
 
+  /** 实际模式：配置 + 连续失败回落 */
+  private resolveMode(config: AiConfig): "split" | "combined" {
+    if (config.narrativeMode === "combined") return "combined";
+    return consecutiveDialogueFailures >= DIALOGUE_FAILURE_LIMIT ? "combined" : "split";
+  }
+
   /** 失败日志：只记录分类与脱敏摘要，绝不回显供应商原文 */
-  private async logFailure(request: GenerateRequest, error: unknown, durationMs: number): Promise<void> {
+  private async logFailure(
+    request: GenerateRequest,
+    error: unknown,
+    durationMs: number,
+    mode: "split" | "combined",
+  ): Promise<void> {
     const aiError = toAiError(error, resolveApiKey(request.config) || undefined);
     const status: RequestLog["status"] =
       aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error";
@@ -95,7 +178,8 @@ export class AiService {
       turnId: request.action.turnId,
       providerId: request.config.providerName,
       modelName: request.config.modelName,
-      promptVersion: PROMPT_VERSION,
+      promptVersion: mode === "split" ? NARRATION_PROMPT_VERSION : PROMPT_VERSION,
+      channel: mode === "split" ? "narration" : "combined",
       usage: {},
       durationMs,
       status,
@@ -105,16 +189,618 @@ export class AiService {
     });
   }
 
-  private async generateInner(request: GenerateRequest): Promise<GenerateResult> {
+  // ---------------------------------------------------------------------------
+  // 旁白 + 对白（默认）
+  // ---------------------------------------------------------------------------
+
+  private async generateSplit(request: GenerateRequest): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
     const history = request.narrativeHistory ?? [];
-
-    // ---- 叙事导演：决定本轮模式与指令 ----
     const narrativeState = computeNarrativeState(state, history, action);
     const direction = decideDirection(narrativeState, action, history);
-
-    // ---- 记忆检索（L3）----
     const player = findPlayer(state);
+    const retrieval = this.retrieve(state, action, player);
+
+    // ---- 旁白通道 ----
+    const stablePrefix = buildNarrationStablePrefixMessage(state);
+    const stateSceneText = [
+      buildNarrationStateText(
+        state,
+        history.map((sample) => sample.narration.slice(0, 12).trim()).filter((text) => text.length > 0),
+      ),
+      narrationStyleDirectives(state.world.narrativeConfig),
+      direction.directive,
+      request.promptAddendum,
+    ]
+      .filter((part): part is string => !!part && part.trim().length > 0)
+      .join("\n\n");
+
+    const baseContext = assembleContext({
+      state,
+      action,
+      fixedPrefixMessage: stablePrefix,
+      stateSceneText,
+      recentText: "",
+      retrieval,
+      constraintText: buildNarrationConstraintText(state, config),
+      maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
+      ratios: state.world.memoryConfig.contextBudget,
+    });
+
+    const cacheKey = contextCacheKey({
+      channel: "narration",
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      stateVersion: state.lastEventSeq,
+      locationId: player?.locationId ?? "",
+      questIds: [...state.quests.values()].filter((q) => q.status === "active").map((q) => q.id),
+      characterIds: [
+        ...(player ? [player.id] : []),
+        ...[...state.characters.values()].filter((c) => c.locationId === player?.locationId).map((c) => c.id),
+      ],
+      rulesetVersion: state.rulesetVersion,
+      memoryIndexVersion: memoryService.index.Version,
+      promptVersion: NARRATION_PROMPT_VERSION,
+      directorDirective: direction.directive,
+      promptAddendum: request.promptAddendum ?? "",
+      actionType: action.type,
+    });
+    const cachedMessages = contextCache.get(cacheKey);
+    if (cachedMessages) baseContext.messages = cachedMessages;
+    else contextCache.set(cacheKey, baseContext.messages);
+
+    const adapter = createAdapter(config);
+    const startedAt = Date.now();
+    let streamedOnce = false;
+    let usage: TokenUsage | undefined;
+    let retryCount = 0;
+
+    const callNarration = async (messages: PromptMessage[], allowStream: boolean): Promise<string> => {
+      const baseRequest = {
+        model: config.modelName,
+        messages,
+        temperature: config.temperature,
+        topP: config.topP,
+        maxTokens: config.maxOutputTokens,
+        jsonMode: config.jsonMode,
+        stream: false,
+        extraParams: config.extraParams,
+        cacheParams: cacheParamsFor(config.cacheConfig),
+        apiKey: resolveApiKey(config),
+        baseUrl: config.apiBaseUrl,
+        timeoutMs: config.requestTimeoutMs,
+        customHeaders: config.customHeaders,
+      };
+      if (allowStream && !streamedOnce && config.streaming && adapter.chatStream && onDelta) {
+        streamedOnce = true;
+        retryCount = 0;
+        const controller = new AbortController();
+        const onAbort = (): void => controller.abort(signal?.reason);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const extractor = new NarrationStreamExtractor();
+          let raw = "";
+          for await (const chunk of adapter.chatStream({ ...baseRequest, stream: true }, controller.signal)) {
+            if (chunk.delta) {
+              raw += chunk.delta;
+              const delta = extractor.push(chunk.delta);
+              if (delta) onDelta(delta);
+            }
+            if (chunk.usage) usage = chunk.usage;
+            if (chunk.done) break;
+          }
+          if (!raw) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
+          return raw;
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+      const result = await managedChat(adapter, baseRequest, signal, { maxRetries: 2 });
+      usage = result.usage;
+      retryCount = result.retryCount;
+      return result.content;
+    };
+
+    const retryManager = new QualityRetryManager(request.retryPolicy);
+    const targetLength = narrationLengthTarget(state);
+    const { final: finalNarration, degrade } = await retryManager.run(
+      async (feedback) => {
+        const messages = feedback
+          ? [...baseContext.messages, { role: "user" as const, content: feedback }]
+          : baseContext.messages;
+        const text = await callNarration(messages, true);
+        const response = parseNarrationResponse(text);
+        response.narration = cleanNarration(response.narration);
+        const validated = validateProposals(response, state);
+        // 冲突检查只跑一次：评分与返回共用同一份结果
+        const conflicts = checkConflicts(response, state);
+        const narrationIssues = verifyNarration({
+          narration: response.narration,
+          proposedEventCount: response.proposedEvents.length,
+          targetLength,
+          history: history.map((sample) => sample.narration),
+        }).issues;
+        const currentSample: NarrativeSample = {
+          turnId: action.turnId,
+          narration: response.narration,
+          eventTypes: request.eventTypes ?? [action.type],
+        };
+        const repetition = detectRepetition(currentSample, history);
+        const quality = scoreNarrative({
+          narration: response.narration,
+          action: { type: action.type, parameters: action.parameters },
+          conflictCount: conflicts.conflicts.length,
+          repetition,
+          producedNewEvents: response.proposedEvents.length,
+          progressedGoals: response.proposedEvents.some((e) =>
+            ["QUEST_STAGE_CHANGED", "QUEST_COMPLETED", "DAMAGE_APPLIED", "RELATION_CHANGED"].includes(e.type),
+          ),
+          distinctSpeakers: 0,
+          targetLength,
+          hasDialogueChannel: false,
+        });
+        return { response, quality, repetition, narrationIssues, validated, conflicts };
+      },
+      {
+        feedback: (outcome) =>
+          buildNarrationFeedback({
+            repetition: outcome.repetition,
+            quality: outcome.quality,
+            issues: outcome.narrationIssues,
+          }),
+        accept: (outcome) =>
+          outcome.quality.overall >= (request.retryPolicy?.acceptThreshold ?? 0.55) &&
+          outcome.quality.consistency >= 0.5 &&
+          !outcome.repetition.needsRetry &&
+          !outcome.narrationIssues.some((issue) => issue.severity === "hard"),
+      },
+    );
+
+    const narrationResponse = applyDegrade(finalNarration.result.response, degrade);
+    const validated = finalNarration.result.validated;
+    const conflicts = finalNarration.result.conflicts;
+
+    // ---- 对白通道（旁白成功后；场景无存活 NPC 则跳过） ----
+    const dialogue = await this.generateDialogue(request, {
+      adapter,
+      narration: narrationResponse.narration,
+      dialogueContext: history,
+    });
+
+    const merged: AIStoryResponse = {
+      ...narrationResponse,
+      dialogue: dialogue.lines,
+      favorDelta: dialogue.favorDelta,
+    };
+
+    const narrationLog = await this.writeLog({
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      turnId: action.turnId,
+      providerId: config.providerName,
+      modelName: config.modelName,
+      promptVersion: NARRATION_PROMPT_VERSION,
+      channel: "narration",
+      usage: usage ?? {},
+      durationMs: Date.now() - startedAt,
+      status: "success",
+      retryCount,
+      estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      qualityScore: finalNarration.result.quality,
+    });
+    if (usage) providerCacheTracker.record(usage);
+    const logs = [narrationLog];
+    if (dialogue.log) logs.push(dialogue.log);
+
+    return {
+      raw: narrationResponse.narration,
+      response: merged,
+      validated,
+      conflicts,
+      repetition: finalNarration.result.repetition,
+      quality: finalNarration.result.quality,
+      qualityRetries: finalNarration.attempt - 1,
+      degrade,
+      log: narrationLog,
+      context: baseContext,
+      direction: { mode: direction.mode, directive: direction.directive, reason: direction.reason },
+      narrativeMode: "split",
+      dialogueFallback: dialogue.fallback,
+      dialogueRejected: dialogue.rejected,
+      dialogueErrorType: dialogue.errorType,
+      narrationIssues: finalNarration.result.narrationIssues,
+      logs,
+    };
+  }
+
+  /** 对白通道：单次 + 一次结构化重试（只重写有问题的台词），失败返回 fallback */
+  private async generateDialogue(
+    request: GenerateRequest,
+    context: { adapter: ReturnType<typeof createAdapter>; narration: string; dialogueContext: NarrativeSample[] },
+  ): Promise<DialogueOutcome> {
+    const { state, action, config, signal } = request;
+    const npcs = presentNpcCharacters(state);
+    if (npcs.length === 0) {
+      consecutiveDialogueFailures = 0;
+      return { lines: [], favorDelta: undefined, rejected: [], fallback: false };
+    }
+    // 旁白被降级为空 = 本轮没有可回应的事实：跳过对白，避免凭空生成台词
+    if (signal?.aborted || !context.narration.trim()) {
+      return { lines: [], favorDelta: undefined, rejected: [], fallback: false };
+    }
+
+    const actionLabel = `${action.type} ${JSON.stringify(action.parameters)}`;
+    const prompt = buildDialoguePrompt(state, {
+      narration: context.narration,
+      recentLines: request.recentNpcLines ?? {},
+      actionLabel,
+      maxLines: MAX_DIALOGUE_LINES,
+    });
+    const dialogueMessages = [
+      prompt.messages[0],
+      prompt.messages[1],
+      prompt.messages[2],
+      { role: "user" as const, content: dialogueStyleDirectives(state.world.narrativeConfig) },
+    ];
+
+    const cacheKey = contextCacheKey({
+      channel: "dialogue",
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      stateVersion: state.lastEventSeq,
+      locationId: findPlayer(state)?.locationId ?? "",
+      questIds: [],
+      characterIds: npcs.map((npc) => npc.id),
+      rulesetVersion: state.rulesetVersion,
+      memoryIndexVersion: memoryService.index.Version,
+      promptVersion: DIALOGUE_PROMPT_VERSION,
+      actionType: action.type,
+      narrationHash: fnv1a32Hex(context.narration),
+      recentLinesHash: fnv1a32Hex(JSON.stringify(request.recentNpcLines ?? {})),
+    });
+    const cachedMessages = contextCache.get(cacheKey);
+    if (cachedMessages) {
+      dialogueMessages.length = 0;
+      dialogueMessages.push(...cachedMessages);
+    } else {
+      contextCache.set(cacheKey, dialogueMessages);
+    }
+
+    const startedAt = Date.now();
+    let lastError: unknown = null;
+    let usage: TokenUsage | undefined;
+    let retryCount = 0;
+    let rejected: Array<{ line: DialogueLine; reason: string }> = [];
+    /** 首次尝试可能已产出可用台词：第二次失败时回退到它，而不是全丢 */
+    let best: DialogueOutcome | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const messages =
+        attempt === 0 || rejected.length === 0
+          ? dialogueMessages
+          : [...dialogueMessages, { role: "user" as const, content: buildDialogueFeedback(rejected) }];
+      try {
+        const result = await managedChat(
+          context.adapter,
+          {
+            model: config.modelName,
+            messages,
+            temperature: Math.min(1, config.temperature),
+            topP: config.topP,
+            maxTokens: Math.min(800, config.maxOutputTokens),
+            jsonMode: config.jsonMode,
+            stream: false,
+            extraParams: config.extraParams,
+            cacheParams: cacheParamsFor(config.cacheConfig),
+            apiKey: resolveApiKey(config),
+            baseUrl: config.apiBaseUrl,
+            timeoutMs: config.requestTimeoutMs,
+            customHeaders: config.customHeaders,
+          },
+          signal,
+          { maxRetries: 2 },
+        );
+        usage = result.usage;
+        retryCount = result.retryCount;
+        const parsed: DialogueResponse = parseDialogueResponse(result.content);
+        const cleaned = cleanDialogueLines(parsed.lines ?? []);
+        const verification = verifyDialogueLines({
+          lines: cleaned,
+          state,
+          narration: context.narration,
+          recentLines: request.recentNpcLines,
+          maxLines: MAX_DIALOGUE_LINES,
+        });
+        rejected = verification.rejected;
+        const favorDelta = sanitizeFavorDelta({ favorDelta: parsed.favorDelta }, state);
+        best = {
+          lines: verification.accepted,
+          favorDelta: favorDelta.length > 0 ? favorDelta : undefined,
+          rejected: verification.rejected,
+          // 模型说了话、但全部被本地复核剔除 → 视为对白失败，交给本地兜底；
+          // 模型明确返回空数组（无人开口）不算失败
+          fallback: verification.accepted.length === 0 && cleaned.length > 0,
+        };
+        if (attempt === 0 && rejected.length > 0) continue; // 用拒绝原因重写一次
+        consecutiveDialogueFailures = 0;
+        const log = await this.writeLog({
+          worldId: state.worldId,
+          timelineId: state.timelineId,
+          turnId: action.turnId,
+          providerId: config.providerName,
+          modelName: config.modelName,
+          promptVersion: DIALOGUE_PROMPT_VERSION,
+          channel: "dialogue",
+          usage: usage ?? {},
+          durationMs: Date.now() - startedAt,
+          status: "success",
+          retryCount,
+          estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+        });
+        if (usage) providerCacheTracker.record(usage);
+        return { ...best, log };
+      } catch (error) {
+        lastError = error;
+        if ((error as Error).name === "AbortError" || signal?.aborted) break;
+      }
+    }
+
+    // 首次尝试已有可用台词、重写尝试失败：保留首次结果（不因一次重写失败丢掉整段对白）
+    if (best) {
+      consecutiveDialogueFailures = 0;
+      const log = await this.writeLog({
+        worldId: state.worldId,
+        timelineId: state.timelineId,
+        turnId: action.turnId,
+        providerId: config.providerName,
+        modelName: config.modelName,
+        promptVersion: DIALOGUE_PROMPT_VERSION,
+        channel: "dialogue",
+        usage: usage ?? {},
+        durationMs: Date.now() - startedAt,
+        status: "success",
+        retryCount,
+        estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      });
+      if (usage) providerCacheTracker.record(usage);
+      return { ...best, log };
+    }
+
+    const aiError = toAiError(lastError, resolveApiKey(config) || undefined);
+    // 用户主动中止不算失败：不累计回落计数，也不触发「对白失败」提示
+    if (aiError.type !== "aborted") consecutiveDialogueFailures += 1;
+    const failureLog = await this.writeLog({
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      turnId: action.turnId,
+      providerId: config.providerName,
+      modelName: config.modelName,
+      promptVersion: DIALOGUE_PROMPT_VERSION,
+      channel: "dialogue",
+      usage: {},
+      durationMs: Date.now() - startedAt,
+      status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
+      retryCount,
+      errorType: aiError.type,
+      errorMessageSanitized: aiError.message,
+    });
+    return {
+      lines: [],
+      favorDelta: undefined,
+      rejected,
+      // 中止不是「失败」，store 不应提示玩家改用本地对白
+      fallback: aiError.type !== "aborted",
+      errorType: aiError.type,
+      log: failureLog,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // 单次模式（兼容）
+  // ---------------------------------------------------------------------------
+
+  private async generateCombined(request: GenerateRequest): Promise<GenerateResult> {
+    const { state, action, config, signal, onDelta } = request;
+    const history = request.narrativeHistory ?? [];
+    const narrativeState = computeNarrativeState(state, history, action);
+    const direction = decideDirection(narrativeState, action, history);
+    const player = findPlayer(state);
+    const retrieval = this.retrieve(state, action, player);
+
+    const baseContext = assembleContext({
+      state,
+      action,
+      fixedPrefixMessage: buildStablePrefixMessage(state),
+      stateSceneText: [buildStateSceneText(state), styleDirectives(state.world.narrativeConfig), direction.directive, request.promptAddendum]
+        .filter((part): part is string => !!part && part.trim().length > 0)
+        .join("\n\n"),
+      recentText: "",
+      retrieval,
+      constraintText: buildOutputConstraintText(state, config.maxOutputTokens),
+      maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
+      ratios: state.world.memoryConfig.contextBudget,
+    });
+
+    const cacheKey = contextCacheKey({
+      channel: "combined",
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      stateVersion: state.lastEventSeq,
+      locationId: player?.locationId ?? "",
+      questIds: [...state.quests.values()].filter((q) => q.status === "active").map((q) => q.id),
+      characterIds: [
+        ...(player ? [player.id] : []),
+        ...[...state.characters.values()].filter((c) => c.locationId === player?.locationId).map((c) => c.id),
+      ],
+      rulesetVersion: state.rulesetVersion,
+      memoryIndexVersion: memoryService.index.Version,
+      promptVersion: PROMPT_VERSION,
+      directorDirective: direction.directive,
+      promptAddendum: request.promptAddendum ?? "",
+      actionType: action.type,
+    });
+    const cachedMessages = contextCache.get(cacheKey);
+    if (cachedMessages) baseContext.messages = cachedMessages;
+    else contextCache.set(cacheKey, baseContext.messages);
+
+    const adapter = createAdapter(config);
+    const startedAt = Date.now();
+    let streamedOnce = false;
+    let usage: TokenUsage | undefined;
+    let retryCount = 0;
+
+    const callModel = async (messages: PromptMessage[]): Promise<string> => {
+      const baseRequest = {
+        model: config.modelName,
+        messages,
+        temperature: config.temperature,
+        topP: config.topP,
+        maxTokens: config.maxOutputTokens,
+        jsonMode: config.jsonMode,
+        stream: false,
+        extraParams: config.extraParams,
+        cacheParams: cacheParamsFor(config.cacheConfig),
+        apiKey: resolveApiKey(config),
+        baseUrl: config.apiBaseUrl,
+        timeoutMs: config.requestTimeoutMs,
+        customHeaders: config.customHeaders,
+      };
+      if (config.streaming && adapter.chatStream && onDelta && !streamedOnce) {
+        streamedOnce = true;
+        retryCount = 0;
+        const controller = new AbortController();
+        const onAbort = (): void => controller.abort(signal?.reason);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          const extractor = new NarrationStreamExtractor();
+          let raw = "";
+          for await (const chunk of adapter.chatStream({ ...baseRequest, stream: true }, controller.signal)) {
+            if (chunk.delta) {
+              raw += chunk.delta;
+              const delta = extractor.push(chunk.delta);
+              if (delta) onDelta(delta);
+            }
+            if (chunk.usage) usage = chunk.usage;
+            if (chunk.done) break;
+          }
+          if (!raw) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
+          return raw;
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+        }
+      }
+      const result = await managedChat(adapter, baseRequest, signal, { maxRetries: 2 });
+      usage = result.usage;
+      retryCount = result.retryCount;
+      return result.content;
+    };
+
+    const retryManager = new QualityRetryManager(request.retryPolicy);
+    const targetLength = narrationLengthTarget(state);
+    const { final: finalAttempt, degrade } = await retryManager.run(
+      async (feedback) => {
+        const messages = feedback
+          ? [...baseContext.messages, { role: "user" as const, content: feedback }]
+          : baseContext.messages;
+        const text = await callModel(messages);
+        const parsed = parseStoryResponse(text);
+        parsed.narration = cleanNarration(parsed.narration);
+        // 单次模式也清洗台词：去掉引号/「他说：」/纯动作
+        const dialogueVerification = verifyDialogueLines({
+          lines: cleanDialogueLines(parsed.dialogue ?? []),
+          state,
+          narration: parsed.narration,
+          recentLines: request.recentNpcLines,
+          maxLines: MAX_DIALOGUE_LINES,
+        });
+        parsed.dialogue = dialogueVerification.accepted;
+        const validated = validateProposals(parsed, state);
+        const conflicts = checkConflicts(parsed, state);
+        const narrationIssues = verifyNarration({
+          narration: parsed.narration,
+          proposedEventCount: parsed.proposedEvents.length,
+          targetLength,
+          history: history.map((sample) => sample.narration),
+        }).issues;
+        const currentSample: NarrativeSample = {
+          turnId: action.turnId,
+          narration: parsed.narration,
+          eventTypes: request.eventTypes ?? [action.type],
+          npcActions: (parsed.dialogue ?? []).map((line) => line.text),
+        };
+        const repetition = detectRepetition(currentSample, history);
+        const quality = scoreNarrative({
+          narration: parsed.narration,
+          action: { type: action.type, parameters: action.parameters },
+          conflictCount: conflicts.conflicts.length,
+          repetition,
+          producedNewEvents: parsed.proposedEvents.length,
+          progressedGoals: parsed.proposedEvents.some((e) =>
+            ["QUEST_STAGE_CHANGED", "QUEST_COMPLETED", "DAMAGE_APPLIED", "RELATION_CHANGED"].includes(e.type),
+          ),
+          distinctSpeakers: new Set((parsed.dialogue ?? []).map((line) => line.characterId)).size,
+          targetLength,
+          hasDialogueChannel: true,
+          dialogueLineCount: parsed.dialogue?.length ?? 0,
+          configuredDialogueRatio: state.world.narrativeConfig.dialogueRatio,
+        });
+        return { response: parsed, quality, repetition, narrationIssues, validated, conflicts };
+      },
+      {
+        feedback: (outcome) =>
+          buildNarrationFeedback({
+            repetition: outcome.repetition,
+            quality: outcome.quality,
+            issues: outcome.narrationIssues,
+          }),
+        accept: (outcome) =>
+          outcome.quality.overall >= (request.retryPolicy?.acceptThreshold ?? 0.55) &&
+          outcome.quality.consistency >= 0.5 &&
+          !outcome.repetition.needsRetry &&
+          !outcome.narrationIssues.some((issue) => issue.severity === "hard"),
+      },
+    );
+
+    const finalResponse = applyDegrade(finalAttempt.result.response, degrade);
+    const log = await this.writeLog({
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      turnId: action.turnId,
+      providerId: config.providerName,
+      modelName: config.modelName,
+      promptVersion: PROMPT_VERSION,
+      channel: "combined",
+      usage: usage ?? {},
+      durationMs: Date.now() - startedAt,
+      status: "success",
+      retryCount,
+      estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      qualityScore: finalAttempt.result.quality,
+    });
+    if (usage) providerCacheTracker.record(usage);
+
+    return {
+      raw: finalResponse.narration,
+      response: finalResponse,
+      validated: finalAttempt.result.validated,
+      conflicts: finalAttempt.result.conflicts,
+      repetition: finalAttempt.result.repetition,
+      quality: finalAttempt.result.quality,
+      qualityRetries: finalAttempt.attempt - 1,
+      degrade,
+      log,
+      context: baseContext,
+      direction: { mode: direction.mode, directive: direction.directive, reason: direction.reason },
+      narrativeMode: "combined",
+      dialogueFallback: false,
+      dialogueRejected: [],
+      narrationIssues: finalAttempt.result.narrationIssues,
+      logs: [log],
+    };
+  }
+
+  /** 记忆检索（L3）：只取与当前场景/行动相关的少量记忆 */
+  private retrieve(state: GameState, action: GameAction, player: ReturnType<typeof findPlayer>) {
     const query: RetrievalQuery = {
       worldId: state.worldId,
       timelineId: state.timelineId,
@@ -128,180 +814,7 @@ export class AiService {
       currentSeq: state.lastEventSeq,
       topK: state.world.memoryConfig.retrievalTopK,
     };
-    const retrieval = memoryService.index.size > 0 ? memoryService.search(query) : null;
-
-    // ---- 上下文组装（预算 + 降级 + 导演指令）----
-    const baseContext = assembleContext({
-      state,
-      action,
-      fixedPrefixMessage: buildStablePrefixMessage(state),
-      stateSceneText: [buildStateSceneText(state), styleDirectives(state.world.narrativeConfig), direction.directive, request.promptAddendum]
-        .filter((part): part is string => !!part && part.trim().length > 0)
-        .join("\n\n"),
-      recentText: "",
-      retrieval,
-      maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
-      ratios: state.world.memoryConfig.contextBudget,
-    });
-
-    // 本地上下文缓存（键含全部依赖；命中则跳过重复组装）
-    const cacheKey = contextCacheKey({
-      worldId: state.worldId,
-      timelineId: state.timelineId,
-      stateVersion: state.lastEventSeq,
-      locationId: player?.locationId ?? "",
-      questIds: query.questIds,
-      characterIds: query.entityIds,
-      rulesetVersion: state.rulesetVersion,
-      memoryIndexVersion: memoryService.index.Version,
-      promptVersion: PROMPT_VERSION,
-      // 导演指令与插件补充提示词都会进入 messages：不进键会在同 seq 下复用错误上下文（P2-9）
-      directorDirective: direction.directive,
-      promptAddendum: request.promptAddendum ?? "",
-      actionType: action.type,
-    });
-    const cachedMessages = contextCache.get(cacheKey);
-    if (cachedMessages) {
-      baseContext.messages = cachedMessages;
-    } else {
-      contextCache.set(cacheKey, baseContext.messages);
-    }
-
-    const adapter = createAdapter(config);
-    const startedAt = Date.now();
-    /** 流式分支只用于首次尝试（P2-10）：旧实现用 `raw === ""` 判定，而 `raw` 只在循环结束后赋值，
-     *  导致质量重试再次进流式分支、onDelta 收到两次尝试的拼接文本 */
-    let streamedOnce = false;
-    let usage: TokenUsage | undefined;
-    let retryCount = 0;
-    let qualityRetries = 0;
-
-    const callModel = async (messages: PromptMessage[]): Promise<string> => {
-      const baseRequest = {
-        model: config.modelName,
-        messages,
-        temperature: config.temperature,
-        topP: config.topP,
-        maxTokens: config.maxOutputTokens,
-        jsonMode: config.jsonMode,
-        stream: false,
-        extraParams: config.extraParams,
-        // P3：统一走 cacheParamsFor（支持前缀缓存才透传；此前直接读 cacheParams，绕过 supportsCaching 门禁）
-        cacheParams: cacheParamsFor(config.cacheConfig),
-        apiKey: resolveApiKey(config),
-        baseUrl: config.apiBaseUrl,
-        timeoutMs: config.requestTimeoutMs,
-        customHeaders: config.customHeaders,
-      };
-      if (config.streaming && adapter.chatStream && onDelta && !streamedOnce) {
-        // 流式（仅首次尝试）
-        streamedOnce = true;
-        // 流式分支不做网络重试：显式记录 retryCount = 0（日志口径统一，P2-10）
-        retryCount = 0;
-        const controller = new AbortController();
-        const onAbort = (): void => controller.abort(signal?.reason);
-        signal?.addEventListener("abort", onAbort, { once: true });
-        try {
-          let text = "";
-          for await (const chunk of adapter.chatStream({ ...baseRequest, stream: true }, controller.signal)) {
-            if (chunk.delta) {
-              text += chunk.delta;
-              onDelta(chunk.delta);
-            }
-            if (chunk.usage) usage = chunk.usage;
-            if (chunk.done) break;
-          }
-          if (!text) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
-          return text;
-        } finally {
-          signal?.removeEventListener("abort", onAbort);
-        }
-      }
-      const result = await managedChat(adapter, baseRequest, signal, { maxRetries: 2 });
-      usage = result.usage;
-      retryCount = result.retryCount;
-      return result.content;
-    };
-
-    // ---- 质量重试循环（只重跑草稿）----
-    const retryManager = new QualityRetryManager(request.retryPolicy);
-    let repetition: RepetitionReport = { overall: 0, findings: [], needsRetry: false };
-    let quality: QualityScore = {
-      overall: 0, relevance: 0, consistency: 0, novelty: 0, newInfo: 0,
-      progression: 0, characterVoice: 0, repetitionPenalty: 0, styleMatch: 0,
-    };
-    const { final: finalAttempt, degrade } = await retryManager.run(async (feedback) => {
-      const messages = feedback
-        ? [...baseContext.messages, { role: "user" as const, content: feedback }]
-        : baseContext.messages;
-      const text = await callModel(messages);
-      const response = parseStoryResponse(text);
-      const currentSample: NarrativeSample = {
-        turnId: action.turnId,
-        narration: response.narration,
-        eventTypes: [action.type],
-      };
-      const rep = detectRepetition(currentSample, history);
-      const conflictReport = checkConflicts(response, state);
-      const q = scoreNarrative({
-        narration: response.narration,
-        action: { type: action.type, parameters: action.parameters },
-        conflictCount: conflictReport.conflicts.length,
-        repetition: rep,
-        producedNewEvents: response.proposedEvents.length,
-        progressedGoals: response.proposedEvents.some((e) =>
-          ["QUEST_STAGE_CHANGED", "QUEST_COMPLETED", "DAMAGE_APPLIED", "RELATION_CHANGED"].includes(e.type),
-        ),
-        distinctSpeakers: new Set(response.dialogue?.map((d) => d.characterId) ?? []).size,
-        lengthMatch: response.narration.length > 50,
-        dialogueRatio: response.dialogue?.length ?? 0,
-        configuredDialogueRatio: state.world.narrativeConfig.dialogueRatio * 3,
-      });
-      return { response, quality: q, repetition: rep };
-    });
-    qualityRetries = finalAttempt.attempt - 1;
-    repetition = finalAttempt.repetition;
-    quality = finalAttempt.quality;
-
-    // ---- 降级（如需要）----
-    const finalResponse = applyDegrade(finalAttempt.result.response, degrade);
-
-    // ---- 校验与冲突 ----
-    const validated = validateProposals(finalResponse, state);
-    const conflicts = checkConflicts(finalResponse, state);
-
-    // ---- 统计与日志 ----
-    if (usage) providerCacheTracker.record(usage);
-    const cost = usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false };
-
-    const log = await this.writeLog({
-      worldId: state.worldId,
-      timelineId: state.timelineId,
-      turnId: action.turnId,
-      providerId: config.providerName,
-      modelName: config.modelName,
-      promptVersion: PROMPT_VERSION,
-      usage: usage ?? {},
-      durationMs: Date.now() - startedAt,
-      status: "success",
-      retryCount,
-      estimatedCost: cost,
-      qualityScore: quality,
-    });
-
-    return {
-      raw: finalResponse.narration,
-      response: finalResponse,
-      validated,
-      conflicts,
-      repetition,
-      quality,
-      qualityRetries,
-      degrade,
-      log,
-      context: baseContext,
-      direction: { mode: direction.mode, directive: direction.directive, reason: direction.reason },
-    };
+    return memoryService.index.size > 0 ? memoryService.search(query) : null;
   }
 
   private async writeLog(entry: Omit<RequestLog, "id" | "requestId" | "createdAt">): Promise<RequestLog> {

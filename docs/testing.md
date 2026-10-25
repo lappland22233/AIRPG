@@ -51,6 +51,13 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 - 2026-10-18 AI 链路修复 + 队伍系统批次：`npm run test` 为 **57 个测试文件 / 491 个用例**全通过；typecheck 通过；`npx vite build` 成功；`npx playwright test` 7 用例通过。新增 `unit/ai/ai-config-resolver.test.ts`（全局配置可解析、世界专属优先、优先有密钥者、require 提示）、`ai-service.test.ts` 的请求头 Authorization 转发两例、`unit/engine/party-system.test.ts`（7 例：招募/离队/召唤的合法与非法路径、跟随与重放一致、同地点参战、守卫四类拒绝、序列化往返与旧存档兼容）。
 - 2026-10-18 世界生成批次：`npm run test` 为 **55 个测试文件 / 478 个用例**全通过；`npx vite build` 成功；`npx playwright test` 7 用例通过。新增 `unit/ai/world-gen.test.ts`（15 例）：地点/NPC/任务/世界骨架四类校验与丢弃原因、空世界根节点、快捷建世界四步编排的端到端（断言生成结果通过 `validateWorld` 与 `checkWorldLaunchable`）、某步失败时草稿不被写入半成品。
 - 2026-10-18 新增两个功能后补充的用例：`unit/engine/dynamic-locations.test.ts`（LOCATION_ADDED 归约 / 幂等重放 / 快照往返 / 14 类非法守卫 / 落地后可前往）与 `unit/ai/ai-service.test.ts` 的用量记账三例（失败调用落日志且脱敏、成功+失败混排汇总、缓存字段缺失显示未知）。
+- 2026-10-20 旁白/对白拆分批次：`npm run test` 为 **65 个测试文件 / 534 个用例**全通过；`npx vue-tsc --noEmit -p tsconfig.json` 通过；`npx vite build --outDir <临时目录>` 成功；`npx playwright test` **7 用例 / 4 spec** 通过（复用临时目录的 `vite preview`，不触发 `npm run build` 的沙箱 safe-delete）。新增：
+  - `unit/ai/split-generation.test.ts`（5 例）：默认 split 两次调用与两条通道日志、无 NPC 跳过对白、对白解析失败时旁白保留 + fallback + 失败日志、拒绝原因触发一次对白重写、`combined` 单次模式仍只调用一次。
+  - `unit/narrative/narration-guard.test.ts`（9 例）：JSON/markdown 残留、引号台词剥离、舞台说明、套话替换、空转硬判、开场/句首重复软判、`detectVagueness` 旧契约。
+  - `unit/narrative/dialogue-guard.test.ts`（7 例）：说话人前缀/引号/括号清洗、纯动作与套话剔除、玩家/死者/异地角色拒绝、每人一条与总数上限、复述旁白与近期台词相似剔除。
+  - `unit/narrative/narration-stream.test.ts`（4 例）：从 JSON 增量抽取 `narration`、无字段返回 null、增量不重复、`\n`/`\uXXXX` 转义与未完成转义不提前吐字。
+  - `integration/split-narrative.test.ts`（2 例）：Store 接线——旁白/对白分别来自两次调用、对白通道 favorDelta 落地、`NarrativeEntry.eventTypes` 持久化；对白失败时旁白保留、本地对白兜底并提示 warning。
+  - 既有测试口径调整：`ai-service.test.ts` 与 `favorability-landing.test.ts` 显式使用 `narrativeMode: "combined"` 覆盖单次模式；流式断言改为「纯旁白文本」而非原始 JSON。
 
 ## 阶段 6 覆盖要点（对应验收）
 

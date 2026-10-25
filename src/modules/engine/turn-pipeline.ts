@@ -178,7 +178,7 @@ export class GameRuntime {
       this.state = previous;
       this.transaction.swapState(previous);
     } else {
-      console.error("[lappland] 提交失败，但内存状态已被后续提交推进：跳过回退以免覆盖新状态", error);
+      console.error("[worldloom] 提交失败，但内存状态已被后续提交推进：跳过回退以免覆盖新状态", error);
     }
     return describeCommitError(error);
   }
@@ -327,7 +327,7 @@ export class GameRuntime {
       try {
         await hook(events);
       } catch (error) {
-        console.warn("[lappland] 提交后钩子执行失败：", error);
+        console.warn("[worldloom] 提交后钩子执行失败：", error);
       }
     }
   }
@@ -463,7 +463,7 @@ export class GameRuntime {
     if (!chain.ok) {
       const preview = chain.problems.slice(0, 3).join("；");
       console.warn(
-        `[lappland] 事件链完整性校验未通过（${chain.problems.length} 项）：${preview}${chain.problems.length > 3 ? "；…" : ""}`,
+        `[worldloom] 事件链完整性校验未通过（${chain.problems.length} 项）：${preview}${chain.problems.length > 3 ? "；…" : ""}`,
       );
     }
     const head = await gameStatesRepository.getHead(worldId, timelineId);
@@ -512,7 +512,7 @@ export class GameRuntime {
     // 交叉校验：事件回放结果应与状态头一致（不一致时以事件日志为准并记录）
     if (head && head.lastEventSeq !== maxSeq) {
       console.warn(
-        `[lappland] 事件回放最大 seq(${maxSeq}) 与状态头(${head.lastEventSeq}) 不一致，以事件日志为准`,
+        `[worldloom] 事件回放最大 seq(${maxSeq}) 与状态头(${head.lastEventSeq}) 不一致，以事件日志为准`,
       );
     }
     const runtime = new GameRuntime(state);
@@ -773,7 +773,7 @@ export class GameRuntime {
       }
       if (droppedProposals.length > 0) {
         console.warn(
-          `[lappland] AI 提议中有 ${droppedProposals.length} 条归约失败，已逐条剔除：` +
+          `[worldloom] AI 提议中有 ${droppedProposals.length} 条归约失败，已逐条剔除：` +
             droppedProposals.map((d) => `${d.type}（${d.reason}）`).join("；"),
         );
       }
@@ -796,7 +796,7 @@ export class GameRuntime {
           );
         }
         console.warn(
-          `[lappland] 派生事件在 ${iterations} 轮后仍不收敛：已停止派生，本轮及之后的派生事件未写入（状态与事件日志保持同一截断点）`,
+          `[worldloom] 派生事件在 ${iterations} 轮后仍不收敛：已停止派生，本轮及之后的派生事件未写入（状态与事件日志保持同一截断点）`,
         );
         break;
       }

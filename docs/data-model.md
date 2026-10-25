@@ -1,4 +1,4 @@
-# lappland Engine 数据模型
+# Worldloom Engine 数据模型
 
 > 本文档是全部核心类型契约的唯一描述源，落地为 `src/types/*.ts`。任何模块新增字段必须先改本文档与 types，再改实现。
 
@@ -662,6 +662,7 @@ interface AiConfig {
   extraParams: Record<string, unknown>;
   modelProfile: ModelProfile;
   cacheConfig: ProviderCacheConfig;
+  narrativeMode?: "split" | "combined";   // 2026-10-20 新增：缺省（旧配置）= split
   createdAt: number; updatedAt: number;
 }
 interface ModelProfile {
@@ -683,6 +684,7 @@ interface RequestLog {
   id: string; requestId: string;
   worldId: WorldId; timelineId: TimelineId; turnId?: TurnId;
   providerId: string; modelName: string; promptVersion: string;
+  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade";  // 旧记录无此字段=未知
   promptTokens?: number; completionTokens?: number;
   cachedReadTokens?: number; cachedWriteTokens?: number;  // undefined=供应商未提供=未知
   durationMs: number;
@@ -758,7 +760,9 @@ interface NarrativeEntry {
   id: string; worldId: WorldId; timelineId: TimelineId; turnId: TurnId; seq: number;
   sceneTitle?: string; narration: string;
   dialogue: Array<{ characterId: EntityId; text: string; emotion?: string }>;
-  eventIds: EventId[]; qualityScore?: QualityScore; createdAt: number;
+  eventIds: EventId[];
+  eventTypes?: string[];          // 2026-10-20 新增（可选）：与 eventIds 同序，供重复/停滞检测
+  qualityScore?: QualityScore; createdAt: number;
   suggestedChoices?: Array<{       // AI 建议的下一步选项（仅 UI 建议，不是已发生事实；最多 4 条）
     id: string; text: string; actionType: string;
     parameters: Record<string, unknown>; targetIds: EntityId[];
@@ -837,7 +841,7 @@ type PluginExtensionPointKind =
   | "memoryExtractor" | "aiProvider" | "uiPanel" | "worldTemplate" | "debugTab" | "saveMigrator";
 
 interface PluginManifest {
-  id: string;                    // 全局唯一，如 "lappland.example.rule-pack"
+  id: string;                    // 全局唯一，如 "worldloom.example.rule-pack"
   name: string;
   version: string;               // semver
   engineRange: string;           // 如 ">=0.1.0 <1.0.0"

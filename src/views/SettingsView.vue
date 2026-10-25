@@ -25,12 +25,12 @@ onMounted(async () => {
 });
 
 function exportAllWorlds(): void {
-  const payload = JSON.stringify({ format: "lappland-worlds-bundle", worlds: worldStore.worlds }, null, 2);
+  const payload = JSON.stringify({ format: "worldloom-worlds-bundle", worlds: worldStore.worlds }, null, 2);
   const blob = new Blob([payload], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "lappland-worlds-bundle.json";
+  a.download = "worldloom-worlds-bundle.json";
   a.click();
   URL.revokeObjectURL(url);
   showSuccess(`已导出 ${worldCount.value} 个世界`);
@@ -112,7 +112,7 @@ async function clearAllData(): Promise<void> {
     <section class="panel settings-block">
       <h2>关于与安全说明</h2>
       <ul class="about-list">
-        <li>lappland Engine v0.1.0 · 纯静态前端，无自建后端。</li>
+        <li>Worldloom Engine v0.1.0 · 纯静态前端，无自建后端。</li>
         <li>AI 服务的 API Key 默认仅保存在会话内存；导出存档与日志均不含密钥。</li>
         <li>浏览器内的 API Key 无法对使用者本人保密，请勿在共享设备上选择"本地保存"。</li>
         <li>部分服务商可能限制浏览器跨域（CORS）调用，届时请按提示更换服务地址或自建代理。</li>

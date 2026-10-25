@@ -479,7 +479,7 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         c.equipment[slot] = null;
         c.inventory.push({ itemId: String(p.itemId), instanceId, quantity: 1 });
       } else {
-        console.warn(`[lappland] 忽略无效的卸装事件：槽位 ${slot} 未装备实例 ${instanceId}`);
+        console.warn(`[worldloom] 忽略无效的卸装事件：槽位 ${slot} 未装备实例 ${instanceId}`);
       }
       recalc(state, c);
       break;
@@ -561,7 +561,7 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const sourceEventId = String(p.sourceEventId ?? "");
       // 防御纵深（P2-7）：无来源的知识不得入库（知识必须可追溯到事件）
       if (!sourceEventId) {
-        console.warn(`[lappland] 忽略无来源事件的知识注入：${c.name} ← ${factId}`);
+        console.warn(`[worldloom] 忽略无来源事件的知识注入：${c.name} ← ${factId}`);
         break;
       }
       if (!c.knowledge.some((k) => k.factId === factId)) {

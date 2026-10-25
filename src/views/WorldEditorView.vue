@@ -280,7 +280,7 @@ function exportJson(): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `lappland-world-${draft.value.name}.json`;
+  a.download = `worldloom-world-${draft.value.name}.json`;
   // 需挂载到 DOM 才能可靠触发下载；下载启动后再清理，避免被浏览器取消
   document.body.appendChild(a);
   a.click();

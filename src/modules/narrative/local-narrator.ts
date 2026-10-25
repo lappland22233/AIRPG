@@ -4,10 +4,13 @@
  * AI 可用时由 ai-service 生成叙事；本模块保证离线可玩。
  */
 
-import type { GameEvent, NarrativeEntry } from "@/types";
+import type { DialogueLine, GameEvent, NarrativeEntry } from "@/types";
 import { uuid } from "@/db/uuid";
 import type { GameState } from "@/modules/engine/game-state";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
+import { buildGreetings } from "@/modules/relations/greetings";
+import { findPlayerIn } from "@/modules/engine/state-utils";
+import { fnv1a32 } from "@/utils/hash";
 
 /** 关系维度中文名（RELATION_CHANGED 叙述用） */
 const DIMENSION_LABELS: Record<string, string> = {
@@ -16,6 +19,37 @@ const DIMENSION_LABELS: Record<string, string> = {
   respect: "尊重",
   affection: "好感",
 };
+
+/**
+ * 本地对白池：AI 不可用或对白通道失败时的兜底。
+ *
+ * 三条约束：① 必须是「说出口的话」，不能是动作括号；② 不解释设定、不总结情绪；
+ * ③ 按好感档位区分态度，避免所有 NPC 一个腔调（这正是 AI 味的典型症状）。
+ */
+const LOCAL_LINES: Record<"close" | "warm" | "neutral" | "distant" | "cold", string[]> = {
+  close: ["你来了就好，我正想找你。", "这事我替你担着。", "别急着走，先坐会儿。", "你说的我记下了。"],
+  warm: ["你要问的事，我大概知道一点。", "这地方最近不太平，小心些。", "有话直说，我听着。", "这事我得想想。"],
+  neutral: ["你想知道什么？", "我只知道这么多。", "说下去。", "这事不归我管。"],
+  distant: ["问别人去。", "我没什么好说的。", "你还想怎样？", "忙，没空。"],
+  cold: ["走开。", "别来烦我。", "我不认识你。", "我还有事。"],
+};
+
+const TOPIC_LINES: Record<"close" | "warm" | "neutral" | "distant" | "cold", (topic: string) => string> = {
+  close: (topic) => `关于${topic}，我听到的版本不太一样。`,
+  warm: (topic) => `${topic}？你先说说你知道什么。`,
+  neutral: (topic) => `关于${topic}，去问码头那边的人。`,
+  distant: (topic) => `${topic}……你打听这个做什么？`,
+  cold: () => "不知道。",
+};
+
+/** 按好感档位与事件序号确定性地选一条本地台词（刷新可复现） */
+function localLineFor(state: GameState, npcId: string, topic: string, seq: number): string {
+  const player = findPlayerIn(state.characters.values());
+  const tier = favorabilityTier(player ? favorabilityOf(state, npcId, player.id) : 0);
+  if (topic) return TOPIC_LINES[tier.key](topic);
+  const lines = LOCAL_LINES[tier.key];
+  return lines[fnv1a32(`${npcId}#${seq}#${topic}`) % lines.length];
+}
 
 export interface LocalNarration {
   narration: string;
@@ -53,9 +87,10 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         sceneTitle = locationName(state, String(p.toLocationId));
         break;
       case "CHARACTER_TALKED": {
-        const speaker = nameOf(state, String(p.characterId));
-        const topic = String(p.topic ?? "");
-        dialogue.push({ characterId: String(p.characterId), text: topic ? `关于「${topic}」……` : "（沉默地点了点头）" });
+        const npcId = String(p.characterId);
+        const speaker = nameOf(state, npcId);
+        const topic = String(p.topic ?? "").trim();
+        dialogue.push({ characterId: npcId, text: localLineFor(state, npcId, topic, event.seq) });
         parts.push(`你与${speaker}交谈。`);
         break;
       }
@@ -133,6 +168,30 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
   return { narration, dialogue, sceneTitle };
 }
 
+/** 本地对白兜底：对白通道失败时只补台词，不覆盖已生成的旁白 */
+export function buildLocalDialogue(events: GameEvent[], state: GameState): DialogueLine[] {
+  const seen = new Set<string>();
+  const out: DialogueLine[] = [];
+  for (const line of narrateLocally(events, state).dialogue) {
+    if (seen.has(line.characterId)) continue;
+    seen.add(line.characterId);
+    out.push(line);
+  }
+  // 本轮事件没有产生对白（例如 wait/rest）但场景里有人：至少让在场 NPC 说一句，
+  // 否则「对白失败改为本地对白」在玩家看来仍然是一片沉默。
+  if (out.length === 0) {
+    const player = findPlayerIn(state.characters.values());
+    if (player) {
+      for (const line of buildGreetings(state, player.locationId, 2)) {
+        if (seen.has(line.characterId)) continue;
+        seen.add(line.characterId);
+        out.push(line);
+      }
+    }
+  }
+  return out;
+}
+
 export function buildNarrativeEntry(
   worldId: string,
   timelineId: string,
@@ -152,6 +211,8 @@ export function buildNarrativeEntry(
     narration: narration.narration,
     dialogue: narration.dialogue,
     eventIds: events.map((e) => e.id),
+    // 记录事件类型：后续的重复检测/停滞检测与导演需要它（旧条目缺省 = 空数组）
+    eventTypes: events.map((e) => e.type),
     createdAt: Date.now(),
   };
 }

@@ -114,6 +114,11 @@ export interface NarrativeEntry {
   narration: string;
   dialogue: Array<{ characterId: EntityId; text: string; emotion?: string }>;
   eventIds: EventId[];
+  /**
+   * 本条叙事对应的事件类型（与 eventIds 同序）。
+   * 2026-10-20 新增：重复检测/停滞检测需要事件类型，旧条目缺省视为空数组。
+   */
+  eventTypes?: string[];
   qualityScore?: QualityScore;
   createdAt: number;
   /** AI 建议的下一步选项（仅 UI 建议，不是已发生事实；最多 4 条，随条目持久化以便刷新后带回） */

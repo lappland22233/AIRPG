@@ -21,6 +21,11 @@ test-results/
 Thumbs.db
 Desktop.ini
 
+# AI 助手本地配置与工作区数据（不进仓库）
+.codebuddy/
+.commandcode/
+.commandcode*/
+
 # PowerShell 重定向误产物（历史遗留，防再次生成）
 $null
 

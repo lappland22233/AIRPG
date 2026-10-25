@@ -11,6 +11,17 @@ import type { AiConfig } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
 
+/**
+ * 旧配置兼容：`narrativeMode` 是 2026-10-20 新增字段，缺失时按 `split` 处理。
+ * 任何从仓库读出的配置都应先过这里，避免把 `undefined` 当成第三种模式。
+ */
+export function normalizeAiConfig(config: AiConfig): AiConfig {
+  return {
+    ...config,
+    narrativeMode: config.narrativeMode === "combined" ? "combined" : "split",
+  };
+}
+
 /** 按优先级取配置：世界专属（最新的优先）→ 全局 → 任意；无配置返回 null */
 export async function resolveAiConfigForWorld(worldId?: string): Promise<AiConfig | null> {
   const scoped = worldId ? await aiConfigsRepository.listForWorld(worldId) : [];
@@ -20,7 +31,7 @@ export async function resolveAiConfigForWorld(worldId?: string): Promise<AiConfi
   if (candidates.length === 0) return null;
   // 多个候选时优先「有可用密钥」的那个：否则用户会遇到「明明配了能用的，却挑了没密钥的」
   const usable = candidates.find((config) => !!resolveApiKey(config));
-  return usable ?? candidates[0];
+  return normalizeAiConfig(usable ?? candidates[0]);
 }
 
 /** 需要真正可用的配置时使用（如世界生成）：缺配置或缺密钥都抛出可执行提示 */

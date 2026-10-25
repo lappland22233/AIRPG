@@ -1,5 +1,10 @@
 /**
  * 风格控制器：把世界的叙事配置转化为 Prompt 中的风格指令。
+ *
+ * 2026-10-20 拆分：
+ * - `narrationStyleDirectives` 只讲叙述（长度/节奏/冲突/探索），不再要求对话占比；
+ * - `dialogueStyleDirectives` 只讲对白密度与主动程度；
+ * - `styleDirectives` 保留给单次模式（旁白 + 对白合一的旧行为）。
  */
 
 import type { NarrativeConfig } from "@/types/world";
@@ -22,7 +27,35 @@ const INTENSITY_DIRECTIVES: Record<NarrativeConfig["conflictIntensity"], string>
   high: "冲突强烈：危机与对立频繁出现",
 };
 
-/** 生成风格指令（进入动态上下文之后的导演分区） */
+/** 旁白通道风格指令 */
+export function narrationStyleDirectives(config: NarrativeConfig): string {
+  const lines: string[] = [
+    `【文风】${LENGTH_TOKENS[config.descriptionLength]}。`,
+    PACING_DIRECTIVES[config.pacing] + "。",
+    INTENSITY_DIRECTIVES[config.conflictIntensity] + "。",
+  ];
+  if (config.explorationFreedom >= 0.7) lines.push("鼓励自由探索：环境细节与可互动物丰富。");
+  if (config.freshness >= 0.7) lines.push("追求新鲜表达：避免套路化句式与重复意象。");
+  lines.push("旁白不写台词；需要人物开口时留给对白通道。");
+  return lines.join("\n");
+}
+
+/** 对白通道风格指令 */
+export function dialogueStyleDirectives(config: NarrativeConfig): string {
+  const ratio = config.dialogueRatio;
+  const density =
+    ratio <= 0.2
+      ? "对白克制：本轮最多 1 人开口。"
+      : ratio >= 0.6
+        ? "对白密集：可以有 2~3 人开口，但仍要一人一句。"
+        : "对白适中：1~2 人开口即可。";
+  const lines = [`【对白密度】${density}`];
+  if (config.npcProactivity >= 0.7) lines.push("NPC 主动：会主动搭话、试探、催促或干预。");
+  else if (config.npcProactivity <= 0.3) lines.push("NPC 内敛：多数角色等待玩家先开口。");
+  return lines.join("\n");
+}
+
+/** 单次模式（兼容）：旁白 + 对白合一的旧指令 */
 export function styleDirectives(config: NarrativeConfig): string {
   const lines: string[] = [
     `【文风】${LENGTH_TOKENS[config.descriptionLength]}。`,

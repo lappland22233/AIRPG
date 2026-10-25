@@ -32,7 +32,7 @@ export function runPluginExtractors(events: GameEvent[], ctx: StateReader): Memo
     try {
       out.push(...extractor.extract(events, ctx));
     } catch (error) {
-      console.warn(`[lappland] 记忆抽取器 ${extractor.id} 执行失败：`, error);
+      console.warn(`[worldloom] 记忆抽取器 ${extractor.id} 执行失败：`, error);
     }
   }
   return out;

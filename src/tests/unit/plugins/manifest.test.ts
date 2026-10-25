@@ -6,7 +6,7 @@ describe("插件 manifest 校验与 semver", () => {
   it("解析合法 manifest", () => {
     const result = parseManifest(exampleAlchemyPack.manifest);
     expect(result.ok).toBe(true);
-    expect(result.manifest?.id).toBe("lappland.example.alchemy-pack");
+    expect(result.manifest?.id).toBe("worldloom.example.alchemy-pack");
   });
 
   it("缺少必填字段被拒绝", () => {

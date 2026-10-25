@@ -1,0 +1,205 @@
+/**
+ * 对白守卫（2026-10-20 新增）。
+ *
+ * 对白通道产出的是「角色说出口的话」，因此复核重点与旁白不同：
+ * 说话人必须是**在场、存活、非玩家**的 NPC；每人最多一条；总数有上限；
+ * 不得复述旁白；不得与最近几轮同一角色的台词高度相似；不得是纯动作/套话。
+ *
+ * 清洗与复核分离：`cleanDialogueLines` 只做文本整理（可安全用于单次模式），
+ * `verifyDialogueLines` 才读取权威状态并给出接受/拒绝原因。
+ */
+
+import type { DialogueLine } from "@/types";
+import type { GameState } from "@/modules/engine/game-state";
+import { findPlayer } from "@/modules/engine/state-utils";
+import { jaccard, ngrams, normalizeText } from "./repetition-detector";
+
+/** 单回合最多几条台词（与 dialogue-prompt 的 MAX_DIALOGUE_LINES 保持一致） */
+export const MAX_DIALOGUE_LINES = 3;
+
+/** 单条台词最大字数（超出按句末截断） */
+const MAX_LINE_LENGTH = 80;
+
+/** 纯动作/纯情绪的「台词」：这些不是话，应该交给旁白 */
+const PURE_ACTION =
+  /^(?:他|她|它)?(?:点了点头|摇摇头|沉默|叹气|皱眉|笑了笑|苦笑|看着你|没有说话|别过脸|耸了耸肩|摊手|愣住|怔住)[。…，,\s]*$/;
+
+/** 台词里典型的 AI 腔套话（短句直接整条剔除） */
+const DIALOGUE_CLICHES = [
+  /^(?:我|我其实|其实我)?(?:很|真的|一直)?(?:担心|在意|关心|害怕|难过|高兴|生气)(?:你|您)?[。！…]*$/,
+  /^(?:这|那)(?:一切|其中)(?:的)?(?:缘由|意义|真相)[^。！？]{0,20}[。！]?$/,
+  /^(?:你|您)(?:终于|总算)(?:来|到|醒)了[。！]?$/,
+];
+
+/** 括号动作（台词里不允许出现动作描写） */
+const PAREN_ACTION = /[（(][^）)]{1,40}[）)]/g;
+
+/** 去掉行首的「名字：」前缀 */
+function stripSpeakerPrefix(text: string): string {
+  return text.replace(/^[^：:\n]{1,12}[：:]\s*/, "");
+}
+
+/** 去掉包裹引号（可能嵌套两层） */
+function stripWrappingQuotes(text: string): string {
+  let out = text.trim();
+  for (let i = 0; i < 2; i++) {
+    const next = out.replace(/^[“「『"']+/, "").replace(/[”」』"']+$/, "").trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** 按句末截断（不硬切半个词） */
+function clampLine(text: string): string {
+  if (text.length <= MAX_LINE_LENGTH) return text;
+  const window = text.slice(0, MAX_LINE_LENGTH);
+  const lastStop = Math.max(
+    window.lastIndexOf("。"),
+    window.lastIndexOf("！"),
+    window.lastIndexOf("？"),
+    window.lastIndexOf("…"),
+  );
+  return (lastStop >= 20 ? window.slice(0, lastStop + 1) : `${window}…`).trim();
+}
+
+/** 清洗单条台词；返回空串表示整条丢弃 */
+export function cleanDialogueText(text: string): string {
+  if (!text) return "";
+  let out = text
+    .replace(/```(?:json)?/gi, "")
+    .replace(/(\*\*|__|`)/g, "")
+    .replace(/<[^>]{1,40}>/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  out = stripSpeakerPrefix(out);
+  out = stripWrappingQuotes(out);
+  out = out.replace(PAREN_ACTION, "").trim();
+  out = stripWrappingQuotes(out);
+  if (!out) return "";
+  if (PURE_ACTION.test(out)) return "";
+  if (DIALOGUE_CLICHES.some((pattern) => pattern.test(out))) return "";
+  return clampLine(out);
+}
+
+/** 批量清洗（不读权威状态；单次模式也可用） */
+export function cleanDialogueLines(lines: DialogueLine[]): DialogueLine[] {
+  const out: DialogueLine[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    const text = cleanDialogueText(line.text ?? "");
+    if (!text) continue;
+    const key = normalizeText(text);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const emotion = (line.emotion ?? "").replace(/[。！？，、\s]/g, "").slice(0, 8);
+    out.push({ characterId: line.characterId, text, ...(emotion ? { emotion } : {}) });
+  }
+  return out;
+}
+
+export interface DialogueRejection {
+  line: DialogueLine;
+  reason: string;
+}
+
+export interface DialogueVerification {
+  accepted: DialogueLine[];
+  rejected: DialogueRejection[];
+}
+
+export interface VerifyDialogueInput {
+  lines: DialogueLine[];
+  state: GameState;
+  /** 本轮旁白（用于复述检测） */
+  narration: string;
+  /** 每个 NPC 最近说过的台词（按时间顺序） */
+  recentLines?: Record<string, string[]>;
+  maxLines?: number;
+}
+
+/** 按名字找在场角色（模型偶尔不写 id） */
+function resolveSpeaker(state: GameState, rawId: string): { id: string; name: string } | null {
+  const value = rawId.trim();
+  if (!value) return null;
+  const byId = state.characters.get(value);
+  if (byId) return { id: byId.id, name: byId.name };
+  const byName = [...state.characters.values()].find((c) => c.name.trim() === value);
+  return byName ? { id: byName.id, name: byName.name } : null;
+}
+
+/** 与旁白的复述程度（0~1） */
+function echoScore(line: string, narration: string): number {
+  const lineNorm = normalizeText(line);
+  const narrationNorm = normalizeText(narration);
+  if (!lineNorm || !narrationNorm) return 0;
+  if (lineNorm.length >= 6 && narrationNorm.includes(lineNorm)) return 1;
+  return jaccard(ngrams(line), ngrams(narration));
+}
+
+/**
+ * 对白复核：说话人存在/存活/在场/非玩家 → 每人一条 → 总数上限 → 复述旁白 →
+ * 与最近同角色台词相似 → 纯套话。
+ *
+ * 逐条剔除，不整批拒绝：坏一条不该让整段对白消失。
+ */
+export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerification {
+  const player = findPlayer(input.state);
+  const maxLines = input.maxLines ?? MAX_DIALOGUE_LINES;
+  const accepted: DialogueLine[] = [];
+  const rejected: DialogueRejection[] = [];
+  const usedSpeakers = new Set<string>();
+
+  for (const line of input.lines) {
+    const cleaned = cleanDialogueText(line.text ?? "");
+    if (!cleaned) {
+      rejected.push({ line, reason: "台词为空或是纯动作/套话" });
+      continue;
+    }
+    const speaker = resolveSpeaker(input.state, line.characterId);
+    if (!speaker) {
+      rejected.push({ line, reason: `说话人不存在：${line.characterId}` });
+      continue;
+    }
+    const character = input.state.characters.get(speaker.id);
+    if (!character || character.kind !== "npc") {
+      rejected.push({ line, reason: `说话人不是 NPC：${speaker.name}` });
+      continue;
+    }
+    if (!character.alive) {
+      rejected.push({ line, reason: `${speaker.name} 已死亡，不能说话` });
+      continue;
+    }
+    if (player && character.locationId !== player.locationId) {
+      rejected.push({ line, reason: `${speaker.name} 不在当前地点` });
+      continue;
+    }
+    if (usedSpeakers.has(speaker.id)) {
+      rejected.push({ line, reason: `${speaker.name} 本轮已经说过话（每人最多一条）` });
+      continue;
+    }
+    if (accepted.length >= maxLines) {
+      rejected.push({ line, reason: `超出对白条数上限（${maxLines}）` });
+      continue;
+    }
+    const echo = echoScore(cleaned, input.narration);
+    if (echo >= 0.5) {
+      rejected.push({ line, reason: `台词复述了旁白（相似度 ${(echo * 100).toFixed(0)}%）` });
+      continue;
+    }
+    const recent = input.recentLines?.[speaker.id] ?? [];
+    const repeated = recent.some((past) => jaccard(ngrams(cleaned), ngrams(past)) >= 0.7);
+    if (repeated) {
+      rejected.push({ line, reason: `${speaker.name} 最近说过高度相似的台词` });
+      continue;
+    }
+    usedSpeakers.add(speaker.id);
+    accepted.push({
+      characterId: speaker.id,
+      text: cleaned,
+      ...(line.emotion ? { emotion: line.emotion } : {}),
+    });
+  }
+
+  return { accepted, rejected };
+}

@@ -16,7 +16,7 @@ const phase = computed(() => (route.meta.phase as number) ?? null);
       <p v-if="phase" class="phase-note">该功能计划在<strong>阶段 {{ phase }}</strong> 实现，当前版本尚未开放。</p>
       <p v-else class="phase-note">页面不存在或已被移动。</p>
       <p class="hint">
-        lappland Engine 采用分阶段开发，未实现的功能会明确标注，而不是放置无功能的占位按钮。
+        Worldloom Engine 采用分阶段开发，未实现的功能会明确标注，而不是放置无功能的占位按钮。
         进度见 <code>docs/implementation-plan.md</code>。
       </p>
       <RouterLink to="/" class="btn btn-primary"><ArrowLeft :size="16" /> 返回首页</RouterLink>

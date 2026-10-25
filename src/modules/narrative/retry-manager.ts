@@ -3,15 +3,19 @@
  * - 网络重试：重发同一请求（request-manager 负责）。
  * - 质量重试：只重跑未提交的叙事草稿；已提交的事实不得因重写改变。
  * 默认最多两次质量重试；仍不合格则降级（缩短叙述/仅呈现已验证结果）。
+ *
+ * 2026-10-20 修复：
+ * - 反馈由调用方注入（按最低分项 + 复核问题生成）；**没有可执行反馈时立即停止**，
+ *   不再用完全相同的 messages 重发；
+ * - `facts_only` 降级只清空旁白，不再吞掉已经生成的对白。
  */
 
-import type { AIStoryResponse } from "@/types";
-import type { QualityScore } from "@/types";
+import type { AIStoryResponse, QualityScore } from "@/types";
 import { buildRepetitionFeedback, type RepetitionReport } from "./repetition-detector";
 import { isQualityAcceptable } from "./quality-scorer";
 
 export interface QualityRetryPolicy {
-  maxRetries: number;   // 默认 2
+  maxRetries: number; // 默认 2
   acceptThreshold: number; // 默认 0.55
 }
 
@@ -31,6 +35,19 @@ export interface DegradeDecision {
   message: string;
 }
 
+export interface QualityOutcome {
+  response: AIStoryResponse;
+  quality: QualityScore;
+  repetition: RepetitionReport;
+}
+
+export interface QualityRetryOptions<T extends QualityOutcome> {
+  /** 生成下一次重试的反馈；返回空串表示「没有可执行的改写方向」 */
+  feedback?: (outcome: T) => string;
+  /** 自定义接受条件（如旁白复核有硬问题时即使分数高也不接受） */
+  accept?: (outcome: T) => boolean;
+}
+
 /**
  * 质量重试编排器。
  * generate 回调接收累积的结构化反馈（附加到动态上下文之后，复用稳定前缀）。
@@ -42,18 +59,21 @@ export class QualityRetryManager {
    * 执行生成 + 质量重试循环。
    * generate(feedback) → { response, quality, repetition }
    */
-  async run<T extends { response: AIStoryResponse }>(
-    generate: (feedback: string | null) => Promise<{ response: AIStoryResponse; quality: QualityScore; repetition: RepetitionReport }>,
+  async run<T extends QualityOutcome>(
+    generate: (feedback: string | null) => Promise<T>,
+    options: QualityRetryOptions<T> = {},
   ): Promise<{ final: RetryAttempt<T>; attempts: RetryAttempt<T>[]; degrade: DegradeDecision }> {
     const attempts: RetryAttempt<T>[] = [];
     let feedback: string | null = null;
 
     for (let attempt = 1; attempt <= this.policy.maxRetries + 1; attempt++) {
       const outcome = await generate(feedback);
-      const accepted = isQualityAcceptable(outcome.quality, this.policy.acceptThreshold) && !outcome.repetition.needsRetry;
+      const accepted = options.accept
+        ? options.accept(outcome)
+        : isQualityAcceptable(outcome.quality, this.policy.acceptThreshold) && !outcome.repetition.needsRetry;
       const record: RetryAttempt<T> = {
         attempt,
-        result: outcome as unknown as T,
+        result: outcome,
         quality: outcome.quality,
         repetition: outcome.repetition,
         accepted,
@@ -63,7 +83,22 @@ export class QualityRetryManager {
         return { final: record, attempts, degrade: decideDegrade(record) };
       }
       // 生成结构化反馈供下一次重试（只影响未提交草稿）
-      feedback = buildRepetitionFeedback(outcome.repetition);
+      const nextFeedback = options.feedback
+        ? options.feedback(outcome)
+        : buildRepetitionFeedback(outcome.repetition);
+      if (!nextFeedback.trim()) {
+        // 没有可执行的改写方向：再发一次相同请求只会得到相同结果
+        return {
+          final: record,
+          attempts,
+          degrade: {
+            degraded: true,
+            strategy: "none",
+            message: "质量未达标，但没有可执行的改写反馈，已停止重试（避免重复请求同一提示词）",
+          },
+        };
+      }
+      feedback = nextFeedback;
     }
     // 不可达
     const last = attempts[attempts.length - 1];
@@ -88,11 +123,12 @@ function decideDegrade(attempt: RetryAttempt<unknown>): DegradeDecision {
   };
 }
 
-/** 降级执行：缩短叙述（取前两段）或仅呈现事实 */
+/** 降级执行：缩短叙述（取前两段）或仅呈现事实；对白不参与降级 */
 export function applyDegrade(response: AIStoryResponse, decision: DegradeDecision): AIStoryResponse {
-  if (!decision.degraded) return response;
+  if (!decision.degraded || decision.strategy === "none") return response;
   if (decision.strategy === "facts_only") {
-    return { ...response, narration: "", dialogue: [], proposedEvents: response.proposedEvents };
+    // 只清旁白；对白通道的结果独立有效（修前会把 dialogue 一并清空）
+    return { ...response, narration: "" };
   }
   const paragraphs = response.narration.split(/\n+/).filter((p) => p.trim().length > 0);
   const shortened = paragraphs.slice(0, 2).join("\n");

@@ -426,14 +426,16 @@ export async function negotiateTrade(options: {
 }): Promise<{ deal: TradeDeal; dropped: string[] }> {
   const adapter = createAdapter(options.config);
   const startedAt = Date.now();
+  // 提示词只构造一次（修前在 messages 里调了两次 buildTradePrompt）
+  const prompt = buildTradePrompt(options.state, options.npcId, options.want, options.offer);
   try {
     const response = await managedChat(
       adapter,
       {
         model: options.config.modelName,
         messages: [
-          { role: "system", content: buildTradePrompt(options.state, options.npcId, options.want, options.offer).system },
-          { role: "user", content: buildTradePrompt(options.state, options.npcId, options.want, options.offer).user },
+          { role: "system", content: prompt.system },
+          { role: "user", content: prompt.user },
         ],
         temperature: 0.7,
         topP: options.config.topP,
@@ -467,6 +469,7 @@ export async function negotiateTrade(options: {
       providerId: options.config.providerName,
       modelName: options.config.modelName,
       promptVersion: TRADE_PROMPT_VERSION,
+      channel: "trade",
       usage: response.usage ?? {},
       durationMs: Date.now() - startedAt,
       status: "success",
@@ -484,6 +487,7 @@ export async function negotiateTrade(options: {
         providerId: options.config.providerName,
         modelName: options.config.modelName,
         promptVersion: TRADE_PROMPT_VERSION,
+        channel: "trade",
         usage: {},
         durationMs: Date.now() - startedAt,
         status: "error",
@@ -501,6 +505,7 @@ export async function negotiateTrade(options: {
       providerId: options.config.providerName,
       modelName: options.config.modelName,
       promptVersion: TRADE_PROMPT_VERSION,
+      channel: "trade",
       usage: {},
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",

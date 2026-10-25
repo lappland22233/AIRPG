@@ -318,7 +318,7 @@ export class PluginManager {
       try {
         d.dispose();
       } catch (error) {
-        console.warn(`[lappland] 插件 ${id} 反注册失败：`, error);
+        console.warn(`[worldloom] 插件 ${id} 反注册失败：`, error);
       }
     }
     this.disposables.set(id, []);

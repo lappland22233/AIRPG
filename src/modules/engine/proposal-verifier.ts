@@ -558,6 +558,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
           (connection.bidirectional && connection.fromId === to && connection.toId === from),
       );
       if (!links.length) return fail(`${npc.name} 无法沿已知路线前往 ${destination.name}`);
+      const passable = links.some((link) =>
+        (link.conditions ?? []).every((condition) => evaluateCondition(condition, state, npc.id)),
+      );
+      if (!passable) return fail(`${npc.name} 不满足前往 ${destination.name} 的路线条件`);
       if ((destination.enterConditions ?? []).some((condition) => !evaluateCondition(condition, state, npc.id))) {
         return fail(`${npc.name} 不满足进入 ${destination.name} 的条件`);
       }

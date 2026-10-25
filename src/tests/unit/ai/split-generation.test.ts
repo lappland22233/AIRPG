@@ -229,6 +229,80 @@ describe("双通道生成（默认 split）", () => {
     }));
   });
 
+  it("取消对白或交互规划后不再启动旁白请求", async () => {
+    const { state, player, npc } = makeState(true);
+    const controller = new AbortController();
+    const requestedChannels: string[] = [];
+    let resolveBothStarted!: () => void;
+    const bothStarted = new Promise<void>((resolve) => { resolveBothStarted = resolve; });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
+      requestedChannels.push(system.includes("交谈行动规划 agent") ? "interaction" : system.includes("镜头叙述者") ? "narration" : "dialogue");
+      if (new Set(requestedChannels).size >= 2) resolveBothStarted();
+      return await new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal as AbortSignal | undefined;
+        if (signal?.aborted) reject(new DOMException("The operation was aborted", "AbortError"));
+        else signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted", "AbortError")), { once: true });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = aiService.generate({
+      state,
+      action: actionOf(player.id, npc!.id, "你愿意和我同行吗？"),
+      config: baseConfig(),
+      signal: controller.signal,
+      retryPolicy: { maxRetries: 0, acceptThreshold: 0 },
+    });
+    await bothStarted;
+    controller.abort();
+
+    await expect(pending).rejects.toMatchObject({ type: "aborted" });
+    expect(requestedChannels).toHaveLength(2);
+    expect(requestedChannels).not.toContain("narration");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("交互和旁白 agent 提出相同事件时只保留一份", async () => {
+    const { world, state, player, npc } = makeState(true);
+    const itemId = world.items[0].id;
+    const proposal = {
+      type: "ITEM_ACQUIRED",
+      actorId: player.id,
+      targetIds: [],
+      payload: { itemId, quantity: 1 },
+      reason: "NPC 送出一份药剂",
+      importance: 0.5,
+    };
+    const response = (payload: unknown): Response => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify(payload) } }], usage: { prompt_tokens: 80, completion_tokens: 20 },
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
+      const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
+      if (system.includes("交谈行动规划 agent")) {
+        return response({ proposedEvents: [proposal], suggestedChoices: [] });
+      }
+      if (system.includes("镜头叙述者")) {
+        return response({ narration: NARRATION, proposedEvents: [{ ...proposal, reason: "叙事 agent 重复提出礼物", importance: 0.8 }] });
+      }
+      return response({ lines: [] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const result = await aiService.generate({
+      state,
+      action: actionOf(player.id, npc!.id, "请把那份药剂给我。"),
+      config: baseConfig(),
+      retryPolicy: { maxRetries: 0, acceptThreshold: 0 },
+    });
+
+    expect(result.response.proposedEvents.filter((event) => event.type === "ITEM_ACQUIRED")).toHaveLength(1);
+    expect(result.validated.proposedEvents.filter((event) => event.type === "ITEM_ACQUIRED")).toHaveLength(1);
+    expect(result.log.diagnostics?.localParse).toContain("移除了 1 条重复事件提议");
+  });
+
   it("场景无存活 NPC：跳过对白调用，只产生一条旁白日志", async () => {
     const { state, player } = makeState(false);
     const fetchMock = queueResponses([{ narration: NARRATION, proposedEvents: [] }]);

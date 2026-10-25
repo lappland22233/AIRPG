@@ -144,6 +144,27 @@ describe("对话触发 NPC 移动（NPC_MOVED）", () => {
     applyEvent(state, reducerEvent("NPC_MOVED", proposal.payload));
     expect(state.characters.get(npc.id)?.locationId).toBe(destination);
   });
+
+  it("像玩家移动一样执行路线通行条件", () => {
+    const forest = world.locations.find((location) => location.name === "雾霭森林")!;
+    const cove = world.locations.find((location) => location.name === "沉船湾")!;
+    const route = world.connections.find((connection) => connection.fromId === forest.id && connection.toId === cove.id)!;
+    expect(route.conditions?.length).toBeGreaterThan(0);
+    applyEvent(state, reducerEvent("NPC_ADDED", npcProposal({ locationId: forest.id }).payload));
+    const npc = state.characters.get("npc-tinker")!;
+    const proposal: ProposedEvent = {
+      type: "NPC_MOVED",
+      actorId: npc.id,
+      payload: { characterId: npc.id, fromLocationId: forest.id, toLocationId: cove.id, reason: "前往沉船湾" },
+      reason: "NPC 沿路线移动",
+      importance: "B",
+    };
+
+    state.worldTime = 300;
+    expect(verifyProposalEvent(proposal, state)).toMatchObject({ ok: false });
+    state.worldTime = 0;
+    expect(verifyProposalEvent(proposal, state).ok).toBe(true);
+  });
 });
 
 describe("AI 即兴新增物品（ITEM_ADDED）", () => {

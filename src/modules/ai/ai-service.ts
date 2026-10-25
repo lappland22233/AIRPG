@@ -83,6 +83,7 @@ import { NarrationStreamExtractor } from "@/modules/narrative/narration-stream";
 import { narrationLengthTarget } from "./prompts/shared";
 import { buildPlayerActionText } from "./story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
+import { stableStringify } from "@/utils/stable-stringify";
 import { findPlayer } from "@/modules/engine/state-utils";
 import type { PromptMessage } from "./prompts/shared";
 
@@ -133,6 +134,26 @@ export interface GenerateResult {
   narrationIssues: NarrationIssue[];
   /** 本次产生的全部请求日志（旁白 + 对白） */
   logs: RequestLog[];
+}
+
+function mergeAgentProposals(
+  interactionProposals: AIStoryResponse["proposedEvents"],
+  narrationProposals: AIStoryResponse["proposedEvents"],
+): { proposals: AIStoryResponse["proposedEvents"]; duplicatesRemoved: number } {
+  const signature = (event: AIStoryResponse["proposedEvents"][number]): string => stableStringify({
+    type: event.type,
+    actorId: event.actorId ?? null,
+    targetIds: [...(event.targetIds ?? [])].sort(),
+    payload: event.payload,
+  });
+  const interactionSignatures = new Set(interactionProposals.map(signature));
+  let duplicatesRemoved = 0;
+  const uniqueNarrationProposals = narrationProposals.filter((event) => {
+    if (!interactionSignatures.has(signature(event))) return true;
+    duplicatesRemoved += 1;
+    return false;
+  });
+  return { proposals: [...interactionProposals, ...uniqueNarrationProposals], duplicatesRemoved };
 }
 
 interface DialogueOutcome {
@@ -218,6 +239,7 @@ export class AiService {
 
   private async generateSplit(request: GenerateRequest, diagnostics: RequestDiagnostics): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
+    if (signal?.aborted) throw new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
     const history = request.narrativeHistory ?? [];
     const adapter = createAdapter(config);
     // 对白和交互规划是独立 agent：先并行完成这一阶段，再开始旁白 agent。
@@ -296,6 +318,7 @@ export class AiService {
     let generationDurationMs: number | undefined;
 
     const callNarration = async (messages: PromptMessage[], allowStream: boolean): Promise<string> => {
+      if (signal?.aborted) throw new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
       diagnostics.prompt = messages.map((message) => ({ ...message }));
       diagnostics.responseText = "";
       diagnostics.localParse = "等待模型响应";
@@ -361,6 +384,7 @@ export class AiService {
     const retryManager = new QualityRetryManager(request.retryPolicy);
     const targetLength = narrationLengthTarget(state);
     const [dialogue, interaction] = await Promise.all([dialoguePromise, interactionPromise]);
+    if (signal?.aborted) throw new AiServiceError("aborted", errorMessage("aborted"), undefined, false);
     const suggestedChoices = sanitizeActionChoices([
       ...dialogue.suggestedChoices,
       ...interaction.suggestedChoices,
@@ -430,13 +454,14 @@ export class AiService {
 
     const { final: finalNarration, degrade } = await narrationPromise;
     const narrationResponse = applyDegrade(finalNarration.result.response, degrade);
-    const combinedProposals = [
-      ...(interaction.validated?.response.proposedEvents ?? []),
-      ...narrationResponse.proposedEvents,
-    ];
+    const { proposals: combinedProposals, duplicatesRemoved } = mergeAgentProposals(
+      interaction.validated?.response.proposedEvents ?? [],
+      narrationResponse.proposedEvents,
+    );
     const responseForValidation: AIStoryResponse = { ...narrationResponse, proposedEvents: combinedProposals };
     const validated = validateProposals(responseForValidation, state);
     const conflicts = checkConflicts(responseForValidation, state);
+    if (duplicatesRemoved > 0) diagnostics.localParse += ` 合并交互与旁白 agent 时移除了 ${duplicatesRemoved} 条重复事件提议。`;
     diagnostics.narrativeConflicts = conflicts.conflicts.map((conflict) => ({
       turnId: action.turnId,
       kind: conflict.kind,

@@ -47,6 +47,7 @@ export interface UsageReport extends UsageSummary {
     retryCount: number;
     usage: TokenUsage;
     diagnostics?: RequestDiagnostics;
+    errorMessageSanitized?: string;
     errorType?: string;
   }>;
   /** 本次统计实际扫描的日志条数（用于展示「仅最近 N 条」的口径） */
@@ -91,7 +92,7 @@ export async function loadUsageReport(
 
   const recent = [...logs]
     .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, options.recentLimit ?? 10)
+    .slice(0, options.recentLimit ?? 50)
     .map((log) => ({
       id: log.id,
       at: log.createdAt,
@@ -107,6 +108,7 @@ export async function loadUsageReport(
       retryCount: log.retryCount ?? 0,
       usage: log.usage,
       diagnostics: log.diagnostics,
+      errorMessageSanitized: log.errorMessageSanitized,
       errorType: log.errorType,
     }));
 

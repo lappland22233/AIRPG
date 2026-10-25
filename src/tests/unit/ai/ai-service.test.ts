@@ -145,6 +145,9 @@ describe("AI 用量记账（失败调用与汇总）", () => {
     expect(report.cachedReadTokens).toBe(400);
     expect(report.cacheHitRate).toBeCloseTo(0.8, 5);
     expect(report.last?.status).toBe("error");
+    const failedCall = report.recent.find((row) => row.status === "error");
+    expect(failedCall?.errorType).toBe("http_5xx");
+    expect(failedCall?.errorMessageSanitized).toBeTruthy();
     expect(report.byModel).toEqual([
       { modelName: "gpt-test", requests: 2, promptTokens: 500, completionTokens: 120, cachedReadTokens: 400 },
     ]);

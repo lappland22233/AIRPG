@@ -53,6 +53,20 @@ describe("validateWorld", () => {
     expect(result.errors.some((e) => e.message.includes("属性 ID 重复"))).toBe(true);
   });
 
+  it("允许世界专属的 0~1000 整数刻度并拒绝越界或非整数", () => {
+    const world = buildGrayHarborWorld();
+    world.attributeDefinitions[0].min = 0;
+    world.attributeDefinitions[0].max = 1000;
+    world.attributeDefinitions[0].defaultValue = 50;
+    expect(validateWorld(world).errors.filter((issue) => issue.path === `attributes.${world.attributeDefinitions[0].id}`)).toEqual([]);
+
+    world.attributeDefinitions[0].max = 1001;
+    world.attributeDefinitions[0].defaultValue = 10.5;
+    const invalid = validateWorld(world).errors.filter((issue) => issue.path === `attributes.${world.attributeDefinitions[0].id}`);
+    expect(invalid.some((issue) => issue.message.includes("0~1000"))).toBe(true);
+    expect(invalid.some((issue) => issue.message.includes("整数"))).toBe(true);
+  });
+
   it("检测断裂的地点连接", () => {
     const world = buildGrayHarborWorld();
     world.connections.push({

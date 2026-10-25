@@ -71,7 +71,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
 </script>
 
 <template>
-  <div class="shell" :class="{ 'shell-adventure': isGameRoute, 'shell-combat': combatLocked }">
+  <div class="shell" :class="{ 'shell-adventure': isGameRoute, 'shell-combat': combatLocked, 'shell-game': route.name === 'game' }">
     <a class="skip-link" href="#main-content">跳至主要内容</a>
     <header class="topbar">
       <div class="topbar-inner">
@@ -167,5 +167,6 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
   .tab-link { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 10px; font-weight: 600; color: var(--text-muted); border-radius: var(--radius-sm); padding: 5px 0; }.tab-link-active { color: var(--accent); background: var(--accent-dim); }
   .combat-mode { margin-left: auto; font-size: var(--text-sm); }.combat-mode span { display: none; }
 }
+@media (min-width: 861px) { .shell-game .main { flex: 0 0 calc(100dvh - var(--topbar-h) - var(--contextbar-h) - 1px); min-height: 0; overflow: hidden; } }
 @media (max-width: 380px) { .brand-subtitle { display: none; }.brand-copy { display: none; } }
 </style>

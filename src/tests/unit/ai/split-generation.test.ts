@@ -143,7 +143,7 @@ describe("双通道生成（默认 split）", () => {
     expect(result.response.favorDelta?.[0]).toMatchObject({ characterId: npc!.id, delta: 3 });
     expect(result.dialogueFallback).toBe(false);
     expect(result.logs.map((log) => log.channel)).toEqual(["narration", "dialogue"]);
-    expect(result.logs.map((log) => log.promptVersion)).toEqual(["narration-v1", "dialogue-v1"]);
+    expect(result.logs.map((log) => log.promptVersion)).toEqual(["narration-v2", "dialogue-v2"]);
     // 第二次请求是「对白通道」：system 里是 lines Schema，不是事件协议
     const second = bodyOf(fetchMock.mock.calls[1]);
     expect(second.messages[0].content).toContain("扮演者");

@@ -10,6 +10,7 @@ import {
   generateCompanions,
   generateLocations,
   generateWorldFromBrief,
+  normalizeGeneratedAttributes,
   normalizeGeneratedLocations,
   normalizeGeneratedNpcs,
   normalizeGeneratedQuests,
@@ -258,6 +259,25 @@ describe("NPC 生成结果的本地校验", () => {
 });
 
 describe("快捷建世界：世界骨架与任务校验", () => {
+  it("按世界观设计核心属性刻度并允许两个额外属性，范围异常会安全收敛", () => {
+    const base = createEmptyWorld("未命名世界");
+    const notes: string[] = [];
+    const attributes = normalizeGeneratedAttributes([
+      { id: "strength", name: "体能", abbreviation: "体能", min: 0, max: 10, defaultValue: 4, description: "攀爬和近战", isPrimary: true },
+      { id: "agility", name: "反应", abbreviation: "反应", min: 1, max: 2000, defaultValue: 12, description: "躲避危险", isPrimary: true },
+      { id: "sanity", name: "理智", abbreviation: "SAN", min: 0, max: 100, defaultValue: 65, description: "抵御未知侵蚀", isPrimary: false },
+      { id: "luck", name: "运气", abbreviation: "LUCK", min: 0, max: 20, defaultValue: 7, description: "偶然转机", isPrimary: false },
+      { id: "fate", name: "命运", abbreviation: "FATE", min: 0, max: 20, defaultValue: 7, description: "超出上限会丢弃", isPrimary: false },
+    ], base, notes);
+
+    expect(attributes).toHaveLength(8);
+    expect(attributes.find((attribute) => attribute.id === "strength")).toMatchObject({ name: "体能", min: 0, max: 10, defaultValue: 4, isPrimary: true });
+    expect(attributes.find((attribute) => attribute.id === "agility")?.max).toBe(1000);
+    expect(attributes.find((attribute) => attribute.id === "sanity")).toMatchObject({ min: 0, max: 100, defaultValue: 65, isPrimary: false });
+    expect(notes.join("；")).toMatch(/最大值超出 0~1000/);
+    expect(notes.join("；")).toMatch(/超过 2 项/);
+  });
+
   it("骨架：合法字段采用；style 非法保留原值并记录；超长文本截断；空字段保留原设置", () => {
     const base = createEmptyWorld("未命名世界");
     const result = normalizeWorldSkeleton(
@@ -274,11 +294,13 @@ describe("快捷建世界：世界骨架与任务校验", () => {
           naturalLaws: ["食物与水极度稀缺"],
           supernaturalRules: ["无真正超自然力量"],
         },
+        attributeDefinitions: base.attributeDefinitions,
       },
       base,
     );
     expect(result.patch.name).toBe("灰烬纪元");
     expect(result.patch.style).toBe("post_apocalyptic");
+    expect(result.patch.attributeDefinitions).toHaveLength(6);
     expect(result.patch.lore.history).toEqual(["晶核事故", "政权解体"]);
     expect(result.notes).toHaveLength(0);
 
@@ -483,7 +505,9 @@ describe("端到端（Mock API）", () => {
     // 四次调用各留一条用量记录
     const logs = await requestLogsRepository.recent(base.id, 10);
     expect(logs).toHaveLength(4);
-    expect(logs.every((l) => l.status === "success" && l.promptVersion === "world-gen-v1")).toBe(true);
+    expect(logs.every((l) => l.status === "success" && l.promptVersion === "world-gen-v2")).toBe(true);
+    expect(logs.every((l) => l.diagnostics?.prompt.length === 2 && l.diagnostics.responseText.length > 0)).toBe(true);
+    expect(logs.find((log) => log.diagnostics?.localParse.includes("世界骨架规范化"))?.diagnostics?.localParse).toContain("玩家属性");
   });
 
   it("快捷建世界：某一步失败即整体抛出（草稿不被写入半成品）", async () => {
@@ -541,8 +565,8 @@ describe("端到端（Mock API）", () => {
     // 首次生成的第一个地点没有连接起点（世界已有地点时会被丢弃）——这里两个都有/是根，故不检查
 
     const logs = await requestLogsRepository.recent(world.id, 10);
-    expect(logs.map((l) => `${l.status}/${l.promptVersion}/${l.turnId ?? "-"}`)).toEqual(["success/world-gen-v1/world-gen"]);
-    expect(logs[0].promptVersion).toBe("world-gen-v1");
+    expect(logs.map((l) => `${l.status}/${l.promptVersion}/${l.turnId ?? "-"}`)).toEqual(["success/world-gen-v2/world-gen"]);
+    expect(logs[0].promptVersion).toBe("world-gen-v2");
   });
 
   it("AI 返回非 JSON → 报可重试的错误，并落一条失败日志", async () => {

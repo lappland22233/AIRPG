@@ -18,6 +18,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "新建世界" },
   },
   {
+    path: "/worlds/generate",
+    name: "world-generate",
+    component: () => import("@/views/WorldGenerationView.vue"),
+    meta: { title: "AI 世界生成" },
+  },
+  {
     path: "/worlds/:worldId/edit",
     name: "world-edit",
     component: () => import("@/views/WorldEditorView.vue"),

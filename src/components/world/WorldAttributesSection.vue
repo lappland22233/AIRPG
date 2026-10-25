@@ -10,7 +10,7 @@ function addAttribute(): void {
     id: uuid(),
     name: "新属性",
     abbreviation: "NEW",
-    min: 1,
+    min: 0,
     max: 100,
     defaultValue: 10,
     description: "",
@@ -27,7 +27,7 @@ function removeAttribute(id: string): void {
 <template>
   <div class="section-form">
     <p class="hint">
-      主属性参与升级分配；衍生属性（如命中、闪避）由公式计算，不在此处配置。取值范围默认 1~100。
+      主属性参与升级分配；衍生属性（如命中、闪避）由公式计算。AI 可按世界观设置刻度，范围须为 0~1000 的整数。
     </p>
     <table class="attr-table">
       <thead>
@@ -45,9 +45,9 @@ function removeAttribute(id: string): void {
         <tr v-for="(attr, index) in model.attributeDefinitions" :key="attr.id">
           <td><input v-model="attr.name" class="input" type="text" /></td>
           <td><input v-model="attr.abbreviation" class="input" type="text" maxlength="6" /></td>
-          <td><input v-model.number="attr.min" class="input" type="number" min="1" max="100" /></td>
-          <td><input v-model.number="attr.max" class="input" type="number" min="1" max="100" /></td>
-          <td><input v-model.number="attr.defaultValue" class="input" type="number" min="1" max="100" /></td>
+          <td><input v-model.number="attr.min" class="input" type="number" min="0" max="1000" /></td>
+          <td><input v-model.number="attr.max" class="input" type="number" min="0" max="1000" /></td>
+          <td><input v-model.number="attr.defaultValue" class="input" type="number" min="0" max="1000" /></td>
           <td><input v-model="attr.isPrimary" type="checkbox" /></td>
           <td>
             <button class="btn btn-ghost btn-icon btn-sm" title="删除属性" @click="removeAttribute(attr.id)">

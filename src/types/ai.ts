@@ -135,6 +135,12 @@ export interface RequestLog {
   channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade";
   usage: TokenUsage;
   durationMs: number;
+  /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */
+  timeToFirstTokenMs?: number;
+  /** 从首个输出片段到流结束的时间；用于计算实际输出 token/s */
+  generationDurationMs?: number;
+  /** 本地调试快照；仅写入本机 IndexedDB，并按长度上限截断 */
+  diagnostics?: RequestDiagnostics;
   status: "success" | "error" | "aborted" | "timeout";
   errorType?: string;
   errorMessageSanitized?: string;
@@ -149,6 +155,13 @@ export interface RequestLog {
   };
   qualityScore?: QualityScore;
   createdAt: number;
+}
+
+export interface RequestDiagnostics {
+  prompt: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  responseText: string;
+  localParse: string;
+  truncated?: boolean;
 }
 
 /** 供应商适配器接口 */

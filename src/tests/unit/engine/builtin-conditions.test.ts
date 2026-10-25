@@ -8,6 +8,7 @@ import { evaluateCondition } from "@/modules/engine/quest-engine";
 import { findUnregisteredConditions } from "@/modules/engine/builtin-conditions";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { buildNeonAbyssWorld } from "@/modules/world/templates/neon-abyss";
+import { BUILTIN_TEMPLATES } from "@/modules/world/world-templates";
 import { resetDatabase, startTemplateWorld } from "@/tests/helpers/engine-test-utils";
 import { uuid } from "@/db/uuid";
 import type { GameState } from "@/modules/engine/game-state";
@@ -116,9 +117,10 @@ describe("内建自定义条件包", () => {
     expect(evaluateCondition(customCondition("has_access"), runtime.getState())).toBe(true);
   });
 
-  it("两个内置模板声明的条件都已注册", () => {
-    expect(findUnregisteredConditions(buildGrayHarborWorld())).toEqual([]);
-    expect(findUnregisteredConditions(buildNeonAbyssWorld())).toEqual([]);
+  it("所有内置模板声明的条件都已注册", () => {
+    for (const template of BUILTIN_TEMPLATES) {
+      expect(findUnregisteredConditions(template.build())).toEqual([]);
+    }
   });
 
   it("未注册的自定义条件：启动时显式报错，不静默卡死", async () => {

@@ -79,15 +79,8 @@ export function buildNeonAbyssWorld(): WorldDefinition {
     },
     ruleset: {
       ...createDefaultRuleset(),
-      endingConditions: [
-        {
-          endingId: "ending-signal",
-          conditions: [
-            { kind: "questStatus", questId: questMain, status: "completed" },
-            { kind: "custom", conditionId: "signal_traced", params: {} },
-          ],
-        },
-      ],
+      // Tracing the signal opens a new phase rather than closing the district.
+      endingConditions: [],
     },
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
     skills: [

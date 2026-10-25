@@ -12,7 +12,7 @@
 import type { JsonSchema } from "@/types";
 
 /** 事件提议：三个通道共用 */
-const PROPOSED_EVENTS_SCHEMA: JsonSchema = {
+export const PROPOSED_EVENTS_SCHEMA: JsonSchema = {
   type: "array",
   description: "状态变更提议（不等于已发生，须经规则引擎结算）",
   items: {
@@ -33,7 +33,7 @@ const PROPOSED_EVENTS_SCHEMA: JsonSchema = {
 };
 
 /** 推荐行动：只作为 UI 建议，不产生事件 */
-const SUGGESTED_CHOICES_SCHEMA: JsonSchema = {
+export const SUGGESTED_CHOICES_SCHEMA: JsonSchema = {
   type: "array",
   items: {
     type: "object",
@@ -117,9 +117,21 @@ export const AI_DIALOGUE_SCHEMA: JsonSchema = {
       },
     },
     favorDelta: FAVOR_DELTA_SCHEMA,
+    suggestedChoices: SUGGESTED_CHOICES_SCHEMA,
   },
   required: ["lines"],
   additionalProperties: true,
+};
+
+/** Dialog interaction agent: structured world events and player-confirmable actions only. */
+export const AI_INTERACTION_SCHEMA: JsonSchema = {
+  type: "object",
+  properties: {
+    proposedEvents: PROPOSED_EVENTS_SCHEMA,
+    suggestedChoices: SUGGESTED_CHOICES_SCHEMA,
+  },
+  required: ["proposedEvents"],
+  additionalProperties: false,
 };
 
 /** 单次模式（兼容）：一次产出旁白 + 台词 + 提议 */

@@ -79,4 +79,38 @@ describe("AI 记忆整理与完整性修复", () => {
     expect(await memoriesRepository.get("memory-1")).toMatchObject({ status: "active", content: "玩家答应护送商队。", sourceEventIds: ["event-valid"] });
     expect((await memoriesRepository.get("memory-1"))?.supersededBy).toBeUndefined();
   });
+
+  it("没有来源证据时不把无取代者的 superseded 记忆恢复为 active", async () => {
+    await memoriesRepository.put(memory({ status: "superseded", sourceEventIds: [], importanceLevel: "A" }));
+    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", sourceEventIds: ["invented"] }])));
+
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+
+    expect(result.disputedWithoutEvidence).toBe(1);
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({ status: "disputed", sourceEventIds: [], factKind: "speculation" });
+  });
+
+  it("AI 整理期间事件提交 supersede 记忆时，只合并标签等元数据", async () => {
+    await memoriesRepository.put(memory({ status: "active", sourceEventIds: ["event-valid"] }));
+    let releaseResponse!: (response: Response) => void;
+    let markFetchStarted!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { markFetchStarted = resolve; });
+    vi.stubGlobal("fetch", vi.fn(() => {
+      markFetchStarted();
+      return new Promise<Response>((resolve) => { releaseResponse = resolve; });
+    }));
+
+    const pending = manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+    await fetchStarted;
+    await memoriesRepository.put(memory({
+      status: "superseded", supersededBy: "memory-2", validUntil: 20,
+      sourceEventIds: ["event-valid"], tags: ["事件提交"] as string[],
+    }));
+    releaseResponse(modelResponse([{ id: "memory-1", tags: ["AI 分类"], sourceEventIds: ["event-valid"] }]));
+    await pending;
+
+    expect(await memoriesRepository.get("memory-1")).toMatchObject({
+      status: "superseded", supersededBy: "memory-2", validUntil: 20, tags: ["AI 分类"],
+    });
+  });
 });

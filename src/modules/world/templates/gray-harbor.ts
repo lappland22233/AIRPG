@@ -82,15 +82,9 @@ export function buildGrayHarborWorld(): WorldDefinition {
     },
     ruleset: {
       ...createDefaultRuleset(),
-      endingConditions: [
-        {
-          endingId: "ending-dawn",
-          conditions: [
-            { kind: "questStatus", questId: questMain, status: "completed" },
-            { kind: "custom", conditionId: "lighthouse_relit", params: {} },
-          ],
-        },
-      ],
+      // The mystery can resolve without ending the sandbox world. Keep the
+      // post-story harbor playable; endings remain available to authored worlds.
+      endingConditions: [],
     },
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
     skills: [

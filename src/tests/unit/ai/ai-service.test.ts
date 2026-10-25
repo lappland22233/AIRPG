@@ -182,24 +182,26 @@ describe("AI 用量记账（失败调用与汇总）", () => {
   });
 });
 
-describe("prompt-builder 三段式", () => {
+describe("prompt-builder 分层上下文", () => {
   it("稳定前缀不含时间戳/随机 ID；动态上下文包含真实状态", () => {
     const prompt = buildPrompt(runtime.getState(), {
       id: "act-1", turnId: "turn-1", type: "move", actorId: playerId, targetIds: [],
       parameters: { toLocationId: world.locations[1].id }, source: "player", createdAt: Date.now(), rulesetVersion: 1,
     }, config);
     expect(prompt.promptVersion).toBe(PROMPT_VERSION);
-    const [system, dynamic, constraint] = prompt.messages;
+    const [system, constraint, dynamic, actionMessage] = prompt.messages;
     // 稳定前缀：世界规则与输出 Schema，无易变数据
     expect(system.content).toContain(world.name);
     expect(system.content).toContain("生命上限");
     expect(system.content).not.toContain("act-1");
     expect(system.content).not.toMatch(/\d{10,}/); // 无毫秒时间戳
+    expect(constraint.role).toBe("system");
+    expect(constraint.content).toContain("只输出 JSON");
     // 动态上下文：当前状态
     expect(dynamic.content).toContain("测试者");
     expect(dynamic.content).toContain("灰鸦港");
-    // 输出约束
-    expect(constraint.content).toContain("只输出 JSON");
+    expect(actionMessage.content).toContain('"type":"move"');
+    expect(actionMessage.role).toBe("user");
     expect(prompt.stablePrefixHash).toMatch(/^[0-9a-f]+$/);
   });
 

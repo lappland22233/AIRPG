@@ -10,6 +10,11 @@ export interface RequestLogStorageReport {
   limitBytes: number;
 }
 
+/** Zero-based pagination guard after filters, deletion, or refresh shrink the result set. */
+export function clampPageIndex(page: number, pageCount: number): number {
+  return Math.max(0, Math.min(Math.floor(page), Math.max(0, Math.ceil(pageCount) - 1)));
+}
+
 export async function loadRequestLogStorageReport(): Promise<RequestLogStorageReport> {
   await enforceRequestLogStorageLimit();
   const logs = (await requestLogsRepository.getAll()).sort((a, b) => b.createdAt - a.createdAt);

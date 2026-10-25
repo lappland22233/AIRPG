@@ -69,6 +69,36 @@ onMounted(async () => {
 function speakerName(characterId: string): string {
   return game.characters.find((c) => c.id === characterId)?.name ?? "某人";
 }
+const streamGroups = computed(() => {
+  if (historyGrouping.value === "timeline") {
+    return game.entries.map((entry) => ({ key: entry.id, label: "", entries: [entry] }));
+  }
+  const groups = new Map<string, { key: string; label: string; entries: typeof game.entries }>();
+  for (const entry of game.entries) {
+    let key: string;
+    let label: string;
+    if (historyGrouping.value === "location") {
+      key = entry.locationId ?? "unknown-location";
+      label = game.world?.locations.find((location) => location.id === entry.locationId)?.name ?? "未知地点";
+    } else {
+      const characterId = [...new Set([...(entry.targetCharacterIds ?? []), ...entry.dialogue.map((line) => line.characterId)])][0];
+      key = characterId ?? "no-character";
+      label = characterId ? `${speakerName(characterId)} 的交谈与行动` : "没有指定人物的行动";
+    }
+    const group = groups.get(key) ?? { key, label, entries: [] as typeof game.entries };
+    group.entries.push(entry);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+});
+const talkNpc = computed(() => game.npcsHere.find((npc) => npc.id === talkNpcId.value) ?? null);
+const talkTurnCount = computed(() => game.entries.filter((entry) => entry.targetCharacterIds?.includes(talkNpcId.value)).length);
+
+function useQuickPrompt(text: string): void {
+  playerMessage.value = text;
+  document.getElementById("player-message")?.focus();
+}
+
 const tutorial = useTutorialStore();
 const { goal, recommendations } = useGoalGuidance();
 const { showError } = useToast();
@@ -81,6 +111,7 @@ const freeformIntent = ref("");
 const intentTargetId = ref("");
 const customType = ref("");
 const customParams = ref("{}");
+const historyGrouping = ref<"timeline" | "character" | "location">("timeline");
 
 const worldId = computed(() => route.params.worldId as string);
 
@@ -195,9 +226,9 @@ async function acceptTrade(): Promise<void> {
 }
 
 /** 开战（敌人为同地点的 NPC；同地点队友自动参战） */
-async function startFight(enemyId: string): Promise<void> {
+async function startFight(enemyIds: string | string[]): Promise<void> {
   if (game.submitting) return;
-  const result = await game.startCombat([enemyId]);
+  const result = await game.startCombat(Array.isArray(enemyIds) ? enemyIds : [enemyIds]);
   if (!result.ok) showError(result.error ?? "无法开战");
   else await router.push({ name: "combat", params: { worldId: worldId.value } });
 }
@@ -267,6 +298,10 @@ const displayedRecommendations = computed<RecommendedAction[]>(() => {
 
 /** 推荐行动点击 → 复用现有 run（两段式步骤也直接执行对应步骤的行动） */
 function onRun(payload: { actionType: string; parameters: Record<string, unknown>; targetIds: string[] }): void {
+  if (payload.actionType === "start_combat") {
+    void startFight(payload.targetIds);
+    return;
+  }
   void run(payload.actionType, payload.parameters, payload.targetIds);
 }
 
@@ -341,15 +376,55 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             <p>{{ game.currentEnding.description }}</p>
           </div>
         </div>
+        <div class="history-controls" aria-label="历史记录分组">
+          <span class="hint">历史显示</span>
+          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'timeline'" @click="historyGrouping = 'timeline'">时间线</button>
+          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'character'" @click="historyGrouping = 'character'">按人物折叠</button>
+          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'location'" @click="historyGrouping = 'location'">按地点折叠</button>
+        </div>
         <div ref="streamRef" class="stream">
-          <article v-for="entry in game.entries" :key="entry.id" class="entry">
-            <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
-            <p class="narration">{{ entry.narration }}</p>
-            <div v-if="entry.dialogue?.length" class="dialogue">
-              <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
+          <template v-for="group in streamGroups" :key="group.key">
+            <details v-if="historyGrouping !== 'timeline'" class="history-group" :open="group.key === streamGroups[streamGroups.length - 1]?.key">
+              <summary>{{ group.label }} · {{ group.entries.length }} 条记录</summary>
+              <article v-for="entry in group.entries" :key="entry.id" class="entry">
+                <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
+                <p v-if="entry.playerMessage" class="player-message"><strong>你：</strong>{{ entry.playerMessage }}</p>
+                <div v-if="entry.dialogue?.length" class="dialogue">
+                  <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
+                    <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
+                  </p>
+                </div>
+                <p class="narration">{{ entry.narration }}</p>
+                <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
+                  <button v-for="choice in entry.suggestedChoices" :key="choice.id" class="btn btn-sm" :disabled="game.submitting || game.generating" @click="onRun({ actionType: choice.actionType, parameters: choice.parameters, targetIds: choice.targetIds })">{{ choice.text }}</button>
+                </div>
+              </article>
+            </details>
+            <template v-else>
+              <article v-for="entry in group.entries" :key="entry.id" class="entry">
+                <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
+                <p v-if="entry.playerMessage" class="player-message"><strong>你：</strong>{{ entry.playerMessage }}</p>
+                <div v-if="entry.dialogue?.length" class="dialogue">
+                  <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
+                    <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
+                  </p>
+                </div>
+                <p class="narration">{{ entry.narration }}</p>
+                <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
+                  <button v-for="choice in entry.suggestedChoices" :key="choice.id" class="btn btn-sm" :disabled="game.submitting || game.generating" @click="onRun({ actionType: choice.actionType, parameters: choice.parameters, targetIds: choice.targetIds })">{{ choice.text }}</button>
+                </div>
+              </article>
+            </template>
+          </template>
+          <article v-if="game.generating && game.generationPreview" class="entry stream-preview" aria-live="polite">
+            <p class="scene-title">本轮处理中 · 已完成内容</p>
+            <div v-if="game.generationPreview.dialogue.length" class="dialogue">
+              <p v-for="(line, i) in game.generationPreview.dialogue" :key="i" class="dialogue-line">
                 <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
               </p>
             </div>
+            <p v-if="game.generationPreview.narration" class="narration">{{ game.generationPreview.narration }}</p>
+            <p v-else class="hint">旁白正在生成…</p>
           </article>
           <p v-if="game.entries.length === 0" class="hint">冒险尚未开始。选择右侧的行动开始吧。</p>
         </div>
@@ -465,6 +540,15 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
               <option value="">选择在场人物</option>
               <option v-for="npc in game.npcsHere" :key="npc.id" :value="npc.id">{{ npc.name }}</option>
             </select>
+            <div v-if="talkNpc" class="talk-session">
+              <div><strong>正在和 {{ talkNpc.name }} 交谈</strong><span class="hint">已进行 {{ talkTurnCount }} 轮，可继续追问</span></div>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting || game.generating" @click="talkNpcId = ''">结束交谈</button>
+            </div>
+            <div v-if="talkNpc" class="quick-dialogue" aria-label="快捷对话">
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting || game.generating" @click="useQuickPrompt('你刚才提到的事，能再说具体些吗？')">追问刚才的话</button>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting || game.generating" @click="useQuickPrompt('你怎么看这件事？')">询问看法</button>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting || game.generating" @click="useQuickPrompt('你愿意和我一起行动吗？')">邀请同行</button>
+            </div>
             <label class="field-label" for="player-message">你想怎么说</label>
             <textarea id="player-message" v-model="playerMessage" class="textarea" rows="3" maxlength="500" placeholder="用自己的话表达。NPC 会根据关系、性格和谈话内容回应。" @keydown.ctrl.enter.prevent="sendMessage" />
             <div class="chips"><button class="btn btn-primary btn-sm" :disabled="!talkNpcId || !playerMessage.trim() || game.submitting" @click="sendMessage">发送</button><span class="hint">Ctrl + Enter 发送</span></div>
@@ -789,6 +873,83 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   margin: var(--space-1) 0 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
+}
+
+.history-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-wrap: wrap;
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.history-controls [aria-pressed="true"] {
+  color: var(--text-primary);
+  border-color: var(--border-accent);
+  background: var(--surface-raised);
+}
+
+.history-group {
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+
+.history-group > summary {
+  padding: var(--space-2) var(--space-3);
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: var(--text-sm);
+}
+
+.history-group[open] > summary {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.history-group .entry {
+  margin: 0;
+  padding: var(--space-3);
+}
+
+.history-group .entry + .entry {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.player-message {
+  margin: 0 0 var(--space-2);
+  padding-left: var(--space-2);
+  border-left: 2px solid var(--accent);
+  color: var(--text-primary);
+  line-height: var(--leading-relaxed);
+}
+
+.stream-preview {
+  padding: var(--space-3);
+  border: 1px dashed var(--border-accent);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+}
+
+.inline-choices,
+.quick-dialogue {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: var(--space-2);
+}
+
+.talk-session {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0;
+}
+
+.talk-session > div {
+  display: grid;
+  gap: var(--space-1);
 }
 
 .entry {

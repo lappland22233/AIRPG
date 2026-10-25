@@ -75,7 +75,7 @@ export function buildNarrationConstraintText(state: GameState, config: AiConfig)
     rules.aiMayProposeIrreversibleEvents
       ? "- 允许提议不可逆事件（仍需玩家确认）。"
       : "- 禁止提议不可逆事件（死亡、永久失去等）。",
-    "- 引用一律用上文给出的 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
+    "- 引用必须使用本轮权威状态快照中的既有 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
       "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
     "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略。",
     "- 即兴空间：按需提议 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED / COMPANION_RECRUITED / COMPANION_SUMMONED，" +
@@ -84,7 +84,7 @@ export function buildNarrationConstraintText(state: GameState, config: AiConfig)
   ].join("\n");
 }
 
-/** 组装三段式旁白提示词（不含记忆检索；记忆注入见 context-builder） */
+/** 组装分层旁白提示词（不含记忆检索；记忆注入见 context-builder） */
 export function buildNarrationPrompt(
   state: GameState,
   action: GameAction,
@@ -93,8 +93,12 @@ export function buildNarrationPrompt(
 ): BuiltPrompt {
   const messages: PromptMessage[] = [
     buildNarrationStablePrefixMessage(state),
-    { role: "user", content: `${buildNarrationStateText(state, options.recentOpenings ?? [])}\n\n${buildPlayerActionText(action)}` },
-    { role: "user", content: buildNarrationConstraintText(state, config) },
+    { role: "system", content: buildNarrationConstraintText(state, config) },
+    { role: "user", content: buildNarrationStateText(state) },
+    ...(options.recentOpenings?.length
+      ? [{ role: "user" as const, content: `【最近三轮开场（避免复用相同结构）】${options.recentOpenings.slice(-3).join(" ／ ")}` }]
+      : []),
+    { role: "user", content: buildPlayerActionText(action) },
   ];
   return {
     messages,

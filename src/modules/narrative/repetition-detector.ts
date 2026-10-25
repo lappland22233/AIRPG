@@ -10,6 +10,9 @@ export interface NarrativeSample {
   eventTypes: string[];
   npcActions?: string[];
   sceneTitle?: string;
+  playerMessage?: string;
+  targetCharacterIds?: string[];
+  dialogue?: Array<{ characterId: string; text: string }>;
 }
 
 export interface RepetitionFinding {
@@ -159,6 +162,7 @@ export function detectRepetition(
     "PLAYER_MOVED", "ITEM_ACQUIRED", "ITEM_REMOVED", "GOLD_CHANGED", "DAMAGE_APPLIED", "CHARACTER_DIED",
     "QUEST_ACCEPTED", "QUEST_STAGE_CHANGED", "QUEST_COMPLETED", "QUEST_FAILED", "RELATION_CHANGED",
     "FACTION_REPUTATION_CHANGED", "NPC_LEARNED_FACT", "PROMISE_MADE", "LEVEL_UP",
+    "NPC_MOVED", "COMPANION_RECRUITED", "COMPANION_DISMISSED", "ITEM_CONSUMED",
   ]);
   let stagnant = 0;
   for (let i = history.length - 1; i >= 0; i--) {

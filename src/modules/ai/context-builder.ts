@@ -31,6 +31,16 @@ export interface AssembledContext {
   injectedMemories: MemoryRecord[];
 }
 
+/** Prompt cache 按公共前缀复用：从低变动频率到高变动频率排列。 */
+export const CONTEXT_VOLATILITY_ORDER = [
+  "fixed-prefix",
+  "stable-constraints",
+  "state-scene",
+  "retrieved-memories",
+  "recent-history",
+  "player-action",
+] as const;
+
 /** 保守 Token 估算：CJK 每字≈1 token，ASCII≈0.3/字符（无精确分词器时的保守上界） */
 export function estimateTokens(text: string): number {
   let cjk = 0;
@@ -86,16 +96,19 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
     report.warnings.push(`固定前缀超出预算（${report.used.fixedPrefix} > ${report.limits.fixedPrefix}），请精简世界规则`);
   }
 
-  // 状态与场景（降级步骤 1：删冗余环境描写 = 截断地点描述）
-  const actionAndConstraints = [buildPlayerActionText(action), input.constraintText?.trim()].filter(Boolean).join("\n\n");
-  let stateScene = `${stateSceneText}\n\n${actionAndConstraints}`;
-  report.used.stateScene = estimateTokens(stateScene);
+  // 状态/地点比逐轮对话和玩家行动更少变化，先放在动态上下文里。
+  // 行动与约束单独计入预算，但稳定约束会在消息序列中靠前，行动永远放末尾。
+  let stateScene = stateSceneText;
+  const actionText = buildPlayerActionText(action);
+  const constraintText = input.constraintText?.trim() ?? "";
+  const stateSceneTokens = (): number => estimateTokens(stateScene) + estimateTokens(actionText) + estimateTokens(constraintText);
+  report.used.stateScene = stateSceneTokens();
   if (report.used.stateScene > report.limits.stateScene) {
     const location = state.world.locations.find((l) => l.id === findPlayer(state)?.locationId);
     if (location) {
       stateScene = stateScene.replace(location.description, location.description.slice(0, 40) + "…");
       report.degradations.push("删除冗余环境描写（截断地点长描述）");
-      report.used.stateScene = estimateTokens(stateScene);
+      report.used.stateScene = stateSceneTokens();
     }
   }
 
@@ -151,12 +164,20 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
     );
   }
 
+  // 独立消息保留每一层的边界，排序规则也集中定义，避免新上下文被误插到前缀。
   const messages: PromptMessage[] = [fixedPrefixMessage];
-  const dynamicParts = [stateScene];
-  if (recent) dynamicParts.push(recent);
-  if (memoriesText) dynamicParts.push(`【检索到的历史记忆】\n${memoriesText}`);
-
-  messages.push({ role: "user", content: dynamicParts.join("\n\n") });
+  const layers: Array<{
+    kind: Exclude<(typeof CONTEXT_VOLATILITY_ORDER)[number], "fixed-prefix">;
+    message: PromptMessage;
+  }> = [];
+  if (constraintText) layers.push({ kind: "stable-constraints", message: { role: "system", content: constraintText } });
+  if (stateScene) layers.push({ kind: "state-scene", message: { role: "user", content: stateScene } });
+  if (memoriesText) layers.push({ kind: "retrieved-memories", message: { role: "user", content: `【检索到的历史记忆】\n${memoriesText}` } });
+  if (recent) layers.push({ kind: "recent-history", message: { role: "user", content: `【近期记录】\n${recent}` } });
+  layers.push({ kind: "player-action", message: { role: "user", content: actionText } });
+  const rank = (kind: (typeof layers)[number]["kind"]): number => CONTEXT_VOLATILITY_ORDER.indexOf(kind);
+  layers.sort((a, b) => rank(a.kind) - rank(b.kind));
+  messages.push(...layers.map((layer) => layer.message));
 
   return { messages, report, injectedMemories: injected };
 }

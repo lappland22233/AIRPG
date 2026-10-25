@@ -80,6 +80,24 @@ export interface DialogueLine {
 export interface DialogueResponse {
   lines: DialogueLine[];
   favorDelta?: FavoriteDelta[];
+  /** 对话中的可选内置行动；只展示为玩家选择，不会由台词直接改状态。 */
+  suggestedChoices?: AiActionChoice[];
+}
+
+export interface AIInteractionResponse {
+  proposedEvents: AIStoryResponse["proposedEvents"];
+  suggestedChoices?: AiActionChoice[];
+}
+
+export interface AiActionChoice {
+  id: string;
+  text: string;
+  action: {
+    type: string;
+    actorId?: EntityId;
+    targetIds?: EntityId[];
+    parameters?: Record<string, unknown>;
+  };
 }
 
 /** 好感度变化建议（对白通道专用；不是事件提议） */
@@ -103,7 +121,7 @@ export interface AIStoryResponse {
     reason: string;
     importance: number;
   }>;
-  suggestedChoices?: Array<{ id: string; text: string; action: GameAction }>;
+  suggestedChoices?: AiActionChoice[];
   continuityNotes?: Array<{ subjectIds: EntityId[]; claim: string; sourceEventIds?: EventId[] }>;
   unresolvedQuestions?: string[];
   /**
@@ -142,7 +160,7 @@ export interface RequestLog {
   modelName: string;
   promptVersion: string;
   /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
-  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade" | "memory";
+  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory";
   usage: TokenUsage;
   durationMs: number;
   /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */

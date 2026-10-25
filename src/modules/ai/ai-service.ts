@@ -2,9 +2,9 @@
  * AI 服务编排（2026-10-20 双通道版）。
  *
  * `config.narrativeMode = "split"`（默认）：
- *   旁白通道（镜头叙述 + 事件提议 + 推荐行动 + 连续性）
- *   → 对白通道（在场 NPC 台词 + 好感度建议，以旁白为只读上下文）
- *   → 合并返回；对白失败不抛错，交给 store 用本地对白兜底。
+ *   先对白通道（在场 NPC 台词 + 好感度 + 可选行动），通过校验后立即显示；
+ *   再运行旁白通道（镜头叙述 + 事件提议 + 连续性），旁白增量单独流式显示。
+ *   两个 agent 使用独立稳定前缀与上下文；对白失败不抛错，交给 store 用本地对白兜底。
  *
  * `config.narrativeMode = "combined"`：
  *   保留旧的一次调用模式（省费用/延迟），但同样经过旁白/对白守卫清洗。
@@ -14,6 +14,7 @@
 
 import type {
   AiConfig,
+  AiActionChoice,
   AIStoryResponse,
   DialogueLine,
   DialogueResponse,
@@ -47,13 +48,16 @@ import {
 } from "./prompts/dialogue-prompt";
 import { assembleContext, type AssembledContext } from "./context-builder";
 import {
+  parseInteractionResponse,
   parseDialogueResponse,
   parseNarrationResponse,
   parseStoryResponse,
+  sanitizeActionChoices,
   sanitizeFavorDelta,
   validateProposals,
   type ValidatedProposal,
 } from "./output-validator";
+import { buildInteractionPrompt, INTERACTION_PROMPT_VERSION } from "./prompts/interaction-prompt";
 import { resolveApiKey } from "./secure-config";
 import { errorMessage, toAiError } from "./error-classifier";
 import { memoryService } from "@/modules/memory/memory-service";
@@ -89,6 +93,8 @@ export interface GenerateRequest {
   signal?: AbortSignal;
   /** 流式增量回调（仅旁白通道首次尝试；内容是纯旁白文本，不是原始 JSON） */
   onDelta?: (delta: string) => void;
+  /** 对白通道通过本地校验后立即回传，不必等待旁白重试结束。 */
+  onDialogueReady?: (result: { lines: DialogueLine[]; suggestedChoices: NonNullable<AIStoryResponse["suggestedChoices"]> }) => void;
   /** 近期叙事样本（重复检测/停滞判定的历史窗口） */
   narrativeHistory?: NarrativeSample[];
   /** 本轮已提交的事件类型（停滞检测用；缺省时退回 action.type） */
@@ -132,9 +138,16 @@ export interface GenerateResult {
 interface DialogueOutcome {
   lines: DialogueLine[];
   favorDelta: AIStoryResponse["favorDelta"];
+  suggestedChoices: NonNullable<AIStoryResponse["suggestedChoices"]>;
   rejected: Array<{ line: DialogueLine; reason: string }>;
   fallback: boolean;
   errorType?: string;
+  log?: RequestLog;
+}
+
+interface InteractionOutcome {
+  validated: ValidatedProposal | null;
+  suggestedChoices: AiActionChoice[];
   log?: RequestLog;
 }
 
@@ -206,6 +219,17 @@ export class AiService {
   private async generateSplit(request: GenerateRequest, diagnostics: RequestDiagnostics): Promise<GenerateResult> {
     const { state, action, config, signal, onDelta } = request;
     const history = request.narrativeHistory ?? [];
+    const adapter = createAdapter(config);
+    // 对白和交互规划是独立 agent：先并行完成这一阶段，再开始旁白 agent。
+    const dialoguePromise = this.generateDialogue(request, {
+      adapter,
+      narration: "",
+      dialogueContext: history,
+    });
+    const hasCustomMessage = action.type === "talk" && typeof action.parameters.message === "string" && action.parameters.message.trim().length > 0;
+    const interactionPromise = hasCustomMessage
+      ? this.generateInteraction(request, adapter, history)
+      : Promise.resolve({ validated: null, suggestedChoices: [] } as InteractionOutcome);
     const narrativeState = computeNarrativeState(state, history, action);
     const direction = decideDirection(narrativeState, action, history);
     const player = findPlayer(state);
@@ -214,11 +238,15 @@ export class AiService {
     // ---- 旁白通道 ----
     const stablePrefix = buildNarrationStablePrefixMessage(state);
     const stateSceneText = [
-      buildNarrationStateText(
-        state,
-        history.map((sample) => sample.narration.slice(0, 12).trim()).filter((text) => text.length > 0),
-      ),
-      narrationStyleDirectives(state.world.narrativeConfig),
+      buildNarrationStateText(state),
+    ]
+      .filter((part): part is string => !!part && part.trim().length > 0)
+      .join("\n\n");
+    const recentText = [
+      history.slice(-3).map((sample) => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
+      history.length > 0
+        ? `【最近三轮开场】${history.slice(-3).map((sample) => sample.narration.slice(0, 12).trim()).filter(Boolean).join(" ／ ")}`
+        : "",
       direction.directive,
       request.promptAddendum,
     ]
@@ -230,9 +258,9 @@ export class AiService {
       action,
       fixedPrefixMessage: stablePrefix,
       stateSceneText,
-      recentText: history.slice(-3).map(sample => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
+      recentText,
       retrieval,
-      constraintText: buildNarrationConstraintText(state, config),
+      constraintText: `${narrationStyleDirectives(state.world.narrativeConfig)}\n\n${buildNarrationConstraintText(state, config)}`,
       maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
       ratios: state.world.memoryConfig.contextBudget,
     });
@@ -260,7 +288,6 @@ export class AiService {
     if (cachedMessages) baseContext.messages = cachedMessages;
     else contextCache.set(cacheKey, baseContext.messages);
 
-    const adapter = createAdapter(config);
     const startedAt = Date.now();
     let streamedOnce = false;
     let usage: TokenUsage | undefined;
@@ -333,7 +360,14 @@ export class AiService {
 
     const retryManager = new QualityRetryManager(request.retryPolicy);
     const targetLength = narrationLengthTarget(state);
-    const { final: finalNarration, degrade } = await retryManager.run(
+    const [dialogue, interaction] = await Promise.all([dialoguePromise, interactionPromise]);
+    const suggestedChoices = sanitizeActionChoices([
+      ...dialogue.suggestedChoices,
+      ...interaction.suggestedChoices,
+    ], state);
+    // The NPC response has already been surfaced; refresh it with choices from the parallel action agent.
+    request.onDialogueReady?.({ lines: dialogue.lines, suggestedChoices });
+    const narrationPromise = retryManager.run(
       async (feedback) => {
         const messages = feedback
           ? [...baseContext.messages, { role: "user" as const, content: feedback }]
@@ -394,21 +428,23 @@ export class AiService {
       },
     );
 
+    const { final: finalNarration, degrade } = await narrationPromise;
     const narrationResponse = applyDegrade(finalNarration.result.response, degrade);
-    const validated = finalNarration.result.validated;
-    const conflicts = finalNarration.result.conflicts;
-
-    // ---- 对白通道（旁白成功后；场景无存活 NPC 则跳过） ----
-    const dialogue = await this.generateDialogue(request, {
-      adapter,
-      narration: narrationResponse.narration,
-      dialogueContext: history,
-    });
+    const combinedProposals = [
+      ...(interaction.validated?.response.proposedEvents ?? []),
+      ...narrationResponse.proposedEvents,
+    ];
+    const responseForValidation: AIStoryResponse = { ...narrationResponse, proposedEvents: combinedProposals };
+    const validated = validateProposals(responseForValidation, state);
+    const conflicts = checkConflicts(responseForValidation, state);
 
     const merged: AIStoryResponse = {
-      ...narrationResponse,
+      ...responseForValidation,
       dialogue: dialogue.lines,
       favorDelta: dialogue.favorDelta,
+      suggestedChoices: suggestedChoices.length
+        ? suggestedChoices
+        : sanitizeActionChoices(narrationResponse.suggestedChoices, state),
     };
 
     const narrationLog = await this.writeLog({
@@ -430,8 +466,7 @@ export class AiService {
       qualityScore: finalNarration.result.quality,
     });
     if (usage) providerCacheTracker.record(usage);
-    const logs = [narrationLog];
-    if (dialogue.log) logs.push(dialogue.log);
+    const logs = [...(dialogue.log ? [dialogue.log] : []), ...(interaction.log ? [interaction.log] : []), narrationLog];
 
     return {
       raw: narrationResponse.narration,
@@ -454,6 +489,84 @@ export class AiService {
     };
   }
 
+  /** Parallel custom-dialogue agent: produce typed world-event and player-action proposals. */
+  private async generateInteraction(
+    request: GenerateRequest,
+    adapter: ReturnType<typeof createAdapter>,
+    history: NarrativeSample[],
+  ): Promise<InteractionOutcome> {
+    const { state, action, config, signal } = request;
+    const prompt = buildInteractionPrompt(state, action, history);
+    const messages = prompt.messages;
+    const player = findPlayer(state);
+    const key = contextCacheKey({
+      channel: "interaction",
+      worldId: state.worldId,
+      timelineId: state.timelineId,
+      stateVersion: state.lastEventSeq,
+      locationId: player?.locationId ?? "",
+      questIds: [...state.quests.values()].filter((quest) => quest.status === "active").map((quest) => quest.id),
+      characterIds: [action.actorId, ...action.targetIds],
+      rulesetVersion: state.rulesetVersion,
+      memoryIndexVersion: memoryService.index.Version,
+      promptVersion: INTERACTION_PROMPT_VERSION,
+      actionType: action.type,
+      contextHash: fnv1a32Hex(JSON.stringify(messages)),
+    });
+    const cached = contextCache.get(key);
+    if (cached) messages.splice(0, messages.length, ...cached);
+    else contextCache.set(key, messages);
+
+    const startedAt = Date.now();
+    const diagnostics: RequestDiagnostics = { prompt: messages.map((message) => ({ ...message })), responseText: "", localParse: "等待交互规划" };
+    try {
+      const result = await managedChat(adapter, {
+        model: config.modelName,
+        messages,
+        temperature: Math.min(0.5, config.temperature),
+        topP: config.topP,
+        reasoningEffort: reasoningEffortForTask(config, "narration"),
+        maxTokens: Math.min(1600, config.maxOutputTokens),
+        jsonMode: config.jsonMode,
+        stream: false,
+        extraParams: config.extraParams,
+        cacheParams: cacheParamsFor(config.cacheConfig),
+        apiKey: resolveApiKey(config),
+        baseUrl: config.apiBaseUrl,
+        timeoutMs: config.requestTimeoutMs,
+        customHeaders: config.customHeaders,
+      }, signal, { maxRetries: 1 });
+      diagnostics.responseText = result.content;
+      const parsed = parseInteractionResponse(result.content);
+      const response: AIStoryResponse = { narration: "", proposedEvents: parsed.proposedEvents };
+      const validated = validateProposals(response, state);
+      const suggestedChoices = sanitizeActionChoices(parsed.suggestedChoices, state);
+      diagnostics.localParse = `交互 Schema 通过；事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；行动建议 ${suggestedChoices.length}。`;
+      const log = await this.writeLog({
+        worldId: state.worldId, timelineId: state.timelineId, turnId: action.turnId,
+        providerId: config.providerName, modelName: config.modelName,
+        promptVersion: INTERACTION_PROMPT_VERSION, channel: "interaction",
+        usage: result.usage ?? {}, durationMs: Date.now() - startedAt,
+        diagnostics, status: "success", retryCount: result.retryCount,
+        estimatedCost: result.usage ? estimateCost(result.usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      });
+      if (result.usage) providerCacheTracker.record(result.usage);
+      return { validated, suggestedChoices, log };
+    } catch (error) {
+      const aiError = toAiError(error, resolveApiKey(config) || undefined);
+      if (diagnostics.localParse === "等待交互规划") diagnostics.localParse = `请求未完成：${aiError.type} · ${aiError.message}`;
+      const log = await this.writeLog({
+        worldId: state.worldId, timelineId: state.timelineId, turnId: action.turnId,
+        providerId: config.providerName, modelName: config.modelName,
+        promptVersion: INTERACTION_PROMPT_VERSION, channel: "interaction",
+        usage: {}, durationMs: Date.now() - startedAt, diagnostics,
+        status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
+        retryCount: 0, errorType: aiError.type, errorMessageSanitized: aiError.message,
+      });
+      return { validated: null, suggestedChoices: [], log };
+    }
+  }
+
   /** 对白通道：单次 + 一次结构化重试（只重写有问题的台词），失败返回 fallback */
   private async generateDialogue(
     request: GenerateRequest,
@@ -463,25 +576,33 @@ export class AiService {
     const npcs = presentNpcCharacters(state);
     if (npcs.length === 0) {
       consecutiveDialogueFailures = 0;
-      return { lines: [], favorDelta: undefined, rejected: [], fallback: false };
+      return { lines: [], favorDelta: undefined, suggestedChoices: [], rejected: [], fallback: false };
     }
-    // 旁白被降级为空 = 本轮没有可回应的事实：跳过对白，避免凭空生成台词
-    if (signal?.aborted || !context.narration.trim()) {
-      return { lines: [], favorDelta: undefined, rejected: [], fallback: false };
+    if (signal?.aborted) {
+      return { lines: [], favorDelta: undefined, suggestedChoices: [], rejected: [], fallback: false };
     }
 
     const actionLabel = buildPlayerActionText(action);
+    const addressedNpcId = action.type === "talk" ? action.targetIds[0] : undefined;
+    const conversationHistory = context.dialogueContext
+      .filter((sample) => !addressedNpcId || sample.targetCharacterIds?.includes(addressedNpcId) || sample.dialogue?.some((line) => line.characterId === addressedNpcId))
+      .slice(-4)
+      .map((sample) => ({
+        playerMessage: sample.playerMessage,
+        dialogue: (sample.dialogue ?? []).filter((line) => !addressedNpcId || line.characterId === addressedNpcId),
+      }));
     const prompt = buildDialoguePrompt(state, {
       narration: context.narration,
       recentLines: request.recentNpcLines ?? {},
       actionLabel,
+      conversationHistory,
       maxLines: MAX_DIALOGUE_LINES,
     });
     const dialogueMessages = [
       prompt.messages[0],
+      { role: "system" as const, content: dialogueStyleDirectives(state.world.narrativeConfig) },
       prompt.messages[1],
       prompt.messages[2],
-      { role: "user" as const, content: dialogueStyleDirectives(state.world.narrativeConfig) },
     ];
 
     const cacheKey = contextCacheKey({
@@ -569,9 +690,11 @@ export class AiService {
         rejected = verification.rejected;
         diagnostics.localParse = `JSON 与对白 Schema 通过；本地对白引用检查：采用 ${verification.accepted.length} 句、拒绝 ${verification.rejected.length} 句.${verification.rejected.length ? ` 原因：${verification.rejected.map((item) => item.reason).join("；")}` : ""}`;
         const favorDelta = sanitizeFavorDelta({ favorDelta: parsed.favorDelta }, state);
+        const suggestedChoices = sanitizeActionChoices(parsed.suggestedChoices, state);
         best = {
           lines: verification.accepted,
           favorDelta: favorDelta.length > 0 ? favorDelta : undefined,
+          suggestedChoices,
           rejected: verification.rejected,
           // 模型说了话、但全部被本地复核剔除 → 视为对白失败，交给本地兜底；
           // 模型明确返回空数组（无人开口）不算失败
@@ -579,6 +702,7 @@ export class AiService {
         };
         if (attempt === 0 && rejected.length > 0) continue; // 用拒绝原因重写一次
         consecutiveDialogueFailures = 0;
+        request.onDialogueReady?.({ lines: best.lines, suggestedChoices: best.suggestedChoices });
         const log = await this.writeLog({
           worldId: state.worldId,
           timelineId: state.timelineId,
@@ -609,6 +733,7 @@ export class AiService {
     // 首次尝试已有可用台词、重写尝试失败：保留首次结果（不因一次重写失败丢掉整段对白）
     if (best) {
       consecutiveDialogueFailures = 0;
+      request.onDialogueReady?.({ lines: best.lines, suggestedChoices: best.suggestedChoices });
       const log = await this.writeLog({
         worldId: state.worldId,
         timelineId: state.timelineId,
@@ -650,6 +775,7 @@ export class AiService {
     return {
       lines: [],
       favorDelta: undefined,
+      suggestedChoices: [],
       rejected,
       // 中止不是「失败」，store 不应提示玩家改用本地对白
       fallback: aiError.type !== "aborted",
@@ -674,12 +800,14 @@ export class AiService {
       state,
       action,
       fixedPrefixMessage: buildStablePrefixMessage(state),
-      stateSceneText: [buildStateSceneText(state), styleDirectives(state.world.narrativeConfig), direction.directive, request.promptAddendum]
-        .filter((part): part is string => !!part && part.trim().length > 0)
-        .join("\n\n"),
-      recentText: history.slice(-3).map(sample => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
+      stateSceneText: buildStateSceneText(state),
+      recentText: [
+        history.slice(-3).map(sample => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
+        direction.directive,
+        request.promptAddendum,
+      ].filter((part): part is string => !!part && part.trim().length > 0).join("\n\n"),
       retrieval,
-      constraintText: buildOutputConstraintText(state, config.maxOutputTokens),
+      constraintText: `${styleDirectives(state.world.narrativeConfig)}\n\n${buildOutputConstraintText(state, config.maxOutputTokens)}`,
       maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
       ratios: state.world.memoryConfig.contextBudget,
     });
@@ -795,6 +923,7 @@ export class AiService {
           throw error;
         }
         parsed.narration = cleanNarration(parsed.narration);
+        parsed.suggestedChoices = sanitizeActionChoices(parsed.suggestedChoices, state);
         // 单次模式也清洗台词：去掉引号/「他说：」/纯动作
         const dialogueVerification = verifyDialogueLines({
           lines: cleanDialogueLines(parsed.dialogue ?? []),
@@ -853,6 +982,10 @@ export class AiService {
     );
 
     const finalResponse = applyDegrade(finalAttempt.result.response, degrade);
+    request.onDialogueReady?.({
+      lines: finalResponse.dialogue ?? [],
+      suggestedChoices: finalResponse.suggestedChoices ?? [],
+    });
     const log = await this.writeLog({
       worldId: state.worldId,
       timelineId: state.timelineId,

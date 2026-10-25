@@ -6,6 +6,8 @@
 
 import type {
   AIStoryResponse,
+  AIInteractionResponse,
+  AiActionChoice,
   DialogueResponse,
   EventPermissionDecision,
   GameAction,
@@ -16,12 +18,14 @@ import { validateAgainstSchema } from "@/modules/engine/schema-validator";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
 import {
   AI_DIALOGUE_SCHEMA,
+  AI_INTERACTION_SCHEMA,
   AI_NARRATION_SCHEMA,
   AI_STORY_RESPONSE_SCHEMA,
   extractJsonPayload,
 } from "./output-schema";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 import { AiServiceError } from "@/types/ai";
+import { findPlayer } from "@/modules/engine/state-utils";
 
 export interface ValidatedProposal {
   response: AIStoryResponse;
@@ -74,7 +78,31 @@ export function parseDialogueResponse(raw: string): DialogueResponse {
     throw new OutputValidationError("schema_violation", `对白输出不符合 Schema：${result.errors.join("；")}`);
   }
   const response = parsed as DialogueResponse;
-  return { lines: Array.isArray(response.lines) ? response.lines : [], favorDelta: response.favorDelta };
+  return {
+    lines: Array.isArray(response.lines) ? response.lines : [],
+    favorDelta: response.favorDelta,
+    suggestedChoices: Array.isArray(response.suggestedChoices) ? response.suggestedChoices : undefined,
+  };
+}
+
+/** Dialog interaction agent: reject free text so world changes can only enter as typed proposals. */
+export function parseInteractionResponse(raw: string): AIInteractionResponse {
+  const payload = extractJsonPayload(raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new OutputValidationError("invalid_json", "交互行动输出不是有效 JSON");
+  }
+  const result = validateAgainstSchema(parsed, AI_INTERACTION_SCHEMA);
+  if (!result.ok) {
+    throw new OutputValidationError("schema_violation", `交互行动输出不符合 Schema：${result.errors.join("；")}`);
+  }
+  const response = parsed as AIInteractionResponse;
+  return {
+    proposedEvents: Array.isArray(response.proposedEvents) ? response.proposedEvents : [],
+    suggestedChoices: Array.isArray(response.suggestedChoices) ? response.suggestedChoices : undefined,
+  };
 }
 
 /** 解析 + Schema 校验（单次模式） */
@@ -405,4 +433,61 @@ export function suggestionToAction(choice: NonNullable<AIStoryResponse["suggeste
     createdAt: Date.now(),
     rulesetVersion: 0,
   };
+}
+
+const PLAYER_CHOICE_TYPES = new Set([
+  "move", "recruit_companion", "dismiss_companion", "summon_companion", "trade", "start_combat",
+]);
+
+/** Keep only concrete, currently plausible built-in choices; execution still goes through the engine. */
+export function sanitizeActionChoices(choices: unknown, state: GameState): AiActionChoice[] {
+  const player = findPlayer(state);
+  if (!player || !Array.isArray(choices)) return [];
+  const valid: AiActionChoice[] = [];
+  for (const raw of choices) {
+    if (!raw || typeof raw !== "object") continue;
+    const choice = raw as Record<string, unknown>;
+    const action = choice.action && typeof choice.action === "object" ? choice.action as Record<string, unknown> : null;
+    const type = typeof action?.type === "string" ? action.type : "";
+    const text = typeof choice.text === "string" ? choice.text.trim().slice(0, 100) : "";
+    const id = typeof choice.id === "string" ? choice.id.trim().slice(0, 64) : "";
+    const parameters = action?.parameters && typeof action.parameters === "object" && !Array.isArray(action.parameters)
+      ? action.parameters as Record<string, unknown>
+      : {};
+    const targetIds = Array.isArray(action?.targetIds)
+      ? [...new Set(action.targetIds.filter((value): value is string => typeof value === "string"))].slice(0, 4)
+      : [];
+    if (!id || !text || !PLAYER_CHOICE_TYPES.has(type)) continue;
+    const npcTargets = targetIds.map((targetId) => state.characters.get(targetId));
+    const presentNpc = (idValue: unknown): boolean => {
+      const target = typeof idValue === "string" ? state.characters.get(idValue) : undefined;
+      return !!target && target.kind === "npc" && target.alive && target.locationId === player.locationId;
+    };
+    if (type === "move") {
+      const destination = String(parameters.toLocationId ?? "");
+      const connected = state.world.connections.some((connection) =>
+        (connection.fromId === player.locationId && connection.toId === destination) ||
+        (connection.bidirectional && connection.fromId === destination && connection.toId === player.locationId),
+      );
+      if (!connected || !state.world.locations.some((location) => location.id === destination)) continue;
+    } else if (type === "recruit_companion") {
+      const characterId = String(parameters.characterId ?? targetIds[0] ?? "");
+      const target = state.characters.get(characterId);
+      if (!presentNpc(characterId) || !target || state.party.includes(target.id)) continue;
+      parameters.characterId = characterId;
+    } else if (type === "dismiss_companion" || type === "summon_companion") {
+      const characterId = String(parameters.characterId ?? targetIds[0] ?? "");
+      if (!state.party.includes(characterId)) continue;
+      parameters.characterId = characterId;
+    } else if (type === "trade") {
+      if (targetIds.length !== 1 || !presentNpc(targetIds[0])) continue;
+    } else if (type === "start_combat") {
+      if (targetIds.length === 0 || npcTargets.some((target) =>
+        !target || target.kind !== "npc" || !target.alive || target.locationId !== player.locationId || state.party.includes(target.id),
+      )) continue;
+    }
+    valid.push({ id, text, action: { type, actorId: player.id, targetIds, parameters } });
+    if (valid.length >= 4) break;
+  }
+  return valid;
 }

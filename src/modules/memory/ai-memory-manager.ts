@@ -163,8 +163,8 @@ export async function manageMemoriesWithAi(options: {
           importanceLevel: memory.importanceLevel === "S" ? "S" : importanceLevel,
           tags,
           sourceEventIds,
-          status: restored || recoveredOrphan ? "active" : unresolved ? "disputed" : memory.status,
-          ...(restored ? { supersededBy: undefined, validUntil: undefined } : {}),
+          status: unresolved ? "disputed" : restored || recoveredOrphan ? "active" : memory.status,
+          ...(restored && !unresolved ? { supersededBy: undefined, validUntil: undefined } : {}),
           ...(unresolved ? { factKind: "speculation" as const, confidence: Math.min(memory.confidence, 0.4) } : {}),
         };
         proposals.push(updated);
@@ -207,15 +207,15 @@ export async function manageMemoriesWithAi(options: {
 
   const originalById = new Map(memories.map((memory) => [memory.id, memory]));
   const changed = proposals.filter((proposal) => JSON.stringify(proposal) !== JSON.stringify(originalById.get(proposal.id)));
-  await memoriesRepository.putMany(changed);
+  const saved = await memoriesRepository.mergeAiMetadata(changed, originalById);
   return {
-    updated: changed.length,
-    repairedReferences: changed.filter((memory) => {
+    updated: saved.length,
+    repairedReferences: saved.filter((memory) => {
       const before = originalById.get(memory.id);
       return !!before && JSON.stringify(before.sourceEventIds) !== JSON.stringify(memory.sourceEventIds);
     }).length,
-    restoredSuperseded: changed.filter((memory) => memory.status === "active" && originalById.get(memory.id)?.status === "superseded").length,
-    disputedWithoutEvidence: changed.filter((memory) => memory.status === "disputed" && memory.sourceEventIds.length === 0).length,
+    restoredSuperseded: saved.filter((memory) => memory.status === "active" && originalById.get(memory.id)?.status === "superseded").length,
+    disputedWithoutEvidence: saved.filter((memory) => memory.status === "disputed" && memory.sourceEventIds.length === 0).length,
     skipped,
   };
 }

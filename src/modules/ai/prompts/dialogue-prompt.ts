@@ -19,13 +19,15 @@ import { fnv1a32Hex } from "@/utils/hash";
 import {
   characterIdHint,
   DIALOGUE_DISCIPLINE,
+  builtInActionToolsSection,
+  locationRelationsSection,
   schemaSection,
   worldBriefSection,
   type BuiltPrompt,
   type PromptMessage,
 } from "./shared";
 
-export const DIALOGUE_PROMPT_VERSION = "dialogue-v2";
+export const DIALOGUE_PROMPT_VERSION = "dialogue-v3";
 
 /** 单回合最多几条台词（超过后由本地守卫截断） */
 export const MAX_DIALOGUE_LINES = 3;
@@ -38,6 +40,8 @@ export interface DialoguePromptInput {
   /** 本轮玩家行动的自然语言描述（可选） */
   actionLabel?: string;
   maxLines?: number;
+  /** 仅保留和本轮交谈对象有关的最近回合，供连续多轮对白使用。 */
+  conversationHistory?: Array<{ playerMessage?: string; dialogue: Array<{ characterId: string; text: string }> }>;
 }
 
 /** 当前场景内可开口的角色（存活、NPC、与玩家同地点） */
@@ -54,6 +58,8 @@ export function dialogueSystemInstructions(): string {
   return [
     "你是在场 NPC 的扮演者，负责单人文字冒险里的角色对白。",
     "你只写角色此刻说出口的话；旁白由另一个通道负责，你不得复述或改写它。",
+    "回应玩家刚刚说的话，接着已有对话往下谈。日常说话用自然短句，直接、具体，允许迟疑、反问、拒绝或暂时不答；不要每轮都总结、致谢、寒暄或用相同句式收尾。",
+    "不要替玩家答应、接受交易、招募、移动、攻击或作出其他决定。把可执行的后续行动放进 suggestedChoices，等玩家亲自点击。",
     "",
     PLAYER_AGENCY_RULES,
     "",
@@ -69,12 +75,12 @@ export function dialogueSystemInstructions(): string {
 export function buildDialogueStablePrefixMessage(state: GameState): PromptMessage {
   return {
     role: "system",
-    content: `${dialogueSystemInstructions()}\n\n${worldBriefSection(state)}\n\n${schemaSection(AI_DIALOGUE_SCHEMA, { events: false })}`,
+    content: `${dialogueSystemInstructions()}\n\n${worldBriefSection(state)}\n\n${locationRelationsSection(state)}\n\n${builtInActionToolsSection()}\n\n${schemaSection(AI_DIALOGUE_SCHEMA, { events: false })}`,
   };
 }
 
 /** 声音卡：每个在场角色一段，限制长度避免撑爆上下文 */
-export function buildVoiceCards(state: GameState, recentLines: Record<string, string[]> = {}): string {
+export function buildVoiceCards(state: GameState): string {
   const player = findPlayer(state);
   const npcs = presentNpcCharacters(state);
   if (npcs.length === 0) return "【在场角色】无（本轮 lines 返回空数组）";
@@ -90,20 +96,44 @@ export function buildVoiceCards(state: GameState, recentLines: Record<string, st
     );
     const known = (npc.knowledge ?? []).slice(-3).map((k) => k.factId);
     if (known.length > 0) lines.push(`  知道的事：${known.join("、")}`);
-    const recent = (recentLines[npc.id] ?? []).filter((t) => t.trim().length > 0).slice(-3);
-    if (recent.length > 0) lines.push(`  最近说过（不要重复）：${recent.join(" ／ ")}`);
   }
   return lines.join("\n");
 }
 
+function buildRecentNpcLines(state: GameState, recentLines: Record<string, string[]> = {}): string {
+  const lines = [...state.characters.values()]
+    .filter((character) => character.kind === "npc" && character.alive && character.locationId === findPlayer(state)?.locationId)
+    .slice(0, 4)
+    .map((npc) => {
+      const recent = (recentLines[npc.id] ?? []).filter((text) => text.trim().length > 0).slice(-3);
+      return recent.length ? `- ${npc.name}：${recent.join(" ／ ")}` : "";
+    })
+    .filter(Boolean);
+  return lines.length ? `【最近台词·避免重复】\n${lines.join("\n")}` : "";
+}
+
 /** 动态上下文：本轮旁白 + 声音卡 + 可选行动说明 */
 export function buildDialogueStateText(state: GameState, input: DialoguePromptInput): string {
-  const parts: string[] = [
-    "【本轮已经发生（旁白，只读）】",
-    input.narration.trim() || "（本轮没有旁白）",
-  ];
+  const parts: string[] = [buildVoiceCards(state)];
+  if (input.narration.trim()) {
+    parts.push("【本轮已经发生（旁白，只读）】", input.narration.trim());
+  } else {
+    parts.push("【本轮上下文】对白通道与旁白通道正在并行处理；只能依据已提交状态、玩家原话和下面的历史，不要预设尚未确认的结果。");
+  }
+  const history = input.conversationHistory ?? [];
+  if (history.length > 0) {
+    parts.push("【当前对话对象的最近交谈·只读】");
+    for (const turn of history.slice(-4)) {
+      if (turn.playerMessage) parts.push(`玩家：${turn.playerMessage}`);
+      for (const line of turn.dialogue) {
+        const name = state.characters.get(line.characterId)?.name ?? "NPC";
+        parts.push(`${name}：${line.text}`);
+      }
+    }
+  }
+  const recentNpcLines = buildRecentNpcLines(state, input.recentLines ?? {});
+  if (recentNpcLines) parts.push(recentNpcLines);
   if (input.actionLabel) parts.push(`【玩家本轮行动】${input.actionLabel}`);
-  parts.push(buildVoiceCards(state, input.recentLines ?? {}));
   return parts.join("\n");
 }
 
@@ -116,17 +146,18 @@ export function buildDialogueConstraintText(state: GameState, maxLines = MAX_DIA
     "- text ≤ 80 字；按需要说一两句，先答问题再表达态度，不凑满字数。不复述旁白，不写动作与心理。",
     "- emotion 用一个 1~4 字的标签（冷淡/催促/试探/敷衍/警惕…），可选。",
     "- favorDelta 只在本轮言行明显改变态度时给，幅度 ±1~5；没有变化就省略。",
+    "- suggestedChoices 最多 4 个，只建议紧接本轮对话的实际行动；行动必须与玩家意图和当前状态相符。没有合适选择时返回空数组或省略。",
     `- 可用角色：${characterIdHint(state)}`,
   ].join("\n");
 }
 
-/** 组装三段式对白提示词 */
+/** 组装分层对白提示词：稳定约束靠前，角色历史与本轮行动靠后。 */
 export function buildDialoguePrompt(state: GameState, input: DialoguePromptInput): BuiltPrompt {
   const maxLines = input.maxLines ?? MAX_DIALOGUE_LINES;
   const messages: PromptMessage[] = [
     buildDialogueStablePrefixMessage(state),
+    { role: "system", content: buildDialogueConstraintText(state, maxLines) },
     { role: "user", content: buildDialogueStateText(state, input) },
-    { role: "user", content: buildDialogueConstraintText(state, maxLines) },
   ];
   return {
     messages,

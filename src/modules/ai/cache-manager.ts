@@ -30,7 +30,7 @@ export interface ContextCacheKeyInput {
   directorDirective?: string;
   promptAddendum?: string;
   /** 通道（2026-10-20 拆分）：旁白与对白不能共用同一条上下文缓存 */
-  channel?: "narration" | "dialogue" | "combined";
+  channel?: "narration" | "dialogue" | "interaction" | "combined";
   /** 对白通道依赖本轮旁白正文：旁白变了，对白上下文必须失效 */
   narrationHash?: string;
   /** 对白通道的声音卡包含每个 NPC 最近三条台词：台词窗口变化也要失效 */

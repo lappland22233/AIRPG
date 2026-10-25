@@ -543,6 +543,26 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!passable) return fail(`通行条件未满足，无法前往：${target.name}`);
       return OK;
     }
+    case "NPC_MOVED": {
+      const npc = state.characters.get(String(p.characterId ?? ""));
+      if (!npc || npc.kind !== "npc") return fail("离场角色必须是现存 NPC");
+      if (!npc.alive) return fail(`${npc.name} 已死亡，不能移动`);
+      const from = String(p.fromLocationId ?? "");
+      const to = String(p.toLocationId ?? "");
+      if (from !== npc.locationId) return fail(`${npc.name} 已不在提议中的出发地点`);
+      if (from === to) return fail("NPC 目的地与当前位置相同");
+      const destination = state.world.locations.find((location) => location.id === to);
+      if (!destination) return fail(`NPC 目的地不存在：${to}`);
+      const links = state.world.connections.filter(
+        (connection) => (connection.fromId === from && connection.toId === to) ||
+          (connection.bidirectional && connection.fromId === to && connection.toId === from),
+      );
+      if (!links.length) return fail(`${npc.name} 无法沿已知路线前往 ${destination.name}`);
+      if ((destination.enterConditions ?? []).some((condition) => !evaluateCondition(condition, state, npc.id))) {
+        return fail(`${npc.name} 不满足进入 ${destination.name} 的条件`);
+      }
+      return OK;
+    }
     case "RELATION_CHANGED": {
       // 维度白名单：只允许四类关系维度（防 AI 编造 dimension 污染关系状态）
       const dimension = String(p.dimension ?? "");

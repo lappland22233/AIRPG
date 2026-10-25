@@ -806,6 +806,7 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       if (promise) promise.status = event.type === "PROMISE_FULFILLED" ? "fulfilled" : "broken";
       break;
     }
+    case "PLAYER_INTENT_DECLARED":
     case "CHARACTER_TALKED":
       // 无状态变化（叙事类事件；任务目标推导见 quest-engine）
       break;
@@ -821,6 +822,7 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     case "COMBAT_STARTED":
     case "COMBAT_ENDED":
     case "COMBAT_ACTION_TAKEN":
+    case "COMBAT_SESSION_UPDATED":
       // 战斗生命周期与行动记录（战斗会话状态由 runtime 维护，权威事实以事件为准）
       break;
     case "CHARACTER_REVIVED": {

@@ -340,6 +340,15 @@ export class GameRuntime {
   private async startCombatLocked(enemyIds: string[]): Promise<CommitResult> {
     const player = this.getPlayer();
     if (!player) throw new Error("没有玩家角色");
+    if (this.combat?.status === "active") throw new Error("正在战斗，无法重复开战");
+    if (!player.alive) throw new Error("玩家已倒下，无法开战");
+    if (enemyIds.length === 0 || new Set(enemyIds).size !== enemyIds.length) throw new Error("请选择至少一个不重复的敌人");
+    for (const id of enemyIds) {
+      const target = this.state.characters.get(id);
+      if (!target?.alive || target.locationId !== player.locationId || id === player.id || this.state.party.includes(id)) {
+        throw new Error("敌人必须是在场、存活且不属于队伍的角色");
+      }
+    }
     const seed = (Date.now() ^ (this.state.turnCount * 7919)) >>> 0;
     // 队伍参战：同地点的存活队友自动加入己方阵营（在别处的队友来不及赶到，可用「召唤随从」先集结）
     const allies = [
@@ -355,7 +364,7 @@ export class GameRuntime {
     this.combat = combat;
     this.random = new SeedableRandom(seed);
     const action: GameAction = {
-      id: uuid(),
+      id: `combat-start-${uuid()}`,
       turnId: uuid(),
       type: "start_combat",
       actorId: player.id,
@@ -365,29 +374,34 @@ export class GameRuntime {
       createdAt: Date.now(),
       rulesetVersion: this.state.rulesetVersion,
     };
-    const draft = cloneGameState(this.state);
-    const event: GameEvent = {
-      id: uuid(),
-      timelineId: this.state.timelineId,
-      turnId: action.turnId,
-      seq: draft.lastEventSeq + 1,
-      type: "COMBAT_STARTED",
-      actorId: player.id,
-      targetIds: enemyIds,
-      payload: events[0].payload,
-      occurredAt: draft.worldTime,
-      sourceActionId: action.id,
-      rulesetVersion: action.rulesetVersion,
-      importance: "A",
-    };
-    applyEvents(draft, [event]);
-    draft.lastEventSeq += 1;
+    let resolved: ResolvedDraft;
+    try {
+    // 先手属于敌人/队友时，自动结算至玩家回合，避免进入无法操作的战斗。
+    let proposed = events;
+    if (currentActor(combat) !== player.id) {
+      const opening = planCombatTurn(this.state, combat,
+        { actorId: currentActor(combat), kind: "attack" }, this.random, this.lastRolls, () => undefined, player.id);
+      proposed = [...proposed, ...opening.events];
+      combat.currentIndex = opening.turnIndex;
+      combat.round = opening.round;
+      for (const p of combat.participants) p.guarding = opening.guarding[p.characterId] === true;
+      if (opening.outcome) combat.status = opening.outcome;
+    }
+    proposed = [...proposed, this.combatCheckpoint(combat)];
+    this.assertEventSchemas(proposed, "proposed");
+    resolved = this.resolveDraft(action, proposed, { strictDerive: false });
+    } catch (error) {
+      this.combat = previousCombat;
+      this.random = previousRandom;
+      throw error;
+    }
+    const { draft, gameEvents } = resolved;
     const previous = this.state;
     this.state = draft;
     this.transaction.swapState(draft);
     let result: CommitResult;
     try {
-      result = await this.transaction.commit(action, [event], { since: previous });
+      result = await this.transaction.commit(action, gameEvents, { since: previous });
     } catch (error) {
       // P1-3：写失败时连战斗会话与随机源一起回退（否则会话「已开始」而日志里没有 COMBAT_STARTED）
       this.combat = previousCombat;
@@ -396,6 +410,13 @@ export class GameRuntime {
     }
     this.committedResults.set(action.id, result);
     return result;
+  }
+
+  private combatCheckpoint(combat: CombatState): ProposedEvent {
+    return {
+      type: "COMBAT_SESSION_UPDATED", payload: { session: structuredClone(combat), randomState: this.random.snapshot() },
+      reason: "保存战斗进度", importance: "C",
+    };
   }
 
   /** 当前战斗会话 */
@@ -420,32 +441,33 @@ export class GameRuntime {
     return this.enqueue(async () => {
       const combat = this.combat;
       if (!combat || combat.status !== "active") throw new Error("当前没有进行中的战斗");
+      const actor = this.state.characters.get(input.actorId);
+      if (actor?.kind !== "player" || !actor.alive) throw new Error("只有存活的玩家能下达战斗指令（还没轮到该角色行动）");
       const expected = currentActor(combat);
       if (expected !== input.actorId) {
         const expectedName = this.state.characters.get(expected)?.name ?? expected;
         throw new Error(`还没轮到该角色行动（当前行动者：${expectedName}）`);
       }
-      const plan = planCombatTurn(
-        this.state,
-        combat,
-        input,
-        this.random,
-        this.lastRolls,
-        (skillId) => (skillId ? this.state.world.skills.find((s) => s.id === skillId) : undefined),
-      );
-      const result = await this.submitProposalsLocked({
-        actionId: `combat-${combat.id}-r${combat.round}-${combat.currentIndex}` as GameAction["id"],
-        turnId: `combat-r${combat.round}` as TurnId,
-        events: plan.events,
-      });
-      // 提交成功后才推进会话
-      combat.currentIndex = plan.turnIndex;
-      combat.round = plan.round;
-      for (const participant of combat.participants) {
-        participant.guarding = plan.guarding[participant.characterId] === true;
+      const randomBefore = this.random.snapshot();
+      try {
+        const plan = planCombatTurn(this.state, combat, input, this.random, this.lastRolls,
+          (skillId) => skillId ? this.state.world.skills.find((s) => s.id === skillId) : undefined);
+        const next = structuredClone(combat);
+        next.currentIndex = plan.turnIndex;
+        next.round = plan.round;
+        for (const p of next.participants) p.guarding = plan.guarding[p.characterId] === true;
+        if (plan.outcome) next.status = plan.outcome;
+        const result = await this.submitProposalsLocked({
+          actionId: `combat-${combat.id}-r${combat.round}-${combat.currentIndex}` as GameAction["id"],
+          turnId: `combat-r${combat.round}` as TurnId,
+          events: [...plan.events, this.combatCheckpoint(next)],
+        });
+        this.combat = next;
+        return result;
+      } catch (error) {
+        this.random = new SeedableRandom(randomBefore);
+        throw error;
       }
-      if (plan.outcome) combat.status = plan.outcome;
-      return result;
     });
   }
 
@@ -516,6 +538,20 @@ export class GameRuntime {
       );
     }
     const runtime = new GameRuntime(state);
+    // 从完整事件流恢复运行时会话，不依赖状态快照是否包含战斗字段。
+    for (const event of events) {
+      if (event.type === "COMBAT_SESSION_UPDATED") {
+        const session = event.payload.session as CombatState | undefined;
+        if (session && typeof session.id === "string" && Array.isArray(session.turnOrder) && Array.isArray(session.participants)) {
+          runtime.combat = structuredClone(session);
+          runtime.combat.worldId = worldId;
+          runtime.combat.timelineId = timelineId;
+          runtime.random = new SeedableRandom(Number(event.payload.randomState));
+        }
+      } else if (event.type === "COMBAT_ENDED" && runtime.combat && runtime.combat.id === event.payload.combatId) {
+        runtime.combat.status = event.payload.outcome as CombatState["status"];
+      }
+    }
     runtime.initialized = true;
     return runtime;
   }
@@ -565,6 +601,10 @@ export class GameRuntime {
       createdAt: Date.now(),
       rulesetVersion: this.state.rulesetVersion,
     };
+
+    if (this.combat?.status === "active") {
+      throw new ActionRejectedError("precondition_failed", "战斗进行中，请在战斗页面选择攻击、防御、物品或撤退");
+    }
 
     // 1-6 步：校验
     const validation = validateAction(action, this.state);
@@ -645,6 +685,9 @@ export class GameRuntime {
 
   private async submitProposalsLocked(input: SubmitProposalsInput): Promise<CommitResult> {
     const actionId = input.actionId;
+    if (this.combat?.status === "active" && !String(actionId).startsWith("combat-")) {
+      throw new ActionRejectedError("precondition_failed", "战斗进行中，不能在战斗页面外结算状态提议");
+    }
     const duplicate = await this.findDuplicate(actionId);
     if (duplicate) return duplicate;
     if (input.events.length === 0) {

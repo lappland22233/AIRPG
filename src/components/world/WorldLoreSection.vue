@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import WorldStorySection from './WorldStorySection.vue';
 import type { WorldDefinition } from "@/types";
 
 const model = defineModel<WorldDefinition>({ required: true });
@@ -48,5 +49,6 @@ const supernatural = bindList("supernaturalRules");
       <label class="label" for="lore-super">超自然规则</label>
       <textarea id="lore-super" :value="supernatural.get()" class="textarea" @input="supernatural.set(($event.target as HTMLTextAreaElement).value)"></textarea>
     </div>
+    <WorldStorySection v-model="model" />
   </div>
 </template>

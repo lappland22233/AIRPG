@@ -14,6 +14,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { AI_DIALOGUE_SCHEMA } from "../output-schema";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
 import { findPlayer } from "@/modules/engine/state-utils";
+import { PLAYER_AGENCY_RULES } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import {
   characterIdHint,
@@ -24,7 +25,7 @@ import {
   type PromptMessage,
 } from "./shared";
 
-export const DIALOGUE_PROMPT_VERSION = "dialogue-v1";
+export const DIALOGUE_PROMPT_VERSION = "dialogue-v2";
 
 /** 单回合最多几条台词（超过后由本地守卫截断） */
 export const MAX_DIALOGUE_LINES = 3;
@@ -54,6 +55,8 @@ export function dialogueSystemInstructions(): string {
     "你是在场 NPC 的扮演者，负责单人文字冒险里的角色对白。",
     "你只写角色此刻说出口的话；旁白由另一个通道负责，你不得复述或改写它。",
     "",
+    PLAYER_AGENCY_RULES,
+    "",
     DIALOGUE_DISCIPLINE,
     "",
     "【输出要求】",
@@ -82,7 +85,7 @@ export function buildVoiceCards(state: GameState, recentLines: Record<string, st
     const inParty = state.party.includes(npc.id);
     lines.push(
       `- ${npc.name}（id=${npc.id}）｜${npc.description || "无描述"}` +
-        `${npc.personality ? `｜个性：${npc.personality.slice(0, 120)}` : ""}` +
+        `${(npc.personality || state.world.npcs?.find(n => n.id === npc.id)?.personality) ? `｜个性：${(npc.personality || state.world.npcs?.find(n => n.id === npc.id)?.personality || "").slice(0, 120)}` : ""}` +
         `｜对玩家：${tier.label}（好感 ${favor}）${inParty ? "｜在队伍中" : ""}`,
     );
     const known = (npc.knowledge ?? []).slice(-3).map((k) => k.factId);
@@ -110,7 +113,7 @@ export function buildDialogueConstraintText(state: GameState, maxLines = MAX_DIA
     "【本轮约束】",
     `- lines 最多 ${maxLines} 条；每个角色最多 1 条；没人愿意开口时返回 {"lines":[]}。`,
     "- 只能使用声音卡里的 characterId；不得新增角色，不得让玩家说话。",
-    "- text ≤ 60 字，口语短句；不复述旁白、不解释设定、不写动作与心理。",
+    "- text ≤ 80 字；按需要说一两句，先答问题再表达态度，不凑满字数。不复述旁白，不写动作与心理。",
     "- emotion 用一个 1~4 字的标签（冷淡/催促/试探/敷衍/警惕…），可选。",
     "- favorDelta 只在本轮言行明显改变态度时给，幅度 ±1~5；没有变化就省略。",
     `- 可用角色：${characterIdHint(state)}`,

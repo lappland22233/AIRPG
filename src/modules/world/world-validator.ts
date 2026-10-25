@@ -76,6 +76,27 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
     warn("schemaVersion", `世界 schema 版本 ${world.schemaVersion} 与当前 ${WORLD_SCHEMA_VERSION} 不一致，导入时将尝试迁移`);
   }
 
+  // ---- 剧情骨架（可选，兼容旧世界） ----
+  if (world.story) {
+    const story = world.story;
+    for (const field of ["premise", "centralConflict"] as const) {
+      if (typeof story[field] !== "string" || story[field].length > 600) err(`story.${field}`, "剧情文本必须为 600 字以内的字符串");
+    }
+    if (story.divergencePolicy !== undefined && (typeof story.divergencePolicy !== "string" || story.divergencePolicy.length > 600)) err("story.divergencePolicy", "分支约定须为 600 字以内的文本");
+    if (!Array.isArray(story.canon) || story.canon.length > 12 || story.canon.some((fact) => typeof fact !== "string" || fact.length > 300)) err("story.canon", "固定事实最多 12 条，每条不超过 300 字");
+    if (!Array.isArray(story.milestones) || story.milestones.length > 8) err("story.milestones", "剧情节点最多 8 个");
+    else {
+      const ids = new Set<string>();
+      for (const beat of story.milestones) {
+        if (!beat || typeof beat !== "object") { err("story.milestones", "剧情节点必须为对象"); continue; }
+        if (typeof beat.id !== "string" || !/^[a-z0-9][a-z0-9_-]{2,63}$/.test(beat.id) || ids.has(beat.id)) err("story.milestones", "剧情节点 ID 非法或重复");
+        ids.add(beat.id);
+        if (typeof beat.title !== "string" || !beat.title.trim() || beat.title.length > 60 || typeof beat.situation !== "string" || !beat.situation.trim() || beat.situation.length > 600) err(`story.milestones.${beat.id}`, "节点须有标题（≤60 字）和局势（≤600 字）");
+        if (beat.questId && !world.quests.some((quest) => quest.id === beat.questId)) err(`story.milestones.${beat.id}.questId`, "关联任务不存在");
+      }
+    }
+  }
+
   // ---- 属性 ----
   const attrIds = collectIds(world.attributeDefinitions);
   if (attrIds.size !== world.attributeDefinitions.length) err("attributes", "属性 ID 重复");

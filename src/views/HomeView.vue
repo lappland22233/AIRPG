@@ -19,6 +19,7 @@ import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { BUILTIN_TEMPLATES } from "@/modules/world";
 import type { WorldDefinition, WorldStyle } from "@/types";
+import PageHeader from "@/components/common/PageHeader.vue";
 
 const store = useWorldStore();
 const { showError, showSuccess } = useToast();
@@ -142,12 +143,12 @@ async function confirmDelete(): Promise<void> {
 <template>
   <div class="home">
     <section class="hero panel">
-      <div class="hero-text">
-        <h1>开启一段属于你的冒险</h1>
-        <p>
-          自定义世界观、规则与角色，由确定性规则引擎守护事实，AI 演绎叙事，本地存档跨越数千回合。
-        </p>
-      </div>
+      <PageHeader
+        class="hero-text"
+        eyebrow="WORLDLOOM · INTERACTIVE WORLDS"
+        title="开启一段属于你的冒险"
+        description="自定义世界观、规则与角色，由确定性规则引擎守护事实，AI 演绎叙事，本地存档跨越数千回合。"
+      />
       <div class="hero-actions">
         <button class="btn btn-primary" @click="createBlank">
           <Plus :size="16" /> 自由创建世界

@@ -22,6 +22,18 @@ function memory(
 /** 事件类型 → 重要性 → 记忆类别的映射表（核心抽取规则） */
 const EXTRACTORS: Array<{ match: (e: GameEvent) => boolean; extract: Extractor }> = [
   {
+    match: (e) => e.type === "PLAYER_INTENT_DECLARED",
+    extract: (e) => [memory(e, {
+      category: "story",
+      subjectIds: [String(e.actorId ?? ""), ...e.targetIds].filter(Boolean),
+      content: `玩家曾尝试：${String(e.payload.intent)}（仅为玩家意图，不表示行动成功）`,
+      importance: 0.7,
+      importanceLevel: "A",
+      factKind: "certain",
+      tags: ["玩家意图", "未判定"],
+    })],
+  },
+  {
     // 角色死亡（S 级不可丢失）
     match: (e) => e.type === "CHARACTER_DIED",
     extract: (e) => [
@@ -136,7 +148,7 @@ const EXTRACTORS: Array<{ match: (e: GameEvent) => boolean; extract: Extractor }
   },
   {
     // 关键剧情（S/A 级事件本身）
-    match: (e) => e.importance === "S" || e.importance === "A",
+    match: (e) => (e.importance === "S" || e.importance === "A") && e.type !== "PLAYER_INTENT_DECLARED",
     extract: (e) => [
       memory(e, {
         category: "story",

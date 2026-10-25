@@ -16,7 +16,7 @@ const LENGTH_TOKENS: Record<NarrativeConfig["descriptionLength"], string> = {
 };
 
 const PACING_DIRECTIVES: Record<NarrativeConfig["pacing"], string> = {
-  slow: "放慢节奏：充分展开细节、氛围与内心活动",
+  slow: "放慢节奏：给动作与交谈留空间，只展开影响玩家判断的外部细节",
   balanced: "节奏均衡：叙事、对话与推进交替",
   fast: "加快节奏：压缩过渡，直接呈现关键变化",
 };
@@ -24,7 +24,7 @@ const PACING_DIRECTIVES: Record<NarrativeConfig["pacing"], string> = {
 const INTENSITY_DIRECTIVES: Record<NarrativeConfig["conflictIntensity"], string> = {
   low: "冲突温和：以日常摩擦与选择为主",
   medium: "冲突适中：张弛交替",
-  high: "冲突强烈：危机与对立频繁出现",
+  high: "冲突强烈：呈现已有对立的压力，不凭空制造袭击或强迫玩家站队",
 };
 
 /** 旁白通道风格指令 */
@@ -50,7 +50,7 @@ export function dialogueStyleDirectives(config: NarrativeConfig): string {
         ? "对白密集：可以有 2~3 人开口，但仍要一人一句。"
         : "对白适中：1~2 人开口即可。";
   const lines = [`【对白密度】${density}`];
-  if (config.npcProactivity >= 0.7) lines.push("NPC 主动：会主动搭话、试探、催促或干预。");
+  if (config.npcProactivity >= 0.7) lines.push("NPC 主动：可以搭话、试探、催促或提出条件；决定仍留给玩家。");
   else if (config.npcProactivity <= 0.3) lines.push("NPC 内敛：多数角色等待玩家先开口。");
   return lines.join("\n");
 }
@@ -63,7 +63,7 @@ export function styleDirectives(config: NarrativeConfig): string {
     PACING_DIRECTIVES[config.pacing] + "。",
     INTENSITY_DIRECTIVES[config.conflictIntensity] + "。",
   ];
-  if (config.npcProactivity >= 0.7) lines.push("NPC 主动：角色会主动搭话、提议、干预。");
+  if (config.npcProactivity >= 0.7) lines.push("NPC 主动：角色可以主动搭话、提议；不替玩家决定。");
   else if (config.npcProactivity <= 0.3) lines.push("NPC 内敛：多数角色等待玩家开口。");
   if (config.explorationFreedom >= 0.7) lines.push("鼓励自由探索：环境细节与可互动物丰富。");
   if (config.freshness >= 0.7) lines.push("追求新鲜表达：避免套路化句式与重复意象。");

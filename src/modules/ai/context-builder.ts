@@ -11,6 +11,7 @@ import type { GameAction, MemoryRecord, RetrievalResult } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import type { PromptMessage } from "./prompt-builder";
 import { PROMPT_VERSION } from "./prompt-builder";
+import { buildPlayerActionText } from "./story-direction";
 import { findPlayer } from "@/modules/engine/state-utils";
 
 export interface ContextBudgetReport {
@@ -86,7 +87,8 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   }
 
   // 状态与场景（降级步骤 1：删冗余环境描写 = 截断地点描述）
-  let stateScene = stateSceneText;
+  const actionAndConstraints = [buildPlayerActionText(action), input.constraintText?.trim()].filter(Boolean).join("\n\n");
+  let stateScene = `${stateSceneText}\n\n${actionAndConstraints}`;
   report.used.stateScene = estimateTokens(stateScene);
   if (report.used.stateScene > report.limits.stateScene) {
     const location = state.world.locations.find((l) => l.id === findPlayer(state)?.locationId);
@@ -145,7 +147,7 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   if (totalUsed > available) {
     report.overLimit = true;
     report.warnings.push(
-      `上下文仍超限（已用 ${totalUsed} > 可用 ${available}）。S 级事实与当前行动所需记忆已保留；请降低上下文预算或更换大窗口模型。`,
+      `上下文仍超限（已用 ${totalUsed} > 可用 ${available}）。S 级事实与当前行动所需记忆已保留；请精简世界与记忆内容或更换大窗口模型。`,
     );
   }
 
@@ -153,8 +155,7 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   const dynamicParts = [stateScene];
   if (recent) dynamicParts.push(recent);
   if (memoriesText) dynamicParts.push(`【检索到的历史记忆】\n${memoriesText}`);
-  dynamicParts.push(`【本轮玩家行动】${action.type} ${JSON.stringify(action.parameters)}`);
-  if (input.constraintText?.trim()) dynamicParts.push(input.constraintText.trim());
+
   messages.push({ role: "user", content: dynamicParts.join("\n\n") });
 
   return { messages, report, injectedMemories: injected };

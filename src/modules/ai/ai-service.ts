@@ -75,6 +75,7 @@ import { cleanDialogueLines, verifyDialogueLines } from "@/modules/narrative/dia
 import { buildDialogueFeedback, buildNarrationFeedback } from "@/modules/narrative/quality-feedback";
 import { NarrationStreamExtractor } from "@/modules/narrative/narration-stream";
 import { narrationLengthTarget } from "./prompts/shared";
+import { buildPlayerActionText } from "./story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import { findPlayer } from "@/modules/engine/state-utils";
 import type { PromptMessage } from "./prompts/shared";
@@ -220,7 +221,7 @@ export class AiService {
       action,
       fixedPrefixMessage: stablePrefix,
       stateSceneText,
-      recentText: "",
+      recentText: history.slice(-3).map(sample => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
       retrieval,
       constraintText: buildNarrationConstraintText(state, config),
       maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
@@ -244,6 +245,7 @@ export class AiService {
       directorDirective: direction.directive,
       promptAddendum: request.promptAddendum ?? "",
       actionType: action.type,
+      contextHash: fnv1a32Hex(JSON.stringify(baseContext.messages)),
     });
     const cachedMessages = contextCache.get(cacheKey);
     if (cachedMessages) baseContext.messages = cachedMessages;
@@ -429,7 +431,7 @@ export class AiService {
       return { lines: [], favorDelta: undefined, rejected: [], fallback: false };
     }
 
-    const actionLabel = `${action.type} ${JSON.stringify(action.parameters)}`;
+    const actionLabel = buildPlayerActionText(action);
     const prompt = buildDialoguePrompt(state, {
       narration: context.narration,
       recentLines: request.recentNpcLines ?? {},
@@ -455,6 +457,7 @@ export class AiService {
       memoryIndexVersion: memoryService.index.Version,
       promptVersion: DIALOGUE_PROMPT_VERSION,
       actionType: action.type,
+      contextHash: fnv1a32Hex(JSON.stringify(dialogueMessages)),
       narrationHash: fnv1a32Hex(context.narration),
       recentLinesHash: fnv1a32Hex(JSON.stringify(request.recentNpcLines ?? {})),
     });
@@ -614,7 +617,7 @@ export class AiService {
       stateSceneText: [buildStateSceneText(state), styleDirectives(state.world.narrativeConfig), direction.directive, request.promptAddendum]
         .filter((part): part is string => !!part && part.trim().length > 0)
         .join("\n\n"),
-      recentText: "",
+      recentText: history.slice(-3).map(sample => `【近期叙事】${sample.narration.slice(0, 450)}`).join("\n"),
       retrieval,
       constraintText: buildOutputConstraintText(state, config.maxOutputTokens),
       maxContextTokens: state.world.memoryConfig.contextBudget.maxContextTokens,
@@ -638,6 +641,7 @@ export class AiService {
       directorDirective: direction.directive,
       promptAddendum: request.promptAddendum ?? "",
       actionType: action.type,
+      contextHash: fnv1a32Hex(JSON.stringify(baseContext.messages)),
     });
     const cachedMessages = contextCache.get(cacheKey);
     if (cachedMessages) baseContext.messages = cachedMessages;

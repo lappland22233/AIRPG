@@ -21,6 +21,7 @@ import type {
   QuestStageDefinition,
   WorldDefinition,
   WorldLore,
+  WorldStory,
 } from "@/types";
 import { requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
@@ -32,7 +33,7 @@ import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
 
 /** 生成调用的日志标记（用量面板里可按 promptVersion 区分世界生成与叙事生成） */
-export const WORLD_GEN_PROMPT_VERSION = "world-gen-v1";
+export const WORLD_GEN_PROMPT_VERSION = "world-gen-v2";
 export const WORLD_GEN_TURN_ID = "world-gen";
 
 const LOCATION_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
@@ -124,6 +125,7 @@ function worldBrief(world: WorldDefinition): string {
     `科技水平：${lore.techLevel || "（未填写）"}`,
     `自然法则：${lore.naturalLaws.filter(Boolean).join("；") || "（未填写）"}`,
     `超自然规则：${lore.supernaturalRules.filter(Boolean).join("；") || "（未填写）"}`,
+    world.story ? `剧情骨架（维持局势与事实，不替玩家决定）：${JSON.stringify(world.story)}` : "",
   ];
   if (world.factions.length > 0) {
     lines.push(`阵营：${world.factions.map((f) => `${f.name}(${f.id})`).join("、")}`);
@@ -576,6 +578,7 @@ export interface GeneratedSkeleton {
     socialStructure: string;
     style: WorldDefinition["style"];
     lore: WorldLore;
+    story?: WorldStory;
   };
   dropped: string[];
   notes: string[];
@@ -608,10 +611,11 @@ export function buildWorldPrompt(brief: string): { system: string; user: string 
       `9. lore.naturalLaws：1-${MAX_LORE_ITEMS} 条自然法则（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字，例如资源匮乏、昼夜温差、疾病风险）；`,
       `10. lore.supernaturalRules：1-${MAX_LORE_ITEMS} 条超自然或类超自然规则（每条不超过 ${MAX_LORE_ITEM_LENGTH} 字；若设定里没有超自然力量，就写清「不存在什么」以及被误认为超自然的机制）。`,
       "",
+      "11. story：剧情骨架。premise 是开场处境；centralConflict 是核心冲突；canon 为 2-6 条不可随意改写的客观事实；milestones 为 2-5 个有序的局势节点（id/title/situation），只描述外界局势，不写玩家必定采取的行动；divergencePolicy 说明玩家拒绝、绕路或倒戈后按真实后果分支，不强行拉回。不要预定玩家台词、感情、选择或胜负。",
       "要求：忠于作者给的设定，不要替换题材、不要加入与设定矛盾的元素（作者说没有魔法就不要有魔法）；用中文输出。",
       "",
       "【输出格式】只输出：",
-      '{"name":"…","description":"…","era":"…","geography":"…","socialStructure":"…","style":"post_apocalyptic","lore":{"history":["…"],"techLevel":"…","naturalLaws":["…"],"supernaturalRules":["…"]}}',
+      '{"name":"…","description":"…","era":"…","geography":"…","socialStructure":"…","style":"post_apocalyptic","lore":{"history":["…"],"techLevel":"…","naturalLaws":["…"],"supernaturalRules":["…"]},"story":{"premise":"…","centralConflict":"…","canon":["…"],"milestones":[{"id":"beat-1","title":"…","situation":"…"}],"divergencePolicy":"尊重玩家的拒绝与改变，以行动后果调整局势"}}',
     ].join("\n"),
   };
 }
@@ -649,6 +653,9 @@ export function normalizeWorldSkeleton(raw: unknown, base: WorldDefinition): Gen
   const description = capText(item.description, MAX_WORLD_DESCRIPTION_LENGTH, "简介");
 
   const loreRaw = asRecord(item.lore);
+  const history = capList(loreRaw.history, "历史事件");
+  const naturalLaws = capList(loreRaw.naturalLaws, "自然法则");
+  const supernaturalRules = capList(loreRaw.supernaturalRules, "超自然规则");
   return {
     patch: {
       name: name || base.name,
@@ -658,11 +665,12 @@ export function normalizeWorldSkeleton(raw: unknown, base: WorldDefinition): Gen
       socialStructure: capText(item.socialStructure, MAX_SOCIAL_LENGTH, "社会结构") || base.socialStructure,
       style,
       lore: {
-        history: capList(loreRaw.history, "历史事件"),
-        naturalLaws: capList(loreRaw.naturalLaws, "自然法则"),
-        techLevel: capText(loreRaw.techLevel, MAX_TECH_LENGTH, "科技水平"),
-        supernaturalRules: capList(loreRaw.supernaturalRules, "超自然规则"),
+        history: history.length ? history : [...base.lore.history],
+        naturalLaws: naturalLaws.length ? naturalLaws : [...base.lore.naturalLaws],
+        techLevel: capText(loreRaw.techLevel, MAX_TECH_LENGTH, "科技水平") || base.lore.techLevel,
+        supernaturalRules: supernaturalRules.length ? supernaturalRules : [...base.lore.supernaturalRules],
       },
+      story: normalizeWorldStory(item.story, base, notes) ?? base.story,
     },
     dropped,
     notes,
@@ -883,6 +891,7 @@ export interface QuickWorldParams {
   npcCount?: number;
   questCount?: number;
   signal?: AbortSignal;
+  onProgress?: (stage: string) => void;
 }
 
 export interface QuickWorldResult {
@@ -916,6 +925,7 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
     usage.cachedWriteTokens = (usage.cachedWriteTokens ?? 0) + (part.cachedWriteTokens ?? 0);
   };
 
+  params.onProgress?.("梳理世界观与剧情骨架");
   // 1) 基本资料与世界观
   const skeleton = await generateWorldSkeleton({
     brief: params.brief,
@@ -934,6 +944,7 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
     updatedAt: Date.now(),
   };
 
+  params.onProgress?.("连接地点与旅行路线");
   // 2) 地点与路线
   const locations = await generateLocations({
     world: working,
@@ -951,6 +962,7 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
     connections: [...working.connections, ...locations.connections],
   };
 
+  params.onProgress?.("安置人物与初始关系");
   // 3) NPC 名册（必须落在已有地点上）
   const npcs = await generateNpcs({
     world: working,
@@ -964,6 +976,7 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
   steps.push(`③ NPC：采用 ${npcs.npcs.length} 个`);
   working = { ...working, npcs: [...(working.npcs ?? []), ...npcs.npcs] };
 
+  params.onProgress?.("编排任务并检查引用");
   // 4) 任务（目标必须引用真实地点/NPC/物品）
   const quests = await generateQuests({
     world: working,
@@ -978,4 +991,76 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
   working = { ...working, quests: [...working.quests, ...quests.quests] };
 
   return { world: working, steps, dropped, notes, usage };
+}
+
+/** AI 设定只形成候选稿：限制规模、拒绝重复节点、只接受真实任务引用。 */
+export function normalizeWorldStory(raw: unknown, world: WorldDefinition, notes: string[] = []): WorldStory | undefined {
+  const item = asRecord(raw);
+  const premise = text(item.premise).slice(0, 600);
+  const centralConflict = text(item.centralConflict).slice(0, 600);
+  if (!premise && !centralConflict) return undefined;
+  const ids = new Set<string>();
+  const quests = new Set(world.quests.map((quest) => quest.id));
+  const milestones: WorldStory["milestones"] = [];
+  for (const rawBeat of asArray(item.milestones).slice(0, 8)) {
+    const beat = asRecord(rawBeat);
+    const id = text(beat.id) || `beat-${milestones.length + 1}`;
+    if (!LOCATION_ID_RE.test(id) || ids.has(id) || !text(beat.title) || !text(beat.situation)) {
+      notes.push("已忽略缺少标题、局势或 ID 重复的剧情节点");
+      continue;
+    }
+    ids.add(id);
+    const questId = text(beat.questId);
+    if (questId && !quests.has(questId)) notes.push(`剧情节点「${text(beat.title)}」的任务引用不存在，已忽略引用`);
+    milestones.push({ id, title: text(beat.title).slice(0, 60), situation: text(beat.situation).slice(0, 600), ...(quests.has(questId) ? { questId } : {}) });
+  }
+  return {
+    premise,
+    centralConflict,
+    canon: [...new Set(asArray(item.canon).map(text).filter(Boolean))].slice(0, 12).map((entry) => entry.slice(0, 300)),
+    milestones,
+    divergencePolicy: text(item.divergencePolicy).slice(0, 600) || "玩家可以拒绝、绕路、倒戈；依据已发生的行动推进后果，不强行回归预设路线。",
+  };
+}
+
+/** 补全仅填空白，保留作者已有事实；返回新对象，等待作者审阅。 */
+export function mergeWorldCompletion(base: WorldDefinition, generated: GeneratedSkeleton): WorldDefinition {
+  const patch = generated.patch;
+  const existingStory = base.story;
+  const generatedStory = patch.story;
+  const story = existingStory ? {
+    ...existingStory,
+    premise: existingStory.premise.trim() ? existingStory.premise : generatedStory?.premise ?? "",
+    centralConflict: existingStory.centralConflict.trim() ? existingStory.centralConflict : generatedStory?.centralConflict ?? "",
+    canon: existingStory.canon.length ? [...existingStory.canon] : [...(generatedStory?.canon ?? [])],
+    milestones: existingStory.milestones.length ? existingStory.milestones.map((beat) => ({ ...beat })) : (generatedStory?.milestones ?? []).map((beat) => ({ ...beat })),
+    divergencePolicy: existingStory.divergencePolicy?.trim() ? existingStory.divergencePolicy : generatedStory?.divergencePolicy,
+  } : generatedStory;
+  return {
+    ...base,
+    name: base.name.trim() && base.name !== "未命名世界" ? base.name : patch.name,
+    description: base.description.trim() ? base.description : patch.description,
+    era: base.era.trim() ? base.era : patch.era,
+    geography: base.geography.trim() ? base.geography : patch.geography,
+    socialStructure: base.socialStructure.trim() ? base.socialStructure : patch.socialStructure,
+    lore: {
+      history: base.lore.history.length ? [...base.lore.history] : [...patch.lore.history],
+      naturalLaws: base.lore.naturalLaws.length ? [...base.lore.naturalLaws] : [...patch.lore.naturalLaws],
+      techLevel: base.lore.techLevel.trim() ? base.lore.techLevel : patch.lore.techLevel,
+      supernaturalRules: base.lore.supernaturalRules.length ? [...base.lore.supernaturalRules] : [...patch.lore.supernaturalRules],
+    },
+    story,
+  };
+}
+
+export async function completeWorldLore(options: {
+  world: WorldDefinition;
+  brief?: string;
+  config: AiConfig;
+  signal?: AbortSignal;
+}): Promise<{ world: WorldDefinition; notes: string[]; dropped: string[] }> {
+  const prompt = buildWorldPrompt(`请补全下面世界的空白设定与剧情骨架。已有设定属于作者确认的事实，不能推翻或替换。\n${worldBrief(options.world)}\n作者补充：${options.brief?.trim() || "保持原有题材与风格"}`);
+  const { payload } = await callGenerationModel(options.config, prompt, options.world.id, "补全世界观与剧情骨架", options.signal);
+  const result = normalizeWorldSkeleton(payload, options.world);
+  return { world: mergeWorldCompletion(options.world, result), notes: result.notes, dropped: result.dropped };
 }

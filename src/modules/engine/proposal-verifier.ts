@@ -56,6 +56,7 @@ const MAX_SKILL_MULTIPLIER = 2;
  * （这些事件的载荷含内联定义快照/索引，落地等价于让 AI 直接写权威状态）
  */
 const SYSTEM_ONLY_EVENT_TYPES = new Set([
+  "PLAYER_INTENT_DECLARED",
   "WEEKLY_QUESTS_ROLLED",
   "WEEKLY_QUEST_ASSIGNED",
   "WEEKLY_QUEST_EXPIRED",

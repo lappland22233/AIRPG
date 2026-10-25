@@ -11,6 +11,7 @@
 import type { AiConfig, GameAction } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_NARRATION_SCHEMA } from "../output-schema";
+import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import {
   buildStateSceneText,
@@ -22,7 +23,7 @@ import {
   type PromptMessage,
 } from "./shared";
 
-export const NARRATION_PROMPT_VERSION = "narration-v1";
+export const NARRATION_PROMPT_VERSION = "narration-v2";
 
 /** 旁白通道稳定系统提示词 */
 export function narrationSystemInstructions(): string {
@@ -34,6 +35,8 @@ export function narrationSystemInstructions(): string {
     "1. 你只能叙述与提议，不能改变游戏事实。属性、物品、任务、时间、关系、生死等状态由规则引擎权威管理。",
     "2. 你通过 proposedEvents 提议状态变化，但提议不等于发生——必须经规则引擎校验结算后才会生效。",
     "3. 不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。",
+    "",
+    PLAYER_AGENCY_RULES,
     "",
     NARRATION_DISCIPLINE,
     "",
@@ -88,10 +91,9 @@ export function buildNarrationPrompt(
   config: AiConfig,
   options: { recentOpenings?: string[] } = {},
 ): BuiltPrompt {
-  void action;
   const messages: PromptMessage[] = [
     buildNarrationStablePrefixMessage(state),
-    { role: "user", content: buildNarrationStateText(state, options.recentOpenings ?? []) },
+    { role: "user", content: `${buildNarrationStateText(state, options.recentOpenings ?? [])}\n\n${buildPlayerActionText(action)}` },
     { role: "user", content: buildNarrationConstraintText(state, config) },
   ];
   return {

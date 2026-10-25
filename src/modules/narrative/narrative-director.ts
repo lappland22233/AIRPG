@@ -6,6 +6,7 @@
 import type { NarrativeSample } from "./repetition-detector";
 import type { GameState } from "@/modules/engine/game-state";
 import { findPlayer } from "@/modules/engine/state-utils";
+import { currentMainQuest } from "@/modules/ai/story-direction";
 
 export type NarrativeMode =
   | "dialogue"      // 对话驱动
@@ -63,7 +64,8 @@ export function computeNarrativeState(
   const player = findPlayer(state);
   const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.locationId === player?.locationId && c.alive);
   const activeQuests = [...state.quests.values()].filter((q) => q.status === "active");
-  const inCombat = action.type === "attack" || action.type === "flee_combat";
+  const mainQuest = currentMainQuest(state);
+  const inCombat = ["attack", "defend", "flee_combat", "use_combat_item"].includes(action.type);
 
   let sceneType = "calm";
   if (inCombat) sceneType = "combat";
@@ -76,7 +78,7 @@ export function computeNarrativeState(
 
   return {
     sceneType,
-    mainConflict: activeQuests[0]?.title ?? null,
+    mainConflict: state.world.story?.centralConflict || mainQuest?.title || null,
     characterGoals: activeQuests.map((q) => q.title),
     recentEvents,
     emotionalIntensity,
@@ -109,17 +111,19 @@ export function decideDirection(
 
   switch (action.type) {
     case "attack":
+    case "defend":
+    case "use_combat_item":
     case "flee_combat":
       mode = "combat";
       reason = "战斗行动";
       break;
     case "talk":
-      mode = narrativeState.emotionalIntensity > 0.6 ? "emotion" : "dialogue";
-      reason = npcMode(narrativeState, recentModes);
+      mode = "dialogue";
+      reason = "交谈行动：优先回应玩家说的话，不因反模板而回避回答";
       break;
     case "move":
-      mode = recentModes.filter((m) => m === "exploration").length >= 2 ? "atmosphere" : "exploration";
-      reason = "移动行动；连续探索后转为氛围呈现";
+      mode = "exploration";
+      reason = "移动行动：交代抵达与可互动事物，不机械切换氛围模板";
       break;
     case "investigate":
       mode = "investigation";
@@ -127,7 +131,11 @@ export function decideDirection(
       break;
     case "rest":
       mode = "consequence";
-      reason = "休息行动：适合反思与后果呈现";
+      reason = "休息行动：交代恢复与外部变化，不替玩家反思或决定";
+      break;
+    case "attempt":
+      mode = "action";
+      reason = "自由行动：先回应原始意图，尝试不等于成功";
       break;
     case "accept_quest":
       mode = "planning";
@@ -144,13 +152,6 @@ export function decideDirection(
   return { mode, directive, reason: `${reason}（模式：${MODE_LABELS[mode]}）` };
 }
 
-function npcMode(narrativeState: NarrativeState, recentModes: NarrativeMode[]): string {
-  if (recentModes.filter((m) => m === "dialogue").length >= 2) {
-    return "交谈行动；近期对话密集，改用动作与微表情呈现";
-  }
-  return "交谈行动";
-}
-
 function buildDirective(mode: NarrativeMode, state: NarrativeState, lastThree: NarrativeMode[], lastSample?: NarrativeSample): string {
   const parts: string[] = [`【叙事模式】${MODE_LABELS[mode]}`];
   if (state.mainConflict) parts.push(`【当前冲突】${state.mainConflict}`);
@@ -159,11 +160,11 @@ function buildDirective(mode: NarrativeMode, state: NarrativeState, lastThree: N
   }
   // 反模板指令
   if (lastThree.length >= 2 && lastThree.every((m) => m === mode)) {
-    parts.push("【反模板】连续使用相同叙事结构：改变信息呈现方式（如以动作/物体/对话代替直接描写），不得重复相同开场句式。");
+    parts.push("【反模板】连续使用相同叙事结构：围绕这次行动换具体信息与措辞，不改变行动目的或强制切换剧情模式，不得重复相同开场句式。");
   }
   if (lastSample && lastSample.narration.length > 0) {
     parts.push("【反模板】不得以上一轮相同的句式、感官描写或结构开头。");
   }
-  parts.push("【要求】有新信息或状态变化时才推进剧情；没有时不强行制造转折。");
+  parts.push("【要求】先回应玩家行动。有新信息或状态变化时才推进剧情；没有时不强行制造转折。当前冲突只是背景，不强行打断玩家选择。");
   return parts.join("\n");
 }

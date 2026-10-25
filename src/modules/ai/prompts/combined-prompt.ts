@@ -10,11 +10,13 @@
 import type { AiConfig, GameAction } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_STORY_RESPONSE_SCHEMA } from "../output-schema";
+import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import {
   buildStateSceneText,
   narrationLengthTarget,
   NARRATION_DISCIPLINE,
+  DIALOGUE_DISCIPLINE,
   referenceRules,
   schemaSection,
   worldRulesSection,
@@ -23,7 +25,7 @@ import {
 } from "./shared";
 
 /** 单次模式版本：任何稳定前缀变化都必须递增（缓存失效依据） */
-export const COMBINED_PROMPT_VERSION = "combined-v3";
+export const COMBINED_PROMPT_VERSION = "combined-v4";
 
 /** 向后兼容别名（旧代码/测试按 PROMPT_VERSION 引用） */
 export const PROMPT_VERSION = COMBINED_PROMPT_VERSION;
@@ -38,12 +40,16 @@ function systemInstructions(): string {
     "2. 你通过 proposedEvents 提议状态变化，但提议不等于发生——必须经规则引擎校验结算后才会生效。",
     "3. 不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。",
     "",
+    PLAYER_AGENCY_RULES,
+    "",
     NARRATION_DISCIPLINE,
     "",
     "【对白规则】",
     "1. narration 只写外部现象与行动结果，不写引号台词、不写「他说……」；人物开口统一放进 dialogue。",
-    "2. dialogue 里每条台词必须有目的、有潜台词；不复述 narration，不解释设定，不写动作与心理。",
+    "2. dialogue 先回应玩家实际问的话；用角色熟悉的词，可以直接回答，不复述 narration，不写动作与心理。",
     "3. 每人最多一条；可以只有一个人开口，也可以没人开口。",
+    "",
+    DIALOGUE_DISCIPLINE,
     "",
     "【好感度规则】",
     "- 根据玩家本轮的言行，在 favorDelta 里给出相关 NPC 对玩家好感度的变化。",
@@ -78,10 +84,9 @@ export function buildCombinedOutputConstraintText(state: GameState, maxOutputTok
 
 /** 组装三段式 Prompt（不含记忆检索；记忆注入见 context-builder） */
 export function buildCombinedPrompt(state: GameState, action: GameAction, config: AiConfig): BuiltPrompt {
-  void action;
   const messages: PromptMessage[] = [
     buildCombinedStablePrefixMessage(state),
-    { role: "user", content: buildStateSceneText(state) },
+    { role: "user", content: `${buildStateSceneText(state)}\n\n${buildPlayerActionText(action)}` },
     { role: "user", content: buildCombinedOutputConstraintText(state, config.maxOutputTokens) },
   ];
   return {

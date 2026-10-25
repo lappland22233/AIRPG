@@ -12,6 +12,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
 import { findPlayer } from "@/modules/engine/state-utils";
+import { buildStoryBaseline, buildStoryProgress } from "../story-direction";
 
 export interface PromptMessage {
   role: "system" | "user" | "assistant";
@@ -61,6 +62,8 @@ export function worldRulesSection(state: GameState): string {
     `- 伤害: ${rules.formulas.damage}`,
     `- 暴击: ${(rules.formulas.critChance * 100).toFixed(0)}% / ×${rules.formulas.critMultiplier}`,
     `- 经验: ${rules.formulas.expRequired}，等级上限 ${rules.formulas.levelCap}`,
+    "",
+    buildStoryBaseline(state),
     "",
     `【叙事配置】语言 ${world.narrativeConfig.language}；长度 ${narrationLengthTarget(state)} 字；节奏 ${world.narrativeConfig.pacing}；冲突强度 ${world.narrativeConfig.conflictIntensity}`,
   ];
@@ -117,7 +120,7 @@ export function promptLocationList(state: GameState): LocationDefinition[] {
   if (current) {
     for (const conn of state.world.connections) {
       if (conn.fromId === current) reachable.add(conn.toId);
-      if (conn.toId === current) reachable.add(conn.fromId);
+      if (conn.bidirectional && conn.toId === current) reachable.add(conn.fromId);
     }
   }
   const dynamicIds = new Set(state.dynamicLocations.map((l) => l.id));
@@ -133,11 +136,11 @@ export function promptLocationList(state: GameState): LocationDefinition[] {
 export function buildStateSceneText(state: GameState): string {
   const player = findPlayer(state);
   const location = state.world.locations.find((l) => l.id === player?.locationId);
-  const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.locationId === player?.locationId);
+  const npcsHere = [...state.characters.values()].filter((c) => c.kind === "npc" && c.alive && c.locationId === player?.locationId);
   const activeQuests = [...state.quests.values()].filter((q) => q.status === "active");
   const availableQuests = [...state.quests.values()].filter((q) => q.status === "available");
 
-  const lines: string[] = [];
+  const lines: string[] = [buildStoryProgress(state)];
   if (player) {
     lines.push(`【玩家】${player.name} Lv.${player.level} HP ${player.hp}/${player.maxHp} MP ${player.mp}/${player.maxMp} 体力 ${player.stamina}/${player.maxStamina}`);
     const attrs = Object.entries(player.finalAttributes)
@@ -227,8 +230,8 @@ export const NARRATION_DISCIPLINE = [
   "【写法】",
   "1. 每段至少一个具体信息：谁做了什么、结果是什么、环境哪一处具体细节变了（门轴声、铁锈味、灯闪了一下）。",
   "2. 镜头贴着动作走：先动作、后结果；多用名词与动词，少用形容词与比喻。",
-  "3. 句长必须有变化：连续三句不得字数相近，连续两句不得用同一种开头。",
-  "4. 开头不得用天气、光线、时间或氛围（除非它直接改变了行动）；每轮开头必须与最近三轮不同。",
+  "3. 句子跟着场面自然伸缩。别为了换句式而倒装、堆比喻或故意切碎句子；已经清楚的事可以一句带过。",
+  "4. 先回应玩家刚做的事。天气、光线和时间只在影响行动时写；不机械轮换开场，也不强制每轮出现感官细节。",
   "5. 只写玩家看得见/听得见/摸得着的外部现象；不替玩家或 NPC 规定内心（不写「你感到一阵寒意」，改写「风从门缝里灌进来」）。",
   "6. 不解释设定、不总结主题、不评价人物、不替读者下结论；允许留白。",
   "7. 没有推进时，用一句话点明卡在哪里（缺什么、谁在等、时间在流逝），不要用氛围凑字数。",
@@ -247,15 +250,17 @@ export const DIALOGUE_DISCIPLINE = [
   "1. 只能让【声音卡】里的角色开口；不能让玩家说话，不能新增角色。",
   "2. 每人最多一条，总数不超过上限；可以只有一个人开口，也可以没人开口（返回空数组）。",
   "3. 每句都要有目的：试探、拒绝、交换、催促、隐瞒、转移话题、讨价还价。不要为了填满场面而说话。",
-  "4. 有潜台词：不要直说情绪与动机（不说「我很担心你」「我生气了」），用回避、反问、半句话、答非所问表达。",
-  "5. 口语化：短句、断句、口气词可以有，但同一角色不得连续两轮用同一句口头禅。",
-  "6. 只回应本轮已经发生的事；不得复述旁白，不得解释设定，不得预言未发生的事。",
+  "4. 先回答玩家实际问的话；能直说就直说，需要隐瞒才回避。情绪可以直说，不要求每句都有潜台词或反问。",
+  "5. 用这个身份平时会说的话：允许省略、停顿、半句话、简单答应或拒绝；口气词少量自然出现，不把所有人写成谜语人或同一位客服。",
+  "6. 回应玩家意图和本轮事实；玩家问及背景时，可以按角色的已知信息解释。传闻和猜测要讲明，不把作者剧本或模型推测当成已知真相。",
   "7. 不写动作、神态与心理，不写「他说：」「她低声道：」，不要引号，不要括号。",
   "",
   "【禁止】",
   "- 每个 NPC 都说一句、每句都礼貌完整、每句都总结道理。",
   "- 把旁白里的比喻或形容词再说一遍。",
   "- 所有角色同一种腔调；必须体现声音卡里的身份、个性与对你的态度。",
+  "【口语示例·理解语感，不要照抄】",
+  "问价格时可直接报数再说条件；被拒绝可以只说一句行吧；熟人问安可以直接接话。别每次都先夸玩家、重复问题、讲道理，再在末尾反问。",
 ].join("\n");
 
 /** 本轮输出约束里共用的「引用与即兴」规则 */

@@ -86,12 +86,16 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         parts.push(`你前往${locationName(state, String(p.toLocationId))}。`);
         sceneTitle = locationName(state, String(p.toLocationId));
         break;
+      case "PLAYER_INTENT_DECLARED":
+        parts.push(`你尝试：${String(p.intent)}。这次尝试已记录，结果尚未判定。`);
+        break;
       case "CHARACTER_TALKED": {
         const npcId = String(p.characterId);
         const speaker = nameOf(state, npcId);
         const topic = String(p.topic ?? "").trim();
+        const message = String(p.message ?? "").trim();
         dialogue.push({ characterId: npcId, text: localLineFor(state, npcId, topic, event.seq) });
-        parts.push(`你与${speaker}交谈。`);
+        parts.push(message ? `你对${speaker}说：“${message}”` : `你与${speaker}交谈。`);
         break;
       }
       case "RELATION_CHANGED": {

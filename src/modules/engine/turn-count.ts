@@ -15,7 +15,7 @@
 import type { GameEvent } from "@/types";
 
 /** 系统伪行动前缀：AI 提议落地批与玩家确认单条 */
-const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm)-/;
+const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm|combat)-/;
 
 /** 系统伪行动产生的事件类型（spawn_character / start_combat） */
 const PSEUDO_ACTION_EVENT_TYPES = new Set(["CHARACTER_SPAWNED", "COMBAT_STARTED"]);

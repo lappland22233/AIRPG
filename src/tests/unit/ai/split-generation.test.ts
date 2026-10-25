@@ -205,6 +205,30 @@ describe("双通道生成（默认 split）", () => {
     expect(result.response.dialogue?.[0].text).toBe("你把话说清楚，我可以考虑。");
   });
 
+  it("把本地检测到的叙述冲突保存在旁白请求诊断中", async () => {
+    const { world, state, player } = makeState(true);
+    const itemId = world.items[0].id;
+    queueResponses([
+      { lines: [] },
+      {
+        narration: NARRATION,
+        proposedEvents: [{ type: "ITEM_CONSUMED", actorId: player.id, targetIds: [], payload: { itemId, quantity: 1 }, reason: "叙述声称使用药剂", importance: 0.5 }],
+      },
+    ]);
+
+    const result = await aiService.generate({
+      state,
+      action: actionOf(player.id),
+      config: baseConfig(),
+      retryPolicy: { maxRetries: 0, acceptThreshold: 0 },
+    });
+
+    expect(result.conflicts.conflicts.some((conflict) => conflict.kind === "item_not_owned")).toBe(true);
+    expect(result.log.diagnostics?.narrativeConflicts).toContainEqual(expect.objectContaining({
+      turnId: "turn-split", kind: "item_not_owned", action: "reject",
+    }));
+  });
+
   it("场景无存活 NPC：跳过对白调用，只产生一条旁白日志", async () => {
     const { state, player } = makeState(false);
     const fetchMock = queueResponses([{ narration: NARRATION, proposedEvents: [] }]);

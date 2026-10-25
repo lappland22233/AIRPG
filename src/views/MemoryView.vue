@@ -15,6 +15,8 @@ import type { AiConfig, MemoryRecord, RetrievalHit } from "@/types";
 import type { RequestLog } from "@/types/ai";
 import { formatDateTime } from "@/utils/format";
 
+type NarrativeConflictDiagnostic = NonNullable<NonNullable<RequestLog["diagnostics"]>["narrativeConflicts"]>[number];
+
 const worldStore = useWorldStore();
 const { showError, showSuccess } = useToast();
 const keywordInput = ref("");
@@ -31,6 +33,7 @@ const activeWorldId = ref("");
 const activeTimelineId = ref("");
 const activeConfig = ref<AiConfig | null>(null);
 const parseFailureReports = ref<RequestLog[]>([]);
+const narrativeConflictReports = ref<RequestLog[]>([]);
 const managing = ref(false);
 const selectedMemoryId = ref<string | null>(null);
 const indexSize = computed(() => memoryService.index.size);
@@ -39,6 +42,14 @@ const sortedMemories = computed(() => [...allMemories.value].sort((a, b) => b.cr
 const selectedMemory = computed(() => allMemories.value.find((memory) => memory.id === selectedMemoryId.value) ?? null);
 
 const importanceLabels: Record<string, string> = { S: "S 不可丢失", A: "A 长期", B: "B 按需", C: "C 可压缩" };
+
+function conflictIdOf(report: RequestLog, conflict: NarrativeConflictDiagnostic, index: number): string {
+  return conflict.id ?? `${report.id}:${index}`;
+}
+
+function reflectionFor(report: RequestLog, conflictId: string) {
+  return report.diagnostics?.narrativeConflictReflections?.find((item) => item.conflictId === conflictId);
+}
 
 onMounted(async () => {
   await worldStore.loadWorlds();
@@ -90,6 +101,10 @@ async function refreshParseFailureReports(): Promise<void> {
     .filter((log) => log.worldId === activeWorldId.value && log.channel === "memory" && log.diagnostics)
     .filter((log) => /解析失败|校验失败|结构校验失败|字段校验/u.test(log.diagnostics?.localParse ?? ""))
     .sort((a, b) => b.createdAt - a.createdAt);
+  narrativeConflictReports.value = logs
+    .filter((log) => log.worldId === activeWorldId.value && log.timelineId === activeTimelineId.value && log.channel === "memory")
+    .filter((log) => (log.diagnostics?.narrativeConflicts?.length ?? 0) > 0)
+    .sort((a, b) => b.createdAt - a.createdAt);
 }
 
 async function runIntegrity(): Promise<void> {
@@ -130,7 +145,7 @@ async function runAiManagement(): Promise<void> {
       integrityChecked.value = true;
     }
     const unresolved = result.disputedWithoutEvidence;
-    showSuccess(`AI 整理完成：更新 ${result.updated} 条，修复来源 ${result.repairedReferences} 处，恢复 ${result.restoredSuperseded} 条；${unresolved ? `${unresolved} 条缺少证据，已标为存疑` : `跳过 ${result.skipped} 条无法安全更新的记忆`}`);
+    showSuccess(`AI 整理完成：更新 ${result.updated} 条，修复来源 ${result.repairedReferences} 处，恢复 ${result.restoredSuperseded} 条；纳入叙述冲突反思 ${result.narrativeConflictsReviewed} 条；${unresolved ? `${unresolved} 条缺少证据，已标为存疑` : `跳过 ${result.skipped} 条无法安全更新的记忆`}`);
   } catch (error) {
     await refreshParseFailureReports();
     showError((error as Error).message);
@@ -264,6 +279,22 @@ async function runAiManagement(): Promise<void> {
         <p v-if="report.errorMessageSanitized" class="hint">请求错误：{{ report.errorMessageSanitized }}</p>
         <details v-if="report.diagnostics?.responseText" class="parse-trace"><summary>模型原始响应</summary><pre>{{ report.diagnostics.responseText }}</pre></details>
         <details v-if="report.diagnostics?.prompt.length" class="parse-trace"><summary>触发该结果的实际提示词</summary><pre v-for="(message, index) in report.diagnostics.prompt" :key="index"><strong>{{ message.role }}</strong>{{ message.content }}</pre></details>
+      </article>
+    </section>
+
+    <section v-if="narrativeConflictReports.length" class="conflict-reflections panel" aria-labelledby="conflict-reflections-title">
+      <header><div><h2 id="conflict-reflections-title"><ShieldCheck :size="16" /> AI 记忆反思：叙述冲突</h2><p class="hint">把叙述与当时权威状态不一致的本地检查结果交给 AI 对照记忆；冲突文本只作诊断，不会成为世界事实。</p></div><span class="count-badge">{{ narrativeConflictReports.length }} 次整理</span></header>
+      <article v-for="report in narrativeConflictReports" :key="report.id" class="conflict-reflection-row">
+        <div class="parse-report-head"><strong>{{ report.modelName }}</strong><span>{{ formatDateTime(report.createdAt) }} · {{ report.diagnostics?.narrativeConflicts?.length ?? 0 }} 项冲突</span></div>
+        <ul>
+          <li v-for="(conflict, index) in report.diagnostics?.narrativeConflicts ?? []" :key="conflictIdOf(report, conflict, index)">
+            <strong>{{ conflict.kind }}</strong> · {{ conflict.detail }}
+            <p v-if="reflectionFor(report, conflictIdOf(report, conflict, index))" class="conflict-assessment">
+              AI 反思：{{ reflectionFor(report, conflictIdOf(report, conflict, index))?.assessment }}
+            </p>
+            <span v-else class="hint">本次整理没有返回对应反思。</span>
+          </li>
+        </ul>
       </article>
     </section>
   </div>
@@ -418,6 +449,12 @@ async function runAiManagement(): Promise<void> {
 }
 
 .integrity > .hint { font-size: var(--text-xs); }
+.conflict-reflections { padding: var(--space-4); }
+.conflict-reflections > header { display: flex; justify-content: space-between; gap: var(--space-3); align-items: start; }
+.conflict-reflections h2 { display: flex; align-items: center; gap: 7px; margin: 0 0 4px; font-size: var(--text-lg); }
+.conflict-reflection-row { border-top: 1px solid var(--border); margin-top: var(--space-3); padding-top: var(--space-3); }
+.conflict-reflection-row ul { display: grid; gap: var(--space-2); padding-left: 1.25rem; }
+.conflict-assessment { margin: 4px 0 0; color: var(--text-muted); font-size: var(--text-sm); }
 .parse-report { padding: var(--space-5); }.parse-report > header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }.parse-report h2 { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-lg); }.parse-report header p { margin: 4px 0 var(--space-3); font-size: var(--text-xs); }.parse-report-row { display: grid; gap: 6px; padding: var(--space-3) 0; border-top: 1px solid var(--border-subtle); }.parse-report-head { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-muted); font-size: 10px; }.parse-report-head strong { color: var(--danger); }.parse-cause { margin: 0; color: var(--text-primary); font-size: var(--text-sm); white-space: pre-wrap; overflow-wrap: anywhere; }.parse-report-row > .hint { margin: 0; font-size: var(--text-xs); }.parse-trace { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); overflow: hidden; }.parse-trace summary { padding: 7px 9px; background: var(--bg-inset); color: var(--text-secondary); font-size: 10px; cursor: pointer; }.parse-trace pre { max-height: 260px; overflow: auto; margin: 0; padding: 9px; border-top: 1px solid var(--border-subtle); color: var(--text-secondary); white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.5 var(--font-mono); }
 @media (max-width: 760px) { .page-header { grid-template-columns: 1fr; }.memory-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }.memory-row { grid-template-columns: 28px minmax(0,1fr); }.memory-row > .chip { grid-column: 2; justify-self: start; }.detail-grid { grid-template-columns: 1fr; }.detail-wide { grid-column: 1; } }
 </style>

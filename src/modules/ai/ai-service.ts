@@ -391,7 +391,7 @@ export class AiService {
           targetLength,
           history: history.map((sample) => sample.narration),
         }).issues;
-        diagnostics.localParse = `JSON 与旁白 Schema 通过；本地事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；叙事检查提示 ${narrationIssues.length} 项。${validated.rejected.length ? ` 拒绝原因：${validated.rejected.map((item) => item.reason).join("；")}` : ""}`;
+        diagnostics.localParse = `JSON 与旁白 Schema 通过；本地事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；叙述冲突 ${conflicts.conflicts.length} 项；叙事检查提示 ${narrationIssues.length} 项。${validated.rejected.length ? ` 拒绝原因：${validated.rejected.map((item) => item.reason).join("；")}` : ""}`;
         const currentSample: NarrativeSample = {
           turnId: action.turnId,
           narration: response.narration,
@@ -437,6 +437,12 @@ export class AiService {
     const responseForValidation: AIStoryResponse = { ...narrationResponse, proposedEvents: combinedProposals };
     const validated = validateProposals(responseForValidation, state);
     const conflicts = checkConflicts(responseForValidation, state);
+    diagnostics.narrativeConflicts = conflicts.conflicts.map((conflict) => ({
+      turnId: action.turnId,
+      kind: conflict.kind,
+      detail: conflict.detail,
+      action: conflict.action,
+    }));
 
     const merged: AIStoryResponse = {
       ...responseForValidation,
@@ -982,6 +988,12 @@ export class AiService {
     );
 
     const finalResponse = applyDegrade(finalAttempt.result.response, degrade);
+    diagnostics.narrativeConflicts = finalAttempt.result.conflicts.conflicts.map((conflict) => ({
+      turnId: action.turnId,
+      kind: conflict.kind,
+      detail: conflict.detail,
+      action: conflict.action,
+    }));
     request.onDialogueReady?.({
       lines: finalResponse.dialogue ?? [],
       suggestedChoices: finalResponse.suggestedChoices ?? [],

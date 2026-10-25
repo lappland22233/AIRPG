@@ -190,6 +190,21 @@ export interface RequestDiagnostics {
   responseText: string;
   localParse: string;
   truncated?: boolean;
+  /** 本地叙事一致性检查发现的问题；这些是模型输出的诊断，不是权威世界事实。 */
+  narrativeConflicts?: Array<{
+    id?: string;
+    turnId?: TurnId;
+    createdAt?: number;
+    kind: string;
+    detail: string;
+    action: "reject" | "revise";
+  }>;
+  /** 记忆整理 AI 将叙事冲突与当前批次记忆对照后的只读反思记录。 */
+  narrativeConflictReflections?: Array<{
+    conflictId: string;
+    relatedMemoryIds: string[];
+    assessment: string;
+  }>;
 }
 
 /** 供应商适配器接口 */

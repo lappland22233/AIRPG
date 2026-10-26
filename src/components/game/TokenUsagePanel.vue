@@ -92,6 +92,8 @@ const statusLabel: Record<string, string> = {
           <div class="metric"><span>调用 / 成功</span><strong>{{ usage.requests }} <small>/ {{ usage.success }}</small></strong><em>失败 {{ usage.failed }} · 取消 {{ usage.aborted }}</em></div>
           <div class="metric"><span>输入 / 输出</span><strong>{{ usage.promptTokens.toLocaleString() }} <small>/ {{ usage.completionTokens.toLocaleString() }}</small></strong><em>合计 {{ totalTokens.toLocaleString() }} token</em></div>
           <div class="metric"><span>缓存读取 / 写入</span><strong>{{ usage.providerReportsCache ? usage.cachedReadTokens.toLocaleString() : "未知" }} <small>/ {{ usage.providerReportsCache ? usage.cachedWriteTokens.toLocaleString() : "未知" }}</small></strong><em>读取率 {{ percent(usage.cacheHitRate) }} · 写入率 {{ percent(usage.cacheWriteRate) }}</em></div>
+          <div class="metric"><span>本次页面查询 / 提示词缓存</span><strong>{{ percent(usage.localQueryCacheHitRate) }} <small>/ {{ percent(usage.localPrefixCacheHitRate) }}</small></strong><em>供应商缓存统计覆盖 {{ percent(usage.cacheReportingCoverage) }} · 用量覆盖 {{ percent(usage.usageReportingCoverage) }}</em></div>
+          <div v-if="usage.agentTurns.length" class="metric"><span>Agent 回合 / 平均请求数</span><strong>{{ usage.agentTurns.length }} <small>/ {{ (usage.agentTurns.reduce((sum, turn) => sum + turn.requests, 0) / usage.agentTurns.length).toFixed(1) }}</small></strong><em>平均回合耗时 {{ duration(usage.agentTurns.reduce((sum, turn) => sum + turn.elapsedMs, 0) / usage.agentTurns.length) }}</em></div>
           <div class="metric"><span>平均响应速度</span><strong>{{ tokensPerSecond(usage.averageTokensPerSecond) }}</strong><em>仅统计有供应商 token 数的流式响应</em></div>
           <div class="metric"><span>平均首 token / 总耗时</span><strong>{{ duration(usage.averageTimeToFirstTokenMs) }}</strong><em>平均总耗时 {{ duration(usage.averageDurationMs) }}</em></div>
         </div>
@@ -102,7 +104,7 @@ const statusLabel: Record<string, string> = {
             <li v-for="row in visibleCalls" :key="row.id">
               <button class="call-row" :class="{ selected: selectedCallId === row.id }" @click="selectCall(row.id)">
                 <span class="call-status" :class="row.status">{{ statusLabel[row.status] ?? row.status }}</span>
-                <span class="call-main"><strong>{{ row.modelName }}</strong><small>{{ row.timelineId === "world-gen" ? "世界生成" : `分支 ${row.timelineId.slice(0, 8)}` }} · {{ formatDateTime(row.at) }}</small><small v-if="row.errorMessageSanitized || row.errorType" class="call-error">{{ row.errorType }}<template v-if="row.errorMessageSanitized"> · {{ row.errorMessageSanitized }}</template></small></span>
+                <span class="call-main"><strong>{{ row.modelName }}</strong><small v-if="row.agentRunId">Agent 第 {{ row.agentStep }} 次请求 · {{ row.agentProtocol }}</small><small>{{ row.timelineId === "world-gen" ? "世界生成" : `分支 ${row.timelineId.slice(0, 8)}` }} · {{ formatDateTime(row.at) }}</small><small v-if="row.errorMessageSanitized || row.errorType" class="call-error">{{ row.errorType }}<template v-if="row.errorMessageSanitized"> · {{ row.errorMessageSanitized }}</template></small></span>
                 <span class="call-result"><strong>{{ ((row.usage.promptTokens ?? 0) + (row.usage.completionTokens ?? 0)).toLocaleString() }} tokens</strong><small>{{ duration(row.durationMs) }}<template v-if="row.tokensPerSecond !== undefined"> · {{ tokensPerSecond(row.tokensPerSecond) }}</template></small></span>
               </button>
             </li>

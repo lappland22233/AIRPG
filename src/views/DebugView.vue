@@ -7,6 +7,7 @@ import { useToast } from "@/app/composables/useToast";
 import { loadTimelineEvents, loadSnapshots, recentRequestLogs } from "@/modules/save/save-query";
 import { estimateStorageUsage } from "@/modules/save/maintenance-service";
 import { memoryService } from "@/modules/memory/memory-service";
+import { agentQueryCache, agentPrefixCache } from "@/modules/ai/agent-cache";
 import { contextCache, providerCacheTracker } from "@/modules/ai/cache-manager";
 import { pluginManager } from "@/modules/plugin/plugin-manager";
 import { formulaRegistry } from "@/modules/engine/formula/formula-registry";
@@ -232,7 +233,12 @@ function percent(value: number | null): string {
 
     <section v-else-if="tab === 'cache'" class="panel">
       <h2>缓存</h2>
-      <h3>本地上下文缓存</h3>
+      <h3>Agent 本地缓存（本次页面）</h3>
+      <ul class="kv">
+        <li><span>查询缓存条目 / 命中率</span><strong>{{ agentQueryCache.stats().size }} / {{ percent(agentQueryCache.stats().hitRate) }}</strong></li>
+        <li><span>稳定提示词条目 / 命中率</span><strong>{{ agentPrefixCache.stats().size }} / {{ percent(agentPrefixCache.stats().hitRate) }}</strong></li>
+      </ul>
+      <h3>旧接口兼容缓存</h3>
       <ul class="kv">
         <li><span>条目</span><strong>{{ cacheStats().size }}</strong></li>
         <li><span>命中</span><strong>{{ cacheStats().hits }}</strong></li>

@@ -12,7 +12,7 @@ export class SseParser {
   private buffer = "";
 
   feed(chunk: string): SseEvent[] {
-    this.buffer += chunk;
+    this.buffer = (this.buffer + chunk).replace(/\r\n/g, "\n");
     const events: SseEvent[] = [];
     let separatorIndex: number;
     while ((separatorIndex = this.buffer.indexOf("\n\n")) !== -1) {
@@ -48,33 +48,25 @@ export class SseParser {
 }
 
 /** 从 SSE data 载荷提取增量文本（OpenAI 格式：choices[0].delta.content） */
-export function extractDeltaFromChunk(data: string): { delta: string; done: boolean; usage?: unknown } {
+export function extractDeltaFromChunk(data: string): {
+  delta: string; done: boolean; usage?: unknown;
+  toolCalls?: import("@/types/ai").AdapterStreamChunk["toolCalls"]; finishReason?: string;
+} {
   if (data.trim() === "[DONE]") return { delta: "", done: true };
   try {
-    const json = JSON.parse(data) as {
-      choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
-      usage?: unknown;
-    };
+    const json = JSON.parse(data);
     const choice = json.choices?.[0];
-    const delta = choice?.delta?.content ?? "";
-    const done = choice?.finish_reason != null;
-    return { delta, done, usage: json.usage };
-  } catch {
-    // 非 JSON 数据行（注释/keep-alive）：忽略
-    return { delta: "", done: false };
-  }
+    return { delta: choice?.delta?.content ?? "", done: false,
+      toolCalls: choice?.delta?.tool_calls, finishReason: choice?.finish_reason ?? undefined, usage: json.usage };
+  } catch { return { delta: "", done: false }; }
 }
 
-/** 从完整非流式响应提取内容与用量 */
-export function extractFromCompletion(json: unknown): { content: string; usage?: unknown } {
-  const body = json as {
-    choices?: Array<{ message?: { content?: string } }>;
-    usage?: unknown;
-  };
-  return {
-    content: body.choices?.[0]?.message?.content ?? "",
-    usage: body.usage,
-  };
+export function extractFromCompletion(json: unknown): {
+  content: string; usage?: unknown; toolCalls?: import("@/types/ai").ToolCall[]; finishReason?: string;
+} {
+  const body = json as { choices?: Array<{ message?: { content?: string; tool_calls?: import("@/types/ai").ToolCall[] }; finish_reason?: string }>; usage?: unknown };
+  return { content: body.choices?.[0]?.message?.content ?? "", usage: body.usage,
+    toolCalls: body.choices?.[0]?.message?.tool_calls, finishReason: body.choices?.[0]?.finish_reason };
 }
 
 /** 归一化供应商用量字段（缺失 = 未知，不得虚构） */

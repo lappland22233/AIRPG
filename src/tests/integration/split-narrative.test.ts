@@ -1,3 +1,4 @@
+import { channelOf } from "@/tests/helpers/agent-test-utils";
 /**
  * 双通道叙事在游戏 Store 的接线（集成）：
  * 1. 默认 split：旁白与对白分别来自两次调用，favorDelta 由对白通道落地；
@@ -68,15 +69,10 @@ function stubChannelResponses(responses: Partial<Record<"dialogue" | "interactio
   vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
       const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
-      const channel = system.includes("负责为玩家附近的 NPC")
-        ? "npcAgency"
-        : system.includes("镜头叙述者")
-          ? "narration"
-          : system.includes("交谈行动规划 agent")
-            ? "interaction"
-            : "dialogue";
-      const payloads = responses[channel] ?? [{ foo: "unexpected request" }];
-      const payload = payloads[Math.min(indexes[channel], payloads.length - 1)];
+      const detected = channelOf(body.messages);
+      const channel = (detected === "validation" ? "narration" : detected) as keyof typeof indexes;
+      const payloads = responses[channel] ?? (channel === "interaction" ? [{ proposedEvents: [] }] : [{ foo: "unexpected request" }]);
+      const payload = detected === "validation" ? { findings: [] } : payloads[Math.min(indexes[channel], payloads.length - 1)];
       indexes[channel] += 1;
       return new Response(
         JSON.stringify({
@@ -226,7 +222,7 @@ describe("双通道叙事（Store 接线）", () => {
     expect(persistedEvents.some((event) => event.type === "CHARACTER_TALKED" && event.actorId === npc.id)).toBe(true);
     expect(game.entries.at(-1)?.eventTypes).toContain("CHARACTER_TALKED");
     const pendingQuest = pendingProposals.find((proposal) =>
-      proposal.batchActionId.startsWith("npc-agency-") && proposal.event.type === "QUEST_COMPLETED",
+      proposal.batchActionId.startsWith("ai-prop-") && proposal.event.type === "QUEST_COMPLETED",
     );
     expect(pendingQuest).toBeDefined();
     expect(game.proposals.some((proposal) => proposal.id === pendingQuest?.id)).toBe(true);

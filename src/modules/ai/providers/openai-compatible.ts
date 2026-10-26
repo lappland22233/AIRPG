@@ -54,10 +54,22 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     if (request.topP !== undefined) body.top_p = request.topP;
     if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
     if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens;
+    if (request.tools?.length) { body.tools = request.tools; body.tool_choice = request.toolChoice ?? "auto"; }
+    if (request.stream) body.stream_options = { include_usage: true };
     if (request.jsonMode) body.response_format = { type: "json_object" };
     // 供应商缓存参数透传（如 prompt_cache_key 等）
     if (request.cacheParams) Object.assign(body, request.cacheParams);
     if (request.extraParams) Object.assign(body, request.extraParams);
+    // Protocol-owned fields cannot be replaced by arbitrary provider extras.
+    body.model = request.model;
+    body.messages = request.messages;
+    body.stream = request.stream;
+    if (request.maxTokens !== undefined) {
+      if (body.max_completion_tokens !== undefined) { body.max_completion_tokens = request.maxTokens; delete body.max_tokens; }
+      else body.max_tokens = request.maxTokens;
+    }
+    if (request.tools?.length) { body.tools = request.tools; body.tool_choice = request.toolChoice ?? "auto"; }
+    else { delete body.tools; delete body.tool_choice; }
     return body;
   }
 
@@ -81,8 +93,8 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         signal: controller.signal,
       });
       if (!response.ok) {
-        const type = classifyHttpStatus(response.status);
         const text = await response.text().catch(() => "");
+        const type = response.status === 400 && /tool|function[_ -]?call/i.test(text) ? "unsupported_param" : classifyHttpStatus(response.status);
         throw new AiServiceError(
           type,
           `HTTP ${response.status}: ${sanitizeErrorMessage(text || response.statusText, this.config.apiKey)}`,
@@ -91,9 +103,9 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         );
       }
       const json = (await response.json()) as unknown;
-      const { content, usage } = extractFromCompletion(json);
-      if (!content) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
-      return { content, usage: normalizeUsage(usage), raw: json };
+      const { content, usage, toolCalls, finishReason } = extractFromCompletion(json);
+      if (!content && !toolCalls?.length) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
+      return { content, toolCalls, finishReason, usage: normalizeUsage(usage), raw: json };
     } catch (error) {
       throw toAiError(error, this.config.apiKey);
     } finally {
@@ -122,8 +134,8 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         signal: controller.signal,
       });
       if (!response.ok) {
-        const type = classifyHttpStatus(response.status);
         const text = await response.text().catch(() => "");
+        const type = response.status === 400 && /tool|function[_ -]?call/i.test(text) ? "unsupported_param" : classifyHttpStatus(response.status);
         throw new AiServiceError(
           type,
           `HTTP ${response.status}: ${sanitizeErrorMessage(text || response.statusText, this.config.apiKey)}`,
@@ -145,15 +157,15 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         const chunk = decoder.decode(value, { stream: true });
         for (const event of parser.feed(chunk)) {
           const parsed = extractDeltaFromChunk(event.data);
-          if (parsed.usage) usage = normalizeUsage(parsed.usage);
-          if (parsed.delta) yield { delta: parsed.delta, done: false };
+          if (parsed.usage) { usage = normalizeUsage(parsed.usage); yield { delta: "", done: false, usage }; }
+          if (parsed.delta || parsed.toolCalls || parsed.finishReason) yield { delta: parsed.delta, toolCalls: parsed.toolCalls, finishReason: parsed.finishReason, done: false };
           if (parsed.done) done = true;
         }
       }
       for (const event of parser.flush()) {
         const parsed = extractDeltaFromChunk(event.data);
-        if (parsed.usage) usage = normalizeUsage(parsed.usage);
-        if (parsed.delta) yield { delta: parsed.delta, done: false };
+        if (parsed.usage) { usage = normalizeUsage(parsed.usage); yield { delta: "", done: false, usage }; }
+        if (parsed.delta || parsed.toolCalls || parsed.finishReason) yield { delta: parsed.delta, toolCalls: parsed.toolCalls, finishReason: parsed.finishReason, done: false };
       }
       yield { delta: "", done: true, usage };
     } catch (error) {

@@ -1,3 +1,5 @@
+import type { AgentBudget } from "@/modules/ai/agent-runtime";
+import { estimateTokens } from "@/modules/ai/context-builder";
 import type { AiConfig, ContextCorrectionIssue, CorrectionScope, MemoryPromptCorrection, TurnId } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
@@ -89,12 +91,18 @@ async function reflectAndSave(input: {
   config: AiConfig;
   issues: RuntimeFailureIssue[];
   state?: GameState;
+  budget?: AgentBudget;
+  signal?: AbortSignal;
 }): Promise<boolean> {
   const messages = reflectionMessages(input);
   const startedAt = Date.now();
   let responseText = "";
   let localParse = "等待错误反思";
+  let requested = false;
+  let step: number | undefined;
   try {
+    step = input.budget?.claim("memory", estimateTokens(JSON.stringify(messages)), 800, input.signal);
+    requested = true;
     const response = await managedChat(createAdapter(input.config), {
       model: input.config.modelName,
       messages,
@@ -108,10 +116,11 @@ async function reflectAndSave(input: {
       cacheParams: cacheParamsFor(input.config.cacheConfig),
       apiKey: resolveApiKey(input.config),
       baseUrl: input.config.apiBaseUrl,
-      timeoutMs: input.config.requestTimeoutMs,
+      timeoutMs: input.budget ? Math.max(1, Math.min(input.config.requestTimeoutMs, input.budget.limits.maxDurationMs - (Date.now() - input.budget.startedAt))) : input.config.requestTimeoutMs,
       customHeaders: input.config.customHeaders,
-    }, undefined, { maxRetries: 1 });
+    }, input.signal, { maxRetries: input.budget ? 0 : 1 });
     responseText = response.content;
+    input.budget?.account(response.usage, estimateTokens(JSON.stringify(messages)) + 800);
     const parsed = JSON.parse(extractJsonPayload(response.content)) as { instruction?: unknown };
     const instruction = typeof parsed.instruction === "string" ? parsed.instruction.trim().slice(0, 500) : "";
     localParse = instruction ? "反思 JSON 通过；提示词修正规则已校验。" : "反思完成；未生成可复用的提示词修正规则。";
@@ -142,6 +151,7 @@ async function reflectAndSave(input: {
       modelName: input.config.modelName,
       promptVersion: ERROR_REFLECTION_PROMPT_VERSION,
       channel: "memory",
+      agentRunId: input.budget?.id, agentStep: step, agentElapsedMs: input.budget ? Date.now() - input.budget.startedAt : undefined,
       usage: response.usage ?? {},
       durationMs: Date.now() - startedAt,
       status: "success",
@@ -150,6 +160,7 @@ async function reflectAndSave(input: {
     });
     return true;
   } catch (error) {
+    if (!requested) return false;
     const aiError = toAiError(error, resolveApiKey(input.config) || undefined);
     if (localParse === "等待错误反思") localParse = `反思失败：${aiError.type} · ${aiError.message}`;
     await writeRequestLog({
@@ -160,6 +171,7 @@ async function reflectAndSave(input: {
       modelName: input.config.modelName,
       promptVersion: ERROR_REFLECTION_PROMPT_VERSION,
       channel: "memory",
+      agentRunId: input.budget?.id, agentStep: step, agentElapsedMs: input.budget ? Date.now() - input.budget.startedAt : undefined,
       usage: {},
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
@@ -181,6 +193,8 @@ export async function handleRuntimeFailures(input: {
   config?: AiConfig | null;
   issues: RuntimeFailureIssue[];
   state?: GameState;
+  budget?: AgentBudget;
+  signal?: AbortSignal;
 }): Promise<void> {
   const seen = new Set<string>();
   const issues = input.issues.filter((issue) => {

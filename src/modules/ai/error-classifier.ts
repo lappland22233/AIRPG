@@ -22,6 +22,7 @@ const ERROR_MESSAGES: Record<AiErrorType, string> = {
   schema_violation: "输出结构不符合约定 Schema。请重试或更换模型。",
   unsupported_param: "服务商不支持请求中的某个参数。请调整模型能力配置。",
   context_overflow: "上下文超出模型窗口。请降低上下文预算或更换模型。",
+  agent_budget: "本回合 Agent 预算已耗尽，未完成的提议不会提交",
   unknown: "发生未知错误。请查看诊断信息。",
 };
 

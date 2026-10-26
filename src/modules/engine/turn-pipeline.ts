@@ -85,6 +85,8 @@ export interface SubmitProposalsInput {
   turnId: TurnId;
   /** 已过分级的 auto/conditional，或玩家确认后的 confirm 单条 */
   events: ProposedEvent[];
+  expectedSeq?: number;
+  preparedId?: string;
 }
 
 /** 批次主要 actor：出现最多的 actorId（提案可能跨角色），全空则退回 ""（与系统伪行动同语义） */
@@ -142,6 +144,24 @@ function describeCommitError(error: unknown): Error {
 }
 
 export class GameRuntime {
+  private preparedProposals = new Map<string, { baseSeq: number; rulesetVersion: number; actionId: ActionId; turnId: TurnId; events: ProposedEvent[]; resolved: ResolvedDraft }>();
+
+  /** Prepare once; commit the exact same materialized events and reducer state. No writes. */
+  prepareProposals(input: SubmitProposalsInput): { id: string; baseSeq: number; state: GameState; events: GameEvent[] } {
+    if (input.expectedSeq !== undefined && input.expectedSeq !== this.state.lastEventSeq) throw new ActionRejectedError("precondition_failed", "世界状态已变化，草稿已过期");
+    const action: GameAction = { id: input.actionId, turnId: input.turnId, type: "ai_proposal_batch",
+      actorId: mainActorOf(input.events), targetIds: [], parameters: {}, source: "ai_proposal", createdAt: Date.now(), rulesetVersion: this.state.rulesetVersion };
+    const events = deepClone(input.events);
+    this.assertEventSchemas(events, "proposed");
+    const resolved = this.resolveDraft(action, events, { strictDerive: true, tolerantReduction: false });
+    const id = uuid();
+    this.preparedProposals.set(id, { baseSeq: this.state.lastEventSeq, rulesetVersion: this.state.rulesetVersion, actionId: input.actionId, turnId: input.turnId, events, resolved });
+    if (this.preparedProposals.size > 8) this.preparedProposals.delete(this.preparedProposals.keys().next().value!);
+    return { id, baseSeq: this.state.lastEventSeq, state: cloneGameState(resolved.draft), events: deepClone(resolved.gameEvents) };
+  }
+
+  discardPreparedProposals(id: string): void { this.preparedProposals.delete(id); }
+
   private state: GameState;
   private readonly eventStore: EventStore;
   private readonly transaction: TransactionEngine;
@@ -690,6 +710,7 @@ export class GameRuntime {
     }
     const duplicate = await this.findDuplicate(actionId);
     if (duplicate) return duplicate;
+    if (input.expectedSeq !== undefined && input.expectedSeq !== this.state.lastEventSeq) throw new ActionRejectedError("precondition_failed", "世界状态已变化，草稿已过期");
     if (input.events.length === 0) {
       throw new ActionRejectedError("invalid_parameters", "AI 提议批次为空，无可落地事件");
     }
@@ -709,7 +730,14 @@ export class GameRuntime {
     let resolved: ResolvedDraft;
     try {
       this.assertEventSchemas(input.events, "proposed");
-      resolved = this.resolveDraft(action, input.events, { strictDerive: true, tolerantReduction: true });
+      if (input.preparedId) {
+        const prepared = this.preparedProposals.get(input.preparedId);
+        if (!prepared || prepared.baseSeq !== this.state.lastEventSeq || prepared.rulesetVersion !== this.state.rulesetVersion || prepared.actionId !== input.actionId || prepared.turnId !== input.turnId || JSON.stringify(prepared.events) !== JSON.stringify(input.events)) {
+          throw new ActionRejectedError("precondition_failed", "预演草稿不存在、已过期或与提交内容不一致");
+        }
+        resolved = prepared.resolved;
+        this.preparedProposals.delete(input.preparedId);
+      } else resolved = this.resolveDraft(action, input.events, { strictDerive: true, tolerantReduction: true });
     } catch (error) {
       // 整批丢弃：草稿销毁（未 swapState、未 commit），内存权威状态与事件日志均不变
       if (error instanceof ActionRejectedError) throw error;
@@ -804,11 +832,14 @@ export class GameRuntime {
     // 归约（P2-6）：AI 提议路径逐条归约——单条归约失败只剔除该条，不连坐同批合法事件；
     // 玩家路径仍整批归约（行动由引擎自己生成，失败的整批拒绝更安全）
     const accepted: ProposedEvent[] = [];
+    const appliedEvents: GameEvent[] = [];
     const droppedProposals: Array<{ type: string; reason: string }> = [];
     if (opts.tolerantReduction) {
       for (const event of proposed) {
         try {
-          applyEvents(draft, [this.toGameEvent(event, action, occurredAt)]);
+          const gameEvent = this.toGameEvent(event, action, occurredAt, this.state.lastEventSeq + appliedEvents.length + 1);
+          applyEvents(draft, [gameEvent]);
+          appliedEvents.push(gameEvent);
           accepted.push(event);
         } catch (error) {
           droppedProposals.push({ type: event.type, reason: (error as Error).message });
@@ -821,7 +852,9 @@ export class GameRuntime {
         );
       }
     } else {
-      applyEvents(draft, proposed.map((e) => this.toGameEvent(e, action, occurredAt)));
+      const initialEvents = proposed.map((e, index) => this.toGameEvent(e, action, occurredAt, this.state.lastEventSeq + index + 1));
+      applyEvents(draft, initialEvents);
+      appliedEvents.push(...initialEvents);
       accepted.push(...proposed);
     }
 
@@ -843,9 +876,10 @@ export class GameRuntime {
         );
         break;
       }
-      const derivedEvents = derived.map((e) => this.toGameEvent(e, action, occurredAt));
+      const derivedEvents = derived.map((e, index) => this.toGameEvent(e, action, occurredAt, this.state.lastEventSeq + appliedEvents.length + index + 1));
       this.assertEventSchemas(derived, "derived");
       applyEvents(draft, derivedEvents);
+      appliedEvents.push(...derivedEvents);
       allProposed.push(...derived);
       derived = this.deriveAll(draft, derived, ctx);
       iterations += 1;
@@ -853,7 +887,7 @@ export class GameRuntime {
 
     // 分配 seq 并构造最终事件
     const baseSeq = draft.lastEventSeq;
-    const gameEvents = allProposed.map((e, index) => this.toGameEvent(e, action, occurredAt, baseSeq + index + 1));
+    const gameEvents = appliedEvents;
     draft.lastEventSeq = baseSeq + allProposed.length;
     return { draft, gameEvents, combatOutcome: ctx.combatOutcome, droppedProposals };
   }

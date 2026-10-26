@@ -30,8 +30,9 @@ import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
 import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
+import { AgentBudget } from "@/modules/ai/agent-runtime";
 import { aiService } from "@/modules/ai/ai-service";
-import { decideNpcActions } from "@/modules/ai/npc-agency";
+
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
 import { errorMessage, toAiError } from "@/modules/ai/error-classifier";
 import { resolveApiKey } from "@/modules/ai/secure-config";
@@ -98,7 +99,7 @@ export const useGameStore = defineStore("game", () => {
   const summaryTasks = new Set<string>();
   const memoryMaintenanceInFlight = new Set<string>();
 
-  async function correctRuntimeFailures(turnId: string | undefined, issues: RuntimeFailureIssue[]): Promise<void> {
+  async function correctRuntimeFailures(turnId: string | undefined, issues: RuntimeFailureIssue[], budget?: AgentBudget, signal?: AbortSignal): Promise<void> {
     if (!worldId.value || !timelineId.value || issues.length === 0) return;
     try {
       const currentWorld = await worldsRepository.get(worldId.value);
@@ -107,7 +108,8 @@ export const useGameStore = defineStore("game", () => {
         timelineId: timelineId.value,
         turnId: turnId as TurnId | undefined,
         mode: currentWorld?.memoryConfig.errorCorrectionMode ?? "reflection",
-        config: aiConfig,
+        config: signal?.aborted ? null : aiConfig,
+        budget, signal,
         issues,
         state: runtime?.getState(),
       });
@@ -589,165 +591,37 @@ export const useGameStore = defineStore("game", () => {
    * - restricted：拒绝（仅记原因）。
    * 失败隔离：落地失败只丢 AI 提议批次（整批丢弃），玩家回合与叙事绝不回滚。
    */
-  async function landProposals(turnId: TurnId, validated: ValidatedProposal, failures: RuntimeFailureIssue[]): Promise<void> {
-    if (!runtime || !worldId.value || !timelineId.value) return;
-    const toast = useToast();
-
-    // 1) auto/conditional：复核后自动进管道
-    const landable = validated.decisions.filter((d) => d.decision.allowed).map((d) => d.event);
-    if (landable.length > 0) {
-      const check = verifyProposalEvents(landable, runtime.getState());
-      for (const r of check.rejected) {
-        console.warn(`[worldloom] AI 提议被复核剔除（${r.event.type}）：${r.reason}`);
-        failures.push({ scope: "game", channel: "event-validation", summary: r.reason });
-      }
-      // P2-6：复核剔除不再只写 console——显式提示玩家「哪些提议没落地、为什么」
-      if (check.rejected.length > 0) {
-        toast.show(
-          `AI 有 ${check.rejected.length} 条提议未通过规则复核，已剔除：${check.rejected[0].event.type}（${check.rejected[0].reason}）`,
-          "warning",
-        );
-      }
-      const reachable = await filterUnreachableKnowledge(check.accepted);
-      for (const dropped of reachable.dropped) {
-        console.warn(`[worldloom] AI 提议被知识可达性检查剔除：${dropped}`);
-        failures.push({ scope: "game", channel: "knowledge-validation", summary: dropped });
-      }
-      if (reachable.dropped.length > 0) {
-        toast.show(`AI 有 ${reachable.dropped.length} 条知识注入缺少可靠来源，已剔除`, "warning");
-      }
-      if (reachable.accepted.length > 0) {
-        try {
-          const result = await runtime.submitProposals({
-            // 幂等键与内容无关（P2-5：同一回合以首次落地为准，重试不重复落地）
-            actionId: `ai-prop-${turnId}` as GameAction["id"],
-            turnId,
-            events: reachable.accepted,
-          });
-          if (!result.duplicate) applySnapshot();
-          // P2-6：归约阶段被逐条剔除的提议也要让玩家看到（不再只写 console 后静默）
-          const droppedReduction =
-            (result.stateDiff.droppedProposals as Array<{ type: string; reason: string }> | undefined) ?? [];
-          if (droppedReduction.length > 0) {
-            failures.push(...droppedReduction.map((item) => ({ scope: "game" as const, channel: "event-validation", summary: item.reason })));
-            toast.show(
-              `AI 有 ${droppedReduction.length} 条提议在规则归约阶段失败，已逐条剔除：${droppedReduction[0].type}（${droppedReduction[0].reason}）`,
-              "warning",
-            );
-          }
-        } catch (e) {
-          // schema / 归约抛错 → 整批丢弃（草稿销毁、内存状态与事件日志不变），保留本地叙事
-          console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
-          toast.show("AI 提议落地失败，已忽略", "warning");
-          failures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
-        }
-      }
-    }
-
-    // 2) confirm：入库存 pending 卡片（幂等键 = 提议内容哈希，重试叙事后重建同一张卡）
+  async function landProposals(turnId: TurnId, validated: ValidatedProposal, failures: RuntimeFailureIssue[], prepared: { preparedId?: string; expectedSeq?: number } = {}): Promise<GameEvent[]> {
+    if (!runtime || !worldId.value || !timelineId.value) throw new Error("游戏运行时已切换，草稿已取消");
+    let committed: GameEvent[] = [];
+    const landable = validated.decisions.filter(d => d.decision.allowed).map(d => d.event);
+    if (landable.length) {
+      const checked = prepared.preparedId ? { accepted: landable, rejected: [] } : verifyProposalEvents(landable, runtime.getState());
+      const reachable = await filterUnreachableKnowledge(checked.accepted);
+      if (checked.rejected.length || reachable.dropped.length) throw new Error("事件引用或知识来源失效，整批草稿已取消");
+      const result = await runtime.submitProposals({ actionId: `ai-prop-${turnId}`, turnId, events: reachable.accepted, ...prepared });
+      committed = result.events;
+      if (!result.duplicate) applySnapshot();
+    } else if (prepared.expectedSeq !== undefined && runtime.getState().lastEventSeq !== prepared.expectedSeq) throw new Error("世界状态已变化，草稿已过期");
     const records: AiProposalRecord[] = [];
-    const aiBatchActionId = `ai-prop-${turnId}` as GameAction["id"];
-    for (const d of validated.decisions) {
-      if (d.decision.tier !== "confirm") continue;
-      const index = d.index ?? validated.decisions.indexOf(d);
-      records.push({
-        id: await buildProposalId(turnId, index, d.event),
-        worldId: worldId.value,
-        timelineId: timelineId.value,
-        turnId,
-        batchActionId: aiBatchActionId,
-        index,
-        event: d.event,
-        tier: "confirm",
-        confirmPrompt: d.decision.confirmPrompt ?? `AI 提议了重大事件：${d.event.type}（${d.event.reason}）`,
-        status: "pending",
-        createdAt: Date.now(),
-      });
+    const batchActionId = `ai-prop-${turnId}`;
+    for (const item of validated.decisions) {
+      if (item.decision.tier !== "confirm") continue;
+      const index = item.index ?? validated.decisions.indexOf(item);
+      records.push({ id: await buildProposalId(turnId, index, item.event), worldId: worldId.value,
+        timelineId: timelineId.value, turnId, batchActionId, index, event: item.event, tier: "confirm",
+        confirmPrompt: item.decision.confirmPrompt ?? `AI 提议：${item.event.type}（${item.event.reason}）`, status: "pending", createdAt: Date.now() });
     }
-    // 3) restricted 与校验拒绝：仅记原因（不入库、不落地）
-    for (const d of validated.decisions) {
-      if (d.decision.tier === "restricted") {
-        console.warn(`[worldloom] AI 提议被拒（restricted）：${d.event.type}——${d.decision.reason}`);
-        failures.push({ scope: "game", channel: "event-validation", summary: d.decision.reason });
-      }
-    }
-    for (const r of validated.rejected) {
-      console.warn(`[worldloom] AI 提议未通过输出校验（${r.event.type}）：${r.reason}`);
-    }
-
-    // 只替换本通道的 pending 卡片；NPC 自主行动使用同一 turnId 的独立批次，不能互相清理。
-    const existingPending = (await aiProposalsRepository.byTurn(turnId as TurnId))
-      .filter((proposal) => proposal.status === "pending" && proposal.batchActionId === aiBatchActionId);
-    if (existingPending.length > 0) await aiProposalsRepository.deleteMany(existingPending.map((proposal) => proposal.id));
-    if (records.length > 0) {
-      await aiProposalsRepository.putMany(records);
+    const previous = (await aiProposalsRepository.byTurn(turnId)).filter(p => p.status === "pending" && p.batchActionId === batchActionId);
+    if (previous.length) await aiProposalsRepository.deleteMany(previous.map(p => p.id));
+    if (records.length) await aiProposalsRepository.putMany(records);
+    for (const rejection of validated.rejected) {
+      // Confirm-tier candidates remain pending; they are not failed world facts.
+      if (validated.decisions.some(d => d.index === rejection.index && d.decision.tier === "confirm")) continue;
+      failures.push({ scope: "game", channel: "event-validation", summary: rejection.reason });
     }
     await refreshProposals();
-  }
-
-  /** Run world-configured nearby NPC decisions once per real player turn. */
-  async function runNpcAgency(events: GameEvent[], turnId: string): Promise<GameEvent[]> {
-    if (!runtime || !aiConfig || !world.value?.narrativeConfig.npcAgency?.enabled || combat.value?.status === "active") return [];
-    const controller = new AbortController();
-    abortController = controller;
-    generating.value = true;
-    let committed: GameEvent[] = [];
-    try {
-      const turnKey = turnId as TurnId;
-      const validated = await decideNpcActions({
-        state: runtime.getState(),
-        config: aiConfig,
-        turnId: turnKey,
-        events,
-        signal: controller.signal,
-      });
-      if (!validated) return [];
-
-      const batchActionId = `npc-agency-${turnId}` as GameAction["id"];
-      const landable = validated.decisions.filter((item) => item.decision.allowed).map((item) => item.event);
-      if (landable.length > 0) {
-        const checked = verifyProposalEvents(landable, runtime.getState());
-        const reachable = await filterUnreachableKnowledge(checked.accepted);
-        if (checked.rejected.length > 0 || reachable.dropped.length > 0) {
-          useToast().show("部分 NPC 自主行动未通过规则或来源复核，已剔除", "warning");
-        }
-        if (reachable.accepted.length > 0) {
-          const result = await runtime.submitProposals({ actionId: batchActionId, turnId: turnKey, events: reachable.accepted });
-          committed = result.events;
-          if (!result.duplicate) applySnapshot();
-        }
-      }
-
-      const pending: AiProposalRecord[] = [];
-      for (const item of validated.decisions) {
-        if (item.decision.tier !== "confirm") continue;
-        const index = item.index ?? validated.decisions.indexOf(item);
-        pending.push({
-          id: `${await buildProposalId(turnKey, index, item.event)}-npc`,
-          worldId: worldId.value!,
-          timelineId: timelineId.value!,
-          turnId: turnKey,
-          batchActionId,
-          index,
-          event: item.event,
-          tier: "confirm",
-          confirmPrompt: item.decision.confirmPrompt ?? `NPC 自主提议：${item.event.type}（${item.event.reason}）`,
-          status: "pending",
-          createdAt: Date.now(),
-        });
-      }
-      if (pending.length > 0) await aiProposalsRepository.putMany(pending);
-      await refreshProposals();
-      return committed;
-    } catch (error) {
-      console.warn("[worldloom] NPC 自主决策失败：", error);
-      useToast().show(`NPC 自主行动判定未完成：${(error as Error).message}`, "warning");
-      return committed;
-    } finally {
-      if (abortController === controller) abortController = null;
-      generating.value = false;
-      await refreshUsage();
-    }
+    return committed;
   }
 
   /**
@@ -771,47 +645,6 @@ export const useGameStore = defineStore("game", () => {
     return { accepted, dropped };
   }
 
-  /**
-   * favorDelta 转译落地：AI 对话好感度变化（`AIStoryResponse.favorDelta`）→
-   * `FAVORABILITY_CHANGED` 提议事件批 → 回合管道（subjectId = NPC，targetId = 玩家）。
-   *
-   * - 轻校验：`sanitizeFavorDelta` 逐条剔除不合格项（不存在/非 NPC/非有限 delta），
-   *   同角色累加并截断到 ±MAX_RELATION_DELTA，reason 截断到 200 字；
-   * - 幂等键 `fav-${turnId}`：重试叙事后重复落地是 duplicate no-op；
-   * - `submitProposals` **不推进 turnCount**（已保证），不做其它状态写入。
-   *
-   * 失败隔离（硬约束）：落地失败只 console.warn / warning toast（由调用方 try/catch 兜底），
-   * 绝不回滚玩家回合与叙事。
-   */
-  async function landFavorDelta(turnId: TurnId, favorDelta: NonNullable<AIStoryResponse["favorDelta"]>): Promise<void> {
-    if (!runtime || !player.value) return;
-    const playerId = player.value.id;
-    const items = sanitizeFavorDelta({ favorDelta }, runtime.getState());
-    if (items.length === 0) return;
-    const events: ProposedEvent[] = items.map((f) => ({
-      type: "FAVORABILITY_CHANGED",
-      actorId: f.characterId,
-      targetIds: [playerId],
-      // 方向契约：subjectId = NPC（好感持有者），targetId = 玩家（好感指向）
-      payload: { subjectId: f.characterId, targetId: playerId, delta: f.delta, reason: f.reason },
-      reason: f.reason,
-      importance: "A",
-    }));
-    await runtime.submitProposals({
-      actionId: `fav-${turnId}` as GameAction["id"],
-      turnId,
-      events,
-    });
-    // 落地成功后刷新 UI 快照（让好感度变化立即可见）
-    applySnapshot();
-  }
-
-  /**
-   * 确认执行 AI 提议（confirm 级单条落地，幂等键 `ai-confirm-${id}`）：
-   * 落地前以**落地时刻的权威状态**重跑 full 复核（AI 响应时的状态可能已过期），
-   * 不通过 → status="stale" + warning toast；通过 → submitProposals 落地（重复确认 = duplicate no-op），
-   * status="landed" 入库、移出 pending、applySnapshot、新建一条本地叙事条目 + success toast。
-   */
   async function confirmProposal(id: string): Promise<ActionResult> {
     if (!runtime || !worldId.value || !timelineId.value) return { ok: false, error: "游戏尚未就绪" };
     if (inCombat.value) return { ok: false, error: "战斗结束后再确认剧情提议" };
@@ -1022,12 +855,7 @@ export const useGameStore = defineStore("game", () => {
     options: { landProposals?: boolean } = {},
   ): Promise<NarrativeEntry> {
     const landProposalsEnabled = options.landProposals !== false;
-    let narrativeEvents = events;
-    if (landProposalsEnabled) {
-      const agencyEvents = await runNpcAgency(events, turnId);
-      if (agencyEvents.length > 0) narrativeEvents = [...events, ...agencyEvents];
-      lastEvents = narrativeEvents;
-    }
+    const narrativeEvents = events;
     const state = runtime!.getState();
     const [latestWorld, timelineMeta] = await Promise.all([
       worldsRepository.get(state.worldId),
@@ -1052,6 +880,10 @@ export const useGameStore = defineStore("game", () => {
     let validated: ValidatedProposal | null = null;
     // favorDelta（AI 对话好感度变化；轻校验后转译成 FAVORABILITY_CHANGED 落地，见 landFavorDelta）
     let favorDelta: AIStoryResponse["favorDelta"];
+    const generationBudget = aiConfig ? new AgentBudget(aiConfig.agentConfig, aiConfig.maxOutputTokens) : undefined;
+    let generationSignal: AbortSignal | undefined;
+    let preparedId: string | undefined;
+    let expectedSeq: number | undefined;
     /** AI 旁白是否真正采用（失败/冲突/空转时保持 false，用于补本地对白） */
     let aiApplied = false;
     // 历史窗口按世界上下文档位保留，既用于叙事提示也用于连续性检测。
@@ -1078,6 +910,7 @@ export const useGameStore = defineStore("game", () => {
     if (aiConfig && lastAction.value) {
       try {
         abortController = new AbortController();
+        generationSignal = abortController.signal;
         generating.value = true;
         generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
         const action: GameAction = {
@@ -1104,6 +937,12 @@ export const useGameStore = defineStore("game", () => {
           action,
           config: aiConfig,
           signal: abortController.signal,
+          budget: generationBudget,
+          events: narrativeEvents,
+          allowProposals: landProposalsEnabled,
+          prepareProposals: landProposalsEnabled ? (events) => runtime!.prepareProposals({ actionId: `ai-prop-${turnId}`, turnId, events, expectedSeq: state.lastEventSeq }) : undefined,
+          discardPreparedProposals: id => runtime?.discardPreparedProposals(id),
+          transformNarration: async text => (await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: text })).narration ?? text,
           promptAddendum: beforeHook.promptAddendum,
           promptCorrections: latestWorld?.memoryConfig.promptCorrections ?? [],
           contextCorrections: timelineMeta?.contextCorrections ?? [],
@@ -1131,7 +970,8 @@ export const useGameStore = defineStore("game", () => {
         });
 
         aiGenerationSucceeded = true;
-        for (const log of result.logs.filter((item) => item.status === "error" || item.status === "timeout")) {
+        preparedId = result.preparedId; expectedSeq = result.expectedSeq;
+        for (const log of result.logs.filter((item, index, logs) => (item.status === "error" || item.status === "timeout") && !logs.slice(index + 1).some(later => later.channel === item.channel && later.status === "success"))) {
           runtimeFailures.push({ scope: "game", channel: log.channel ?? "generation", summary: `${log.errorType ?? log.status}：${log.errorMessageSanitized ?? "AI 请求失败"}` });
         }
         for (const conflict of result.conflicts.conflicts) {
@@ -1215,9 +1055,6 @@ export const useGameStore = defineStore("game", () => {
           aiApplied = false;
           useToast().show("校验 Agent 重写后仍发现事实冲突，已回退本地叙事并丢弃 AI 提议", "warning");
         }
-        // 生成后钩子：仅修订未提交草稿（钩子异常已由注册表隔离，不影响主流程）
-        const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: entry.narration });
-        if (afterHook.narration) entry.narration = afterHook.narration;
         if (result.qualityRetries > 0) {
           await runNarrativeHooks("on_repetition", {
             ...hookPayload,
@@ -1280,30 +1117,27 @@ export const useGameStore = defineStore("game", () => {
       const fresh = greetings.filter((line) => !existing.has(`${line.characterId}#${line.text}`));
       if (fresh.length > 0) entry.dialogue = [...fresh, ...(entry.dialogue ?? [])];
     }
+    // Commit the exact prepared batch before publishing the final narrative entry.
+    if (landProposalsEnabled && validated && aiApplied) {
+      try {
+        const committed = await landProposals(turnId as TurnId, validated, runtimeFailures, { preparedId, expectedSeq });
+        const added = committed.filter(event => !entry.eventIds.includes(event.id));
+        entry.eventIds.push(...added.map(e => e.id));
+        entry.eventTypes = [...(entry.eventTypes ?? []), ...added.map(e => e.type)];
+        entry.seq = runtime!.getState().lastEventSeq;
+      } catch (e) {
+        entry.narration = localDraft;
+        entry.dialogue = buildLocalDialogue(events, runtime!.getState());
+        delete entry.suggestedChoices;
+        useToast().show("世界草稿未提交，已改用本地叙事", "warning");
+        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
+      }
+    }
+    if (preparedId) runtime?.discardPreparedProposals(preparedId);
     await narrativeHistoryRepository.put(entry);
     entries.value = [...entries.value, entry];
     generationPreview.value = null;
-    // favorDelta 落地在叙事条目落库之后：落地失败只丢好感度批次，玩家回合与叙事绝不回滚
-    if (landProposalsEnabled && favorDelta && favorDelta.length > 0) {
-      try {
-        await landFavorDelta(turnId as TurnId, favorDelta);
-      } catch (e) {
-        console.warn("[worldloom] 好感度落地失败，已忽略：", e);
-        useToast().show("好感度落地失败，已忽略", "warning");
-        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
-      }
-    }
-    // AI 提议落地在叙事条目落库之后：落地失败只丢提议批次，玩家叙事绝不回滚
-    if (landProposalsEnabled && validated) {
-      try {
-        await landProposals(turnId as TurnId, validated, runtimeFailures);
-      } catch (e) {
-        console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
-        useToast().show("AI 提议落地失败，已忽略", "warning");
-        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
-      }
-    }
-    if (runtimeFailures.length > 0) await correctRuntimeFailures(turnId, runtimeFailures);
+    if (runtimeFailures.length > 0) await correctRuntimeFailures(turnId, runtimeFailures, generationBudget, generationSignal);
     else if (aiGenerationSucceeded && timelineMeta?.contextCorrections?.length) {
       try {
         await clearTimelineContextCorrections(state.timelineId, "game");

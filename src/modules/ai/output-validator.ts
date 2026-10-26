@@ -163,18 +163,15 @@ const NUMERIC_KEYS = new Set([
 
 /** 按「id → 名称」顺序在权威状态里查找引用（返回 id） */
 export function resolveReferenceName(value: string, state: GameState): string | undefined {
-  const hit = (entries: Array<{ id: string; name?: string }>): string | undefined =>
-    entries.find((entry) => entry.id === value)?.id ??
-    entries.find((entry) => (entry.name ?? "").trim() === value)?.id;
-  return (
-    hit([...state.characters.values()]) ??
-    hit(state.world.locations) ??
-    hit(state.world.items) ??
-    hit(state.world.currencies) ??
-    hit(state.world.endings) ??
-    hit(state.world.factions) ??
-    hit([...state.quests.values()].map((quest) => ({ id: quest.id, name: quest.title })))
-  );
+  const entries = [
+    ...state.characters.values(), ...state.world.locations, ...state.world.items,
+    ...state.world.currencies, ...state.world.endings, ...state.world.factions,
+    ...[...state.quests.values()].map(quest => ({ id: quest.id, name: quest.title })),
+  ];
+  const exact = entries.find(entry => entry.id === value);
+  if (exact) return exact.id;
+  const candidates = entries.filter(entry => entry.name.trim() === value);
+  return candidates.length === 1 ? candidates[0].id : undefined;
 }
 
 /**

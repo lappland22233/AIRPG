@@ -1,3 +1,6 @@
+import type { AgentBudget } from "./agent-runtime";
+import { estimateTokens } from "./context-builder";
+import { AiServiceError } from "@/types/ai";
 /** OpenAI-compatible optional embeddings endpoint. Vectors remain in IndexedDB; API credentials do not. */
 
 import type { AiConfig, RequestDiagnostics, TokenUsage, TurnId } from "@/types";
@@ -34,6 +37,7 @@ export async function createEmbeddings(options: {
   timelineId: string;
   turnId?: TurnId;
   signal?: AbortSignal;
+  budget?: AgentBudget;
 }): Promise<EmbeddingResult> {
   const { config, texts, worldId, timelineId, signal } = options;
   if (texts.length === 0) return { vectors: [], modelName: modelNameForTask(config, "embedding"), usage: {} };
@@ -41,6 +45,8 @@ export async function createEmbeddings(options: {
     throw new Error("向量输入为空或超过单次请求上限");
   }
 
+  const inputEstimate = estimateTokens(texts.join("\n"));
+  const step = options.budget?.claim("embedding", inputEstimate, 0, signal);
   const modelName = modelNameForTask(config, "embedding");
   const startedAt = Date.now();
   const diagnostics: RequestDiagnostics = {
@@ -49,11 +55,12 @@ export async function createEmbeddings(options: {
     localParse: "等待向量响应",
   };
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), config.requestTimeoutMs);
+  const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), options.budget ? Math.max(1, Math.min(config.requestTimeoutMs, options.budget.limits.maxDurationMs - (Date.now() - options.budget.startedAt))) : config.requestTimeoutMs);
   const abort = (): void => controller.abort(signal?.reason);
   if (signal?.aborted) controller.abort(signal.reason);
   else signal?.addEventListener("abort", abort, { once: true });
 
+  let usage: TokenUsage = {};
   try {
     const headers: Record<string, string> = { ...config.customHeaders, "Content-Type": "application/json" };
     const apiKey = resolveApiKey(config);
@@ -68,6 +75,8 @@ export async function createEmbeddings(options: {
     if (!response.ok) throw new Error(`向量服务返回 HTTP ${response.status}`);
     const raw = await response.json() as unknown;
     const root = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+    usage = parseUsage(root.usage);
+    options.budget?.account(usage, inputEstimate);
     const data = Array.isArray(root.data) ? root.data : [];
     const vectors = data.map((item) => {
       const embedding = item && typeof item === "object" ? (item as Record<string, unknown>).embedding : undefined;
@@ -82,8 +91,7 @@ export async function createEmbeddings(options: {
     }
     diagnostics.responseText = `${vectors.length} 条向量，维度 ${vectors[0]?.length ?? 0}`;
     diagnostics.localParse = "向量数量、维度与有限数值校验通过。";
-    const usage = parseUsage(root.usage);
-    await writeRequestLog({
+    const log = await writeRequestLog({
       worldId,
       timelineId,
       turnId: options.turnId,
@@ -91,12 +99,14 @@ export async function createEmbeddings(options: {
       modelName,
       promptVersion: "embedding-v1",
       channel: "embedding",
+      agentRunId: options.budget?.id, agentStep: step, agentElapsedMs: options.budget ? Date.now() - options.budget.startedAt : undefined,
       usage,
       durationMs: Date.now() - startedAt,
       status: "success",
       retryCount: 0,
       diagnostics,
     });
+    if (options.budget) options.budget.logs.push(log);
     return { vectors, modelName, usage };
   } catch (error) {
     const aiError = toAiError(error, resolveApiKey(config) || undefined);
@@ -104,7 +114,7 @@ export async function createEmbeddings(options: {
     diagnostics.localParse = validationError
       ? `向量响应校验失败：${validationError}`
       : `向量请求失败：${aiError.type} · ${aiError.message}`;
-    await writeRequestLog({
+    const log = await writeRequestLog({
       worldId,
       timelineId,
       turnId: options.turnId,
@@ -112,7 +122,8 @@ export async function createEmbeddings(options: {
       modelName,
       promptVersion: "embedding-v1",
       channel: "embedding",
-      usage: {},
+      agentRunId: options.budget?.id, agentStep: step, agentElapsedMs: options.budget ? Date.now() - options.budget.startedAt : undefined,
+      usage,
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount: 0,
@@ -120,6 +131,8 @@ export async function createEmbeddings(options: {
       errorType: aiError.type,
       errorMessageSanitized: aiError.message,
     });
+    if (options.budget) options.budget.logs.push(log);
+    if (signal?.aborted) throw new AiServiceError("aborted", "请求已取消。");
     throw new Error(`语义向量不可用：${validationError ?? aiError.message}`);
   } finally {
     clearTimeout(timeout);

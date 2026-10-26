@@ -14,10 +14,7 @@ import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorabili
 import { findPlayer } from "@/modules/engine/state-utils";
 import { buildStoryBaseline, buildStoryProgress } from "../story-direction";
 
-export interface PromptMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
+export type PromptMessage = import("@/types/ai").ChatMessage;
 
 export interface BuiltPrompt {
   messages: PromptMessage[];

@@ -14,10 +14,7 @@ import { resolveApiKey } from "./secure-config";
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
 export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcAgency", "summary", "embedding", "worldGen", "trade", "world-validation"] as const;
 
-/**
- * 旧配置兼容：`narrativeMode` 是 2026-10-20 新增字段，缺失时按 `split` 处理。
- * 任何从仓库读出的配置都应先过这里，避免把 `undefined` 当成第三种模式。
- */
+/** All legacy generation modes migrate to the bounded runtime Agent pipeline. */
 export function normalizeAiConfig(config: AiConfig): AiConfig {
   const taskReasoningEffort = Object.fromEntries(
     AI_TASKS.flatMap((task) => {
@@ -31,7 +28,7 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
   })) as AiConfig["taskModels"];
   return {
     ...config,
-    narrativeMode: config.narrativeMode === "combined" ? "combined" : "split",
+    narrativeMode: "agent",
     reasoningEffort: REASONING_EFFORTS.has(config.reasoningEffort ?? "") ? config.reasoningEffort : undefined,
     taskReasoningEffort,
     taskModels,

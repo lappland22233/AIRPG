@@ -83,7 +83,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       },
       cacheConfig: { supportsCaching: "unknown" },
       // 默认拆成「旁白 / 对白」两次调用：一致性更好，也是去 AI 味的结构性前提
-      narrativeMode: "split",
+      narrativeMode: "agent",
       createdAt: now,
       updatedAt: now,
     };

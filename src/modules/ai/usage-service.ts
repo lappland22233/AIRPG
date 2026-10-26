@@ -10,6 +10,7 @@
 
 import type { RequestDiagnostics, RequestLog, TokenUsage } from "@/types/ai";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { agentQueryCache, agentPrefixCache } from "./agent-cache";
 import { summarizeUsage, type UsageSummary } from "./token-stats";
 
 export interface UsageBreakdownRow {
@@ -21,6 +22,12 @@ export interface UsageBreakdownRow {
 }
 
 export interface UsageReport extends UsageSummary {
+  cacheReportingCoverage: number | null;
+  usageReportingCoverage: number | null;
+  localQueryCacheHitRate: number | null;
+  localPrefixCacheHitRate: number | null;
+  agentTurns: Array<{ runId: string; requests: number; toolCalls: number; promptTokens: number; completionTokens: number; elapsedMs: number }>;
+
   /** 按模型分组的 token 消耗（调用次数降序） */
   byModel: UsageBreakdownRow[];
   /** 平均请求总耗时；全世界范围下可跨分支对比 */
@@ -42,6 +49,9 @@ export interface UsageReport extends UsageSummary {
     generationDurationMs?: number;
     tokensPerSecond?: number;
     retryCount: number;
+    agentRunId?: string;
+    agentStep?: number;
+    agentProtocol?: string;
     usage: TokenUsage;
     diagnostics?: RequestDiagnostics;
     errorMessageSanitized?: string;
@@ -103,14 +113,28 @@ export async function loadUsageReport(
         ? log.usage.completionTokens / (log.generationDurationMs / 1000)
         : undefined,
       retryCount: log.retryCount ?? 0,
+      agentRunId: log.agentRunId, agentStep: log.agentStep, agentProtocol: log.agentProtocol,
       usage: log.usage,
       diagnostics: log.diagnostics,
       errorMessageSanitized: log.errorMessageSanitized,
       errorType: log.errorType,
     }));
 
+  const turns = new Map<string, UsageReport["agentTurns"][number]>();
+  for (const log of logs) {
+    if (!log.agentRunId) continue;
+    const row = turns.get(log.agentRunId) ?? { runId: log.agentRunId, requests: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, elapsedMs: 0 };
+    row.requests++; row.toolCalls += log.toolCalls ?? 0;
+    row.promptTokens += log.usage.promptTokens ?? 0; row.completionTokens += log.usage.completionTokens ?? 0;
+    row.elapsedMs = Math.max(row.elapsedMs, log.agentElapsedMs ?? log.durationMs);
+    turns.set(log.agentRunId, row);
+  }
   return {
     ...summary,
+    cacheReportingCoverage: logs.length ? logs.filter(l => l.usage.promptTokens !== undefined && (l.usage.cachedReadTokens !== undefined || l.usage.cachedWriteTokens !== undefined)).length / logs.length : null,
+    usageReportingCoverage: logs.length ? logs.filter(l => l.usage.promptTokens !== undefined && l.usage.completionTokens !== undefined).length / logs.length : null,
+    localQueryCacheHitRate: agentQueryCache.stats().hitRate, localPrefixCacheHitRate: agentPrefixCache.stats().hitRate,
+    agentTurns: [...turns.values()],
     byModel: [...modelMap.values()].sort((a, b) => b.requests - a.requests || b.promptTokens - a.promptTokens),
     averageDurationMs: average(logs.map((log) => log.durationMs)),
     averageTimeToFirstTokenMs: average(logs.map((log) => log.timeToFirstTokenMs)),

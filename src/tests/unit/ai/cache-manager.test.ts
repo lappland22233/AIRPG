@@ -121,9 +121,13 @@ describe("Token 与费用统计", () => {
     expect(totals.cachedReadTokens).toBe(500);
     expect(totals.cost.known).toBe(true);
     const rates = cacheHitRates(totals);
-    expect(rates.tokenRate).toBeCloseTo(500 / 1500);
+    expect(rates.tokenRate).toBeCloseTo(500 / 1000); // 只计算供应商明确报告缓存字段的输入
   });
 
+  it("只报告缓存写入时，不把未知读取率显示为0", () => {
+    const totals = aggregateUsage([log({ promptTokens: 1000, cachedWriteTokens: 500 })]);
+    expect(cacheHitRates(totals).tokenRate).toBeNull();
+  });
   it("供应商无缓存字段时命中口径为未知", () => {
     const totals = aggregateUsage([log({ promptTokens: 100, completionTokens: 10 })]);
     expect(cacheHitRates(totals).tokenRate).toBeNull();

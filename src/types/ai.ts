@@ -18,6 +18,7 @@ export interface ModelProfile {
   supportsJsonMode: boolean;
   supportsPromptCaching: boolean | "unknown";
   supportsStreaming: boolean;
+  supportsTools?: boolean | "unknown";
   /** 每 1K tokens 价格；未填 = 未知 */
   inputPrice?: number;
   outputPrice?: number;
@@ -65,13 +66,9 @@ export interface AiConfig {
   extraParams: Record<string, unknown>;
   modelProfile: ModelProfile;
   cacheConfig: ProviderCacheConfig;
-  /**
-   * 叙事生成方式（2026-10-20 拆分）：
-   * - `split`（默认）：旁白与对白两次独立调用，旁白禁止台词、对白禁止复述旁白；
-   * - `combined`：旧的一次调用同时产出旁白与对白，省费用/延迟，但容易互相污染。
-   * 旧配置没有此字段时按 `split` 处理（见 ai-config-resolver 的 normalize）。
-   */
-  narrativeMode?: "split" | "combined";
+  /** Legacy split/combined values are accepted on input and normalized to agent. */
+  narrativeMode?: "agent" | "split" | "combined";
+  agentConfig?: Partial<AgentLimits>;
   createdAt: number;
   updatedAt: number;
 }
@@ -188,11 +185,17 @@ export interface RequestLog {
     known: boolean;
   };
   qualityScore?: QualityScore;
+  agentRunId?: string;
+  agentStep?: number;
+  agentElapsedMs?: number;
+  agentProtocol?: "native" | "json";
+  toolCalls?: number;
+  usageEstimated?: boolean;
   createdAt: number;
 }
 
 export interface RequestDiagnostics {
-  prompt: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  prompt: ChatMessage[];
   responseText: string;
   localParse: string;
   truncated?: boolean;
@@ -231,9 +234,35 @@ export interface AiProviderAdapter {
   chatStream?(request: AdapterChatRequest, signal?: AbortSignal): AsyncIterable<AdapterStreamChunk>;
 }
 
+export interface AgentLimits {
+  maxRequests: number;
+  maxStepsPerAgent: number;
+  maxToolCalls: number;
+  maxDurationMs: number;
+  maxTotalTokens: number;
+}
+
+export interface ToolCall {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+}
+export interface ToolDefinition {
+  type: "function";
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+}
+export interface ChatMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+}
+
 export interface AdapterChatRequest {
   model: string;
-  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>;
+  messages: ChatMessage[];
+  tools?: ToolDefinition[];
+  toolChoice?: "auto" | "none";
   temperature?: number;
   topP?: number;
   reasoningEffort?: ReasoningEffort;
@@ -250,12 +279,16 @@ export interface AdapterChatRequest {
 
 export interface AdapterChatResult {
   content: string;
+  toolCalls?: ToolCall[];
+  finishReason?: string;
   usage?: TokenUsage;
   raw?: unknown;
 }
 
 export interface AdapterStreamChunk {
   delta: string;
+  toolCalls?: Array<{ index: number; id?: string; function?: { name?: string; arguments?: string } }>;
+  finishReason?: string;
   usage?: TokenUsage;
   done: boolean;
 }
@@ -278,6 +311,7 @@ export type AiErrorType =
   | "schema_violation"
   | "unsupported_param"
   | "context_overflow"
+  | "agent_budget"
   | "unknown";
 
 export class AiServiceError extends Error {

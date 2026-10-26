@@ -1,8 +1,11 @@
+import type { AgentBudget } from "@/modules/ai/agent-runtime";
+import { AiServiceError } from "@/types/ai";
 /**
  * 记忆服务：提交后抽取记忆、冲突版本化、检索入口、摘要生成。
  * 这是 L3 记忆与引擎/检索之间的编排层。
  */
 
+import { agentQueryCache } from "@/modules/ai/agent-cache";
 import { uuid } from "@/db/uuid";
 import type { AiConfig, GameEvent, MemoryRecord, MemoryRecordInput, RetrievalHit, RetrievalQuery, RetrievalResult, StateReader, SummaryRecord, TurnId } from "@/types";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
@@ -32,6 +35,7 @@ export class MemoryService {
 
   /** 从数据库加载索引 */
   async load(worldId: string, timelineId: string): Promise<void> {
+    agentQueryCache.clear();
     this.activeScope = { worldId, timelineId };
     this.index.clear();
     const all = await memoriesRepository.byTimeline(timelineId);
@@ -116,7 +120,7 @@ export class MemoryService {
   }
 
   /** Keyword + cosine retrieval when the user has enabled AI embeddings. */
-  async searchWithEmbeddings(query: RetrievalQuery, config: AiConfig, turnId?: TurnId): Promise<RetrievalResult> {
+  async searchWithEmbeddings(query: RetrievalQuery, config: AiConfig, turnId?: TurnId, runtime?: { budget?: AgentBudget; signal?: AbortSignal }): Promise<RetrievalResult> {
     const startedAt = Date.now();
     const lexical = this.search(query);
     if (!config.aiEmbeddings) return lexical;
@@ -135,6 +139,7 @@ export class MemoryService {
         worldId: query.worldId,
         timelineId: query.timelineId,
         turnId,
+        budget: runtime?.budget, signal: runtime?.signal,
       });
       const vector = vectors[0];
       if (!vector) return lexical;
@@ -169,6 +174,7 @@ export class MemoryService {
         excluded: lexical.excluded.filter((item) => !vectorIds.has(item.memoryId)),
       };
     } catch (error) {
+      if (error instanceof AiServiceError && (error.type === "agent_budget" || error.type === "aborted")) throw error;
       console.warn("[worldloom] 语义检索不可用，已回退关键词检索：", (error as Error).message);
       return lexical;
     }

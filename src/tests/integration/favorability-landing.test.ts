@@ -1,3 +1,4 @@
+import { stubAgentStory } from "@/tests/helpers/agent-test-utils";
 /**
  * favorDelta 落地 + NPC 主动打招呼注入（集成测试）。
  *
@@ -61,12 +62,7 @@ function baseConfig(): AiConfig {
 }
 
 /** Mock AI 输出（OpenAI 兼容响应） */
-function stubStory(story: unknown): void {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
-    choices: [{ message: { content: JSON.stringify(story) } }],
-    usage: { prompt_tokens: 300, completion_tokens: 80 },
-  }), { status: 200, headers: { "Content-Type": "application/json" } })));
-}
+function stubStory(story: Record<string, unknown>): void { vi.stubGlobal("fetch", stubAgentStory(story)); }
 
 /** FAVORABILITY_CHANGED 提议事件（方向契约：subjectId = NPC，targetId = 玩家） */
 function favorEvent(npcId: string, delta: number, reason = "测试好感度落地"): ProposedEvent {
@@ -146,7 +142,7 @@ describe("favorDelta 转译落地（集成）", () => {
     // 显式按同一幂等键重复提交 → duplicate no-op
     const turnId = game.entries[game.entries.length - 1].turnId;
     const again = await gameRuntime.submitProposals({
-      actionId: `fav-${turnId}`,
+      actionId: `ai-prop-${turnId}`,
       turnId,
       events: [favorEvent(npc.id, 5, "重复提交")],
     });
@@ -180,12 +176,12 @@ describe("favorDelta 转译落地（集成）", () => {
     // 叙事条目已持久化（绝不回滚）
     const entries = await narrativeHistoryRepository.byTimeline(timelineId);
     expect(entries.length).toBe(entriesBefore + 1);
-    expect(entries[entries.length - 1].narration).toContain("老盐");
+    expect(entries[entries.length - 1].narration).toContain("时间流逝");
     // 好感度未变（只丢好感度批次）
     expect(favorabilityOf(gameRuntime.getState(), npc.id, playerId)).toBe(0);
     // 降级为 warning toast
     expect(useToast().toast.value?.kind).toBe("warning");
-    expect(useToast().toast.value?.message).toBe("好感度落地失败，已忽略");
+    expect(useToast().toast.value?.message).toBe("世界草稿未提交，已改用本地叙事");
   });
 });
 

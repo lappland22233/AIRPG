@@ -1,3 +1,4 @@
+import { eventsRepository } from "@/db/repositories/events-repository";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { createEmptyState } from "@/modules/engine/game-state";
@@ -103,8 +104,8 @@ describe("独立世界事实校验 Agent", () => {
     })]);
 
     const payload = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { messages: Array<{ role: string; content: string }> };
-    expect(payload.messages).toHaveLength(2);
-    const userInput = JSON.parse(payload.messages[1].content) as Record<string, unknown>;
+    expect(payload.messages).toHaveLength(4);
+    const userInput = JSON.parse(payload.messages.find(m => m.role === "user")!.content) as Record<string, unknown>;
     expect(userInput.currentTurnOnly).toBe(true);
     expect(userInput).not.toHaveProperty("narrativeHistory");
     expect(userInput).not.toHaveProperty("longTermMemory");
@@ -114,6 +115,15 @@ describe("独立世界事实校验 Agent", () => {
     expect(logs[0]).toMatchObject({ channel: "world-validation", status: "success" });
   });
 
+  it("can ground a historical hard conflict in a source event fetched through tools", async () => {
+    const { state, playerId } = fixture(); state.lastEventSeq = 1;
+    await eventsRepository.put({ id: "past", timelineId: state.timelineId, seq: 1, turnId: "prior", type: "CHARACTER_TALKED", actorId: playerId, targetIds: [], payload: { message: "明确拒绝" }, occurredAt: 0, sourceActionId: "prior", rulesetVersion: 1, importance: "B" });
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: null, tool_calls: [{ id: "read", type: "function", function: { name: "read_events", arguments: '{"ids":["past"]}' } }] } }] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ findings: [{ severity: "hard", target: "dialogue", kind: "history", detail: "过去的回应是拒绝", evidencePath: "/events/past/payload/message", evidenceValue: "明确拒绝" }] }) } }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [] }, config });
+    expect(result.findings[0]).toMatchObject({ severity: "hard", evidence: '/events/past/payload/message = "明确拒绝"' });
+  });
   it("缺失或不匹配的权威证据会把硬冲突降为未证实", async () => {
     const { state, playerId } = fixture();
     stubFinding({

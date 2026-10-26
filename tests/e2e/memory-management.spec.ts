@@ -7,6 +7,8 @@ test("记忆页可以展开查看单条记忆的完整属性", async ({ page }) 
   await page.getByRole("link", { name: "首页" }).first().click();
   await page.locator(".world-card", { hasText: "灰鸦港的迷雾" }).getByRole("button", { name: "继续冒险" }).click();
   await expect(page).toHaveURL(/\/game\/[^/]+$/);
+  // URL changes before the async new-game transaction completes. Seed only once ready.
+  await expect(page.getByRole("button", { name: "休息", exact: true })).toBeEnabled();
   const worldId = /\/game\/([^/]+)/.exec(page.url())?.[1] ?? "";
   expect(worldId).not.toBe("");
 

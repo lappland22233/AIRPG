@@ -25,7 +25,13 @@ describe("OpenAI 响应提取", () => {
   it("提取流式增量", () => {
     expect(extractDeltaFromChunk('{"choices":[{"delta":{"content":"你好"}}]}')).toEqual({ delta: "你好", done: false, usage: undefined });
     expect(extractDeltaFromChunk("[DONE]")).toEqual({ delta: "", done: true });
-    expect(extractDeltaFromChunk('{"choices":[{"delta":{"content":"尾"},"finish_reason":"stop"}]}').done).toBe(true);
+    expect(extractDeltaFromChunk('{"choices":[{"delta":{"content":"尾"},"finish_reason":"stop"}]}').done).toBe(false);
+  });
+
+  it("finish_reason 不结束传输，后续 usage 仍能读取", () => {
+    const finalContent = extractDeltaFromChunk('{"choices":[{"delta":{},"finish_reason":"stop"}]}');
+    expect(finalContent).toMatchObject({ done: false, finishReason: "stop" });
+    expect(extractDeltaFromChunk('{"choices":[],"usage":{"prompt_tokens":100}}').usage).toEqual({ prompt_tokens: 100 });
   });
 
   it("提取非流式内容", () => {

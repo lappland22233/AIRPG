@@ -144,10 +144,12 @@ export class ProviderCacheTracker {
   private cachedReadTokens = 0;
   private cachedWriteTokens = 0;
   private sawCacheFields = false;
+  private readReportedInputTokens = 0;
 
   record(usage: TokenUsage): void {
     this.requests += 1;
     this.totalInputTokens += usage.promptTokens ?? 0;
+    if (usage.cachedReadTokens !== undefined) this.readReportedInputTokens += usage.promptTokens ?? 0;
     this.cachedReadTokens += usage.cachedReadTokens ?? 0;
     this.cachedWriteTokens += usage.cachedWriteTokens ?? 0;
     if (usage.cachedReadTokens !== undefined || usage.cachedWriteTokens !== undefined) {
@@ -161,7 +163,7 @@ export class ProviderCacheTracker {
       totalInputTokens: this.totalInputTokens,
       cachedReadTokens: this.cachedReadTokens,
       cachedWriteTokens: this.cachedWriteTokens,
-      readHitRate: this.totalInputTokens > 0 && this.sawCacheFields ? this.cachedReadTokens / this.totalInputTokens : null,
+      readHitRate: this.readReportedInputTokens > 0 ? this.cachedReadTokens / this.readReportedInputTokens : null,
       providerReportsCache: this.sawCacheFields,
     };
   }
@@ -172,6 +174,7 @@ export class ProviderCacheTracker {
     this.cachedReadTokens = 0;
     this.cachedWriteTokens = 0;
     this.sawCacheFields = false;
+    this.readReportedInputTokens = 0;
   }
 }
 

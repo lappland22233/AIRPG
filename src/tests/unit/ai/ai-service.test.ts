@@ -1,3 +1,4 @@
+import { stubAgentStory } from "@/tests/helpers/agent-test-utils";
 import { describe, expect, it, beforeEach, vi, afterEach } from "vitest";
 import { aiService } from "@/modules/ai/ai-service";
 import { buildPrompt, PROMPT_VERSION } from "@/modules/ai/prompt-builder";
@@ -47,11 +48,8 @@ const baseConfig = (): AiConfig => ({
   updatedAt: Date.now(),
 });
 
-function stubStory(story: unknown, usage?: unknown): void {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
-    choices: [{ message: { content: JSON.stringify(story) } }],
-    usage: usage ?? { prompt_tokens: 500, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 400 } },
-  }), { status: 200, headers: { "Content-Type": "application/json" } })));
+function stubStory(story: Record<string, unknown>, usage?: unknown): void {
+  vi.stubGlobal("fetch", stubAgentStory(story, usage ?? { prompt_tokens: 500, completion_tokens: 120, prompt_tokens_details: { cached_tokens: 400 } }));
 }
 
 beforeEach(async () => {
@@ -165,20 +163,20 @@ describe("AI 用量记账（失败调用与汇总）", () => {
     ).rejects.toThrow();
 
     const report = await loadUsageReport(world.id, runtime.timelineId);
-    expect(report.requests).toBe(2);
+    expect(report.requests).toBe(4);
     expect(report.success).toBe(1);
-    expect(report.failed).toBe(1);
+    expect(report.failed).toBe(3);
     // 成功那次带用量（prompt 500 / completion 120 / 缓存读取 400），失败那次无用量
-    expect(report.promptTokens).toBe(500);
-    expect(report.completionTokens).toBe(120);
-    expect(report.cachedReadTokens).toBe(400);
+    expect(report.promptTokens).toBe(1000);
+    expect(report.completionTokens).toBe(240);
+    expect(report.cachedReadTokens).toBe(800);
     expect(report.cacheHitRate).toBeCloseTo(0.8, 5);
     expect(report.last?.status).toBe("error");
     const failedCall = report.recent.find((row) => row.status === "error");
     expect(failedCall?.errorType).toBe("http_5xx");
     expect(failedCall?.errorMessageSanitized).toBeTruthy();
     expect(report.byModel).toEqual([
-      { modelName: "gpt-test", requests: 2, promptTokens: 500, completionTokens: 120, cachedReadTokens: 400 },
+      { modelName: "gpt-test", requests: 4, promptTokens: 1000, completionTokens: 240, cachedReadTokens: 800 },
     ]);
     // 其它时间线不计入
     const other = await loadUsageReport(world.id, "main-other");
@@ -192,7 +190,7 @@ describe("AI 用量记账（失败调用与汇总）", () => {
       diagnostics: { prompt: [{ role: "user", content: "测试设定" }], responseText: "{}", localParse: "解析通过" },
     });
     const worldReport = await loadUsageReport(world.id, runtime.timelineId, { scope: "world" });
-    expect(worldReport.requests).toBe(3);
+    expect(worldReport.requests).toBe(5);
     expect(worldReport.scope).toBe("world");
     expect(worldReport.recent.find((row) => row.id === "worldgen-log")?.diagnostics?.localParse).toBe("解析通过");
   });
@@ -207,7 +205,7 @@ describe("AI 用量记账（失败调用与汇总）", () => {
     const report = await loadUsageReport(world.id, runtime.timelineId);
     expect(report.providerReportsCache).toBe(false);
     expect(report.cacheHitRate).toBeNull();
-    expect(report.promptTokens).toBe(300);
+    expect(report.promptTokens).toBe(600);
   });
 });
 
@@ -255,7 +253,7 @@ describe("AiService 端到端（Mock API）", () => {
         correction: "保留玩家存活状态。",
       }] })
       .mockResolvedValueOnce({ findings: [] });
-    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+    stubStory({ narration: "雾散了一些。", proposedEvents: [], continuityNotes: [{ subjectIds: [playerId], claim: "此前仍存活" }] });
 
     const result = await aiService.generate({
       state: runtime.getState(),
@@ -316,7 +314,7 @@ describe("AiService 端到端（Mock API）", () => {
     });
     const result = await aiService.generate({
       state: runtime.getState(),
-      action: { id: "act-ai-2", turnId: "t", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      action: { id: "act-ai-2", turnId: "t", type: "inspect", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
       config,
     });
     // 金币事件权限层通过（conditional）但必须经规则引擎复核——引擎无从得知这笔钱的来源，

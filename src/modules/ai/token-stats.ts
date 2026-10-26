@@ -44,6 +44,9 @@ export interface UsageTotals {
   completionTokens: number;
   cachedReadTokens: number;
   cachedWriteTokens: number;
+  cacheReportedInputTokens: number;
+  cacheReadReportedInputTokens: number;
+  cacheWriteReportedInputTokens: number;
   /** 供应商报告过缓存字段 */
   providerReportsCache: boolean;
   cost: CostEstimate;
@@ -56,6 +59,9 @@ export function aggregateUsage(logs: RequestLog[]): UsageTotals {
     completionTokens: 0,
     cachedReadTokens: 0,
     cachedWriteTokens: 0,
+    cacheReportedInputTokens: 0,
+    cacheReadReportedInputTokens: 0,
+    cacheWriteReportedInputTokens: 0,
     providerReportsCache: false,
     cost: { currency: "USD", known: false },
   };
@@ -64,8 +70,11 @@ export function aggregateUsage(logs: RequestLog[]): UsageTotals {
     totals.completionTokens += log.usage.completionTokens ?? 0;
     totals.cachedReadTokens += log.usage.cachedReadTokens ?? 0;
     totals.cachedWriteTokens += log.usage.cachedWriteTokens ?? 0;
+    if (log.usage.cachedReadTokens !== undefined) totals.cacheReadReportedInputTokens += log.usage.promptTokens ?? 0;
+    if (log.usage.cachedWriteTokens !== undefined) totals.cacheWriteReportedInputTokens += log.usage.promptTokens ?? 0;
     if (log.usage.cachedReadTokens !== undefined || log.usage.cachedWriteTokens !== undefined) {
       totals.providerReportsCache = true;
+      totals.cacheReportedInputTokens += log.usage.promptTokens ?? 0;
     }
   }
   // 费用汇总：任一请求价格已知即可汇总（货币以首个已知者为准）
@@ -125,9 +134,9 @@ export interface UsageSummary {
 export function summarizeUsage(logs: RequestLog[]): UsageSummary {
   const totals = aggregateUsage(logs);
   const rates = cacheHitRates(totals);
-  const cacheWriteRate = !totals.providerReportsCache || totals.promptTokens === 0
+  const cacheWriteRate = !totals.providerReportsCache || totals.cacheWriteReportedInputTokens === 0
     ? null
-    : totals.cachedWriteTokens / totals.promptTokens;
+    : totals.cachedWriteTokens / totals.cacheWriteReportedInputTokens;
   let success = 0;
   let failed = 0;
   let aborted = 0;
@@ -179,9 +188,9 @@ export function cacheHitRates(totals: UsageTotals): {
   if (!totals.providerReportsCache) {
     return { tokenRate: null, note: "供应商未返回缓存字段，命中率未知" };
   }
-  if (totals.promptTokens === 0) return { tokenRate: null, note: "无输入 Token 记录" };
+  if (totals.cacheReadReportedInputTokens === 0) return { tokenRate: null, note: "供应商未提供可核算的缓存读取统计，命中率未知" };
   return {
-    tokenRate: totals.cachedReadTokens / totals.promptTokens,
-    note: `缓存读取 ${totals.cachedReadTokens} / 总输入 ${totals.promptTokens} tokens`,
+    tokenRate: totals.cachedReadTokens / totals.cacheReadReportedInputTokens,
+    note: `缓存读取 ${totals.cachedReadTokens} / 已报告缓存读取统计的输入 ${totals.cacheReadReportedInputTokens} tokens；其余请求未知`,
   };
 }

@@ -147,7 +147,7 @@ async function confirmDelete(): Promise<void> {
             <td><code>{{ config.modelName }}</code></td>
             <td class="url-cell">{{ config.apiBaseUrl }}</td>
             <td>{{ store.keyDisplay(config) }}</td>
-            <td>{{ config.narrativeMode === "combined" ? "单次" : "旁白/对白分开" }}</td>
+            <td>运行时 Agent</td>
             <td>{{ config.streaming ? "是" : "否" }}</td>
             <td class="actions">
               <button class="btn btn-sm" @click="startEdit(config)">编辑</button>
@@ -221,16 +221,8 @@ async function confirmDelete(): Promise<void> {
           </select>
         </div>
         <div class="field field-wide">
-          <label class="label" for="cfg-mode">叙事生成方式</label>
-          <select id="cfg-mode" v-model="editing.narrativeMode" class="select">
-            <option value="split">旁白与对白分开生成（推荐）</option>
-            <option value="combined">单次生成（省费用）</option>
-          </select>
-          <p class="hint">
-            分开生成：每回合先写旁白、再单独写 NPC 台词，旁白里不会混入引号对话，台词也不会复述旁白；
-            代价是每回合多一次调用（费用与延迟约增加三到五成，无 NPC 时自动跳过）。
-            单次生成：延续旧行为，更省钱，但旁白与台词容易互相污染。
-          </p>
+          <label class="label">运行时 Agent</label>
+          <p class="hint">对白、世界后果、NPC 决策与旁白按依赖分工，缺少信息时自主查询记忆与实例 ID，再继续请求。复杂回合受统一轮次、token 与耗时预算约束。</p>
         </div>
         <div class="field field-wide reasoning-settings">
           <div class="field">

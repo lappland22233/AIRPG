@@ -18,6 +18,7 @@ import {
   resetExtensionRegistry,
 } from "@/modules/plugin/extension-registry";
 import { isSandboxEnvelope, payloadSize, validateEnvelope, SANDBOX_PROTOCOL } from "@/modules/plugin/sandbox-bridge";
+import { buildSandboxDocument } from "@/modules/plugin/sandbox-document";
 import { PluginManager } from "@/modules/plugin/plugin-manager";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
 import type { PluginManifest } from "@/types";
@@ -101,6 +102,27 @@ describe("manifest 严格校验（P2-13/P2-14）", () => {
     const text = result.errors.join("；");
     expect(text).toMatch(/不支持扩展点 uiPanel/);
     expect(text).toMatch(/不支持权限 uiPanel:register/);
+  });
+
+  it("可信主页面模式支持全部扩展点种类", () => {
+    const points = [
+      "actionType", "eventType", "formula", "questCondition", "narrativeHook", "memoryExtractor",
+      "aiProvider", "uiPanel", "worldTemplate", "debugTab", "saveMigrator",
+    ].map((kind) => ({ kind, target: `${kind}-target` }));
+    const result = parseManifest(baseManifest({
+      entry: "https://plugins.example.com/plugin.js",
+      extensionPoints: points,
+      permissions: ["actionType:register", "eventType:register", "formula:override", "questCondition:register", "narrativeHook:register", "memoryExtractor:register", "aiProvider:register", "uiPanel:register", "worldTemplate:register", "debugTab:register", "saveMigrator:register"],
+    }), "1.0.0", { allowedHosts: ["plugins.example.com"], executionMode: "trusted-main" });
+    expect(result.ok).toBe(true);
+  });
+
+  it("srcdoc 通过同源外部 bootstrap，属性转义入口数据", () => {
+    const document = buildSandboxDocument("channel-\"<x>", "https://plugins.example.com/a.js?x=\"&y=<z>");
+    expect(document).toContain("<script type=\"module\" src=");
+    expect(document).not.toMatch(/<script type="module">\s*const /);
+    expect(document).toContain("&quot;");
+    expect(document).toContain("&lt;");
   });
 });
 
@@ -204,10 +226,12 @@ describe("外链插件安装门禁（P1-6）", () => {
       extensionPoints: [{ kind: "narrativeHook", target: "hook-1" }],
       saveData: "included",
     };
-    await expect(manager.install(external)).rejects.toThrow(/完全信任/);
+    await expect(manager.install(external)).rejects.toThrow(/信任确认/);
     // 确认后可以安装（此处只装不启用：启用需要真实浏览器 iframe 环境）
     const instance = await manager.install(external, { trusted: true });
     expect(instance.source).toBe("external");
+    expect(instance.executionMode).toBe("sandbox");
+    expect(instance.trustedApproval).toMatchObject({ entry: external.entry, version: external.version });
     // 敏感权限默认不授予（narrativeHook:register 非敏感 → 默认授予）
     expect(instance.grantedPermissions).toEqual(["narrativeHook:register"]);
   });

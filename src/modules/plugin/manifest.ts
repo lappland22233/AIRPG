@@ -45,7 +45,7 @@ export const PLUGIN_ID_RE = /^[a-z][a-z0-9._-]{0,63}$/;
 const BUILTIN_ENTRY_RE = /^builtin:[a-z0-9-]+$/;
 
 /**
- * 外链插件**不支持**的扩展点 / 权限（P1-6 真沙箱的能力边界，fail-closed）：
+ * 外链插件沙箱模式**不支持**的扩展点 / 权限（P1-6 真沙箱的能力边界，fail-closed）：
  * - uiPanel / debugTab：需要传递活 Vue 组件，跨 realm 无法承载；
  * - memoryExtractor / questCondition：回调需要宿主状态读取器（函数），无法只靠 JSON 往返；
  * - aiProvider：适配器工厂会拿到含明文 API Key 的 AiConfig，等同于密钥外泄通道；
@@ -204,6 +204,8 @@ export interface ManifestParseResult {
 export interface ManifestParseOptions {
   /** 外链插件主机白名单（缺省为空 → 外链入口一律拒绝） */
   allowedHosts?: readonly string[];
+  /** 外链执行模式；旧配置默认保持沙箱能力集。 */
+  executionMode?: "sandbox" | "trusted-main";
 }
 
 export function parseManifest(
@@ -282,8 +284,8 @@ export function parseManifest(
     }
   }
 
-  // 外链插件的能力边界（P1-6）：跨 realm 无法承载的扩展点 / 权限一律拒绝，而不是静默失效
-  if (isExternal) {
+  // 沙箱插件的能力边界：跨 realm 无法承载的回调在安装期拒绝。
+  if (isExternal && (options.executionMode ?? "sandbox") === "sandbox") {
     for (const point of extensionPoints) {
       if (EXTERNAL_UNSUPPORTED_KINDS.has(point.kind)) {
         errors.push(

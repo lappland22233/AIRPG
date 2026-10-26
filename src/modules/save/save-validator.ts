@@ -56,6 +56,12 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
     return { validation: { ok: false, errors: ["存档内容必须是 JSON 对象"], warnings } };
   }
 
+  // 校验签名针对文件收到时的原始内容。迁移会改写版本字段及插件数据结构，
+  // 因此必须先验证旧文件，再对已验证内容做纯数据迁移。
+  const sourceChecksum = typeof raw.checksum === "string"
+    ? await computeSaveChecksum(raw as unknown as SaveFile)
+    : undefined;
+
   // ---- 步骤 2：顶层结构 + formatVersion + 迁移 ----
   if (raw.formatVersion === undefined) warnings.push("缺少 formatVersion，按遗留格式（0）迁移");
   const migrated = migrateSave(raw);
@@ -81,13 +87,13 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
   if (!isObject(save.gameState)) errors.push("缺少或类型错误：gameState");
   if (typeof save.activeTimelineId !== "string") errors.push("缺少或类型错误：activeTimelineId");
   if (typeof save.checksum !== "string") errors.push("缺少或类型错误：checksum");
+  if (save.pluginData !== undefined && !isObject(save.pluginData)) errors.push("pluginData 必须是对象");
   if (errors.length > 0) return { validation: { ok: false, errors, warnings }, save: undefined };
 
   const events = save.events as GameEvent[];
 
   // ---- 步骤 4：checksum 校验 ----
-  const expected = await computeSaveChecksum(save);
-  const checksumMatch = expected === save.checksum;
+  const checksumMatch = sourceChecksum !== undefined && sourceChecksum === raw.checksum;
   if (!checksumMatch) {
     errors.push("校验摘要不匹配：文件可能被篡改或损坏");
   }

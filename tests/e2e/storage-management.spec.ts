@@ -15,7 +15,7 @@ test("调用记录可 gzip 导出并逐条删除", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "存储管理" })).toBeVisible();
   await page.evaluate(async () => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("worldloom", 3);
+      const request = indexedDB.open("worldloom");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });
@@ -51,7 +51,7 @@ test("AI 配置可保存不同通道的思考强度与记忆自动管理", async
   await page.getByLabel("旁白思考强度").selectOption("high");
   await page.getByLabel("对话思考强度").selectOption("low");
   await page.getByLabel("记忆管理思考强度").selectOption("medium");
-  await page.getByLabel("自动整理新生成的记忆").check();
+  await page.getByLabel("按世界档位定期自动维护记忆").check();
   await page.getByRole("button", { name: "保存配置" }).click();
 
   await page.getByRole("button", { name: "编辑", exact: true }).click();
@@ -59,5 +59,5 @@ test("AI 配置可保存不同通道的思考强度与记忆自动管理", async
   await expect(page.getByLabel("旁白思考强度")).toHaveValue("high");
   await expect(page.getByLabel("对话思考强度")).toHaveValue("low");
   await expect(page.getByLabel("记忆管理思考强度")).toHaveValue("medium");
-  await expect(page.getByLabel("自动整理新生成的记忆")).toBeChecked();
+  await expect(page.getByLabel("按世界档位定期自动维护记忆")).toBeChecked();
 });

@@ -18,6 +18,7 @@ import type {
   WorldId,
   TimelineId,
 } from "@/types/save";
+import type { PluginDataRecord } from "@/types/plugin";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { timelinesRepository, mainTimelineId } from "@/db/repositories/timelines-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
@@ -39,15 +40,17 @@ import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from ".
 import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
 
 /** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded·redacted 丢弃） */
-async function collectPluginData(): Promise<Record<string, Record<string, unknown>>> {
+async function collectPluginData(worldId: WorldId): Promise<Record<string, unknown>> {
   const instances = await pluginInstancesRepository.getAll();
   const policy = new Map(instances.map((i) => [i.id, i.manifest.saveData]));
-  const records = await pluginDataRepository.getAll();
-  const out: Record<string, Record<string, unknown>> = {};
+  const records = await pluginDataRepository.byWorld(worldId);
+  const out: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }> = {};
   for (const record of records) {
     const policyValue = policy.get(record.pluginId) ?? "included";
     if (policyValue === "excluded" || policyValue === "redacted") continue;
-    (out[record.pluginId] ??= {})[record.key] = record.value;
+    const namespace = out[record.pluginId] ??= { dataSchemaVersion: record.dataSchemaVersion ?? 1, values: {} };
+    namespace.dataSchemaVersion = Math.max(namespace.dataSchemaVersion, record.dataSchemaVersion ?? 1);
+    namespace.values[record.key] = record.value;
   }
   return out;
 }
@@ -86,7 +89,7 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
     snapshots: snapshots.map((s) => deepClone(s)),
     narrativeHistory: narrativeHistory.map((n) => deepClone(n)),
     gameState,
-    pluginData: await collectPluginData(),
+    pluginData: await collectPluginData(worldId),
   } as Omit<SaveFile, "checksum">;
 
   const save: SaveFile = { ...withoutChecksum, checksum: await computeSaveChecksum({ ...withoutChecksum, checksum: "" }) };
@@ -116,12 +119,13 @@ interface WrittenRecords {
   snapshots: string[];
   narrative: string[];
   pluginData: string[];
+  overwrittenPluginData: PluginDataRecord[];
   heads: string[];
   slots: string[];
 }
 
 function emptyWritten(): WrittenRecords {
-  return { worlds: [], timelines: [], events: [], memories: [], summaries: [], snapshots: [], narrative: [], pluginData: [], heads: [], slots: [] };
+  return { worlds: [], timelines: [], events: [], memories: [], summaries: [], snapshots: [], narrative: [], pluginData: [], overwrittenPluginData: [], heads: [], slots: [] };
 }
 
 /** 导入失败回滚：按清单删除本次会话写入的记录（倒序：先叶子后主体） */
@@ -133,6 +137,9 @@ async function rollbackWritten(written: WrittenRecords): Promise<void> {
     await snapshotsRepository.deleteMany(written.snapshots);
     await narrativeHistoryRepository.deleteMany(written.narrative);
     await pluginDataRepository.deleteMany(written.pluginData);
+    if (written.overwrittenPluginData.length > 0) {
+      await pluginDataRepository.putMany(written.overwrittenPluginData);
+    }
     await gameStatesRepository.deleteMany(written.heads);
     await saveSlotsRepository.deleteMany(written.slots);
     await timelinesRepository.deleteMany(written.timelines);
@@ -156,6 +163,7 @@ const PLUGIN_DATA_LIMITS = {
 /** 校验并展开插件的命名空间数据（键为主键拼接片段，非法即抛错，导入整体回滚） */
 function collectPluginRecords(
   pluginDataObj: Record<string, Record<string, unknown>>,
+  worldId: WorldId,
 ): Array<{ id: string; pluginId: string; key: string; value: unknown; updatedAt: number }> {
   const pluginIds = Object.keys(pluginDataObj);
   if (pluginIds.length > PLUGIN_DATA_LIMITS.maxPlugins) {
@@ -172,7 +180,14 @@ function collectPluginRecords(
     if (rawKv !== undefined && rawKv !== null && (typeof rawKv !== "object" || Array.isArray(rawKv))) {
       throw new Error(`插件 ${pluginId} 的数据格式非法（应为键值对象）`);
     }
-    const kv = (rawKv ?? {}) as Record<string, unknown>;
+    const namespace = (rawKv ?? {}) as Record<string, unknown>;
+    const version = Number(namespace.dataSchemaVersion ?? 1);
+    const kv = (namespace.values && typeof namespace.values === "object" && !Array.isArray(namespace.values)
+      ? namespace.values
+      : namespace) as Record<string, unknown>;
+    if (!Number.isInteger(version) || version < 1) {
+      throw new Error(`插件 ${pluginId} 的数据版本非法`);
+    }
     const keys = Object.keys(kv);
     if (keys.length > PLUGIN_DATA_LIMITS.maxKeysPerPlugin) {
       throw new Error(`插件 ${pluginId} 的数据条目 ${keys.length} 个，超过单插件上限 ${PLUGIN_DATA_LIMITS.maxKeysPerPlugin}`);
@@ -192,7 +207,15 @@ function collectPluginRecords(
       if (totalBytes > PLUGIN_DATA_LIMITS.maxTotalBytes) {
         throw new Error(`插件数据总量超过上限 ${PLUGIN_DATA_LIMITS.maxTotalBytes} 字节`);
       }
-      records.push({ id: pluginDataId(pluginId, key), pluginId, key, value: kv[key], updatedAt: Date.now() });
+      records.push({
+        id: pluginDataId(worldId, pluginId, key),
+        pluginId,
+        key,
+        worldId,
+        dataSchemaVersion: version,
+        value: kv[key],
+        updatedAt: Date.now(),
+      });
     }
   }
   if (totalKeys > PLUGIN_DATA_LIMITS.maxTotalKeys) {
@@ -276,7 +299,15 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
 
   // 插件数据先校验（P2-12）：非法标识 / 键碰撞 / 超限 → 抛错，此时尚未写入任何内容
   const pluginDataObj = (save.pluginData ?? {}) as Record<string, Record<string, unknown>>;
-  const pluginRecords = collectPluginRecords(pluginDataObj);
+  const pluginRecords = collectPluginRecords(pluginDataObj, newWorldId);
+  // pluginData 仍为旧版全局命名空间时，导入可能覆盖现有键。记录原值，
+  // 失败回滚时恢复它们，而不是把导入前的数据删掉。
+  const overwrittenPluginData: PluginDataRecord[] = [];
+  for (const record of pluginRecords) {
+    const existing = await pluginDataRepository.get(record.id);
+    if (existing) overwrittenPluginData.push(existing);
+  }
+  const overwrittenIds = new Set(overwrittenPluginData.map((record) => record.id));
 
   const written = emptyWritten();
   try {
@@ -315,7 +346,8 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     // 插件数据：写回命名空间；缺少插件的数据保留并提示
     await writeChunks(pluginRecords, chunkSize, async (batch) => {
       await pluginDataRepository.putMany(batch);
-      written.pluginData.push(...batch.map((r) => r.id));
+      written.pluginData.push(...batch.map((r) => r.id).filter((id) => !overwrittenIds.has(id)));
+      written.overwrittenPluginData = overwrittenPluginData;
     });
   } catch (error) {
     await rollbackWritten(written);

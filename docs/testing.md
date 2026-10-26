@@ -22,12 +22,21 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 | 性能 | `src/tests/performance/**` | 长历史检索与状态提交 P95 |
 | E2E | `tests/e2e/**` | Playwright：世界持久化、AI 配置流程、游戏三栏界面与子页面（离线本地叙事） |
 
-## E2E 清单（4）
+## E2E 清单（7 spec / 12 用例）
 
 1. `ai-settings.spec.ts` — AI 配置新建 → 保存 → 列表显示。
 2. `world-persistence.spec.ts` — 模板创建 → 编辑保存 → 刷新恢复；导出 JSON → 删除 → 导入恢复。
 3. `game-flow.spec.ts` — 进入冒险（三栏界面）→ 休息产生本地叙事 → 子页面导航 → 返回冒险 → 刷新后叙事与状态恢复。
 4. `guidance.spec.ts` — 新游戏第一屏同时呈现开场旁白 / 当前目标卡 / 推荐行动 / 教程卡 / 顶栏目标 chip；点推荐行动推进教程步骤；跳过教程后刷新仍不出现；任务面板主线置顶、当前阶段高亮、进度条可见。
+5. `memory-management.spec.ts` — 记忆页展开单条记忆的完整属性。
+6. `storage-management.spec.ts` — 本地调用记录管理入口、gzip 导出与逐条删除、AI 思考强度设置持久化。
+7. `world-generation.spec.ts` — AI 快捷建世界位于独立工作区。
+
+## 本轮验证（2026-10-26）
+
+- `npm run typecheck` 通过；`npm run test` **76 个测试文件 / 591 个用例通过**；`npm run build` 通过。
+- Playwright **12/12 通过**（7 spec）。测试环境初次缺少 Chromium；安装到 `/tmp/airpg-playwright-cache` 后运行。两条 E2E 夹具原先硬编码 IndexedDB v3，本轮数据库升级至 v4 后改成不指定版本打开现有数据库。
+- 外链可信主页面/沙箱在真实浏览器中的插件代码加载尚未纳入 E2E；当前自动化只覆盖入口校验、权限、协议和数据迁移等单元/集成逻辑。
 
 ## 阶段 6 性能实测（2026-10-14）
 

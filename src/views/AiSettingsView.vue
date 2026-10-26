@@ -4,6 +4,7 @@ import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } fr
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
+import { AI_TASKS } from "@/modules/ai/ai-config-resolver";
 import type { AiConfig, AiTask } from "@/types";
 
 const store = useAiConfigStore();
@@ -19,7 +20,10 @@ const testResult = ref<ConnectionTestResult | null>(null);
 const pendingDelete = ref<AiConfig | null>(null);
 
 const configs = computed(() => store.configs);
-const taskLabels: Record<AiTask, string> = { narration: "旁白", dialogue: "对话", memory: "记忆管理", "world-validation": "世界校验" };
+const taskLabels: Record<AiTask, string> = {
+  narration: "旁白", dialogue: "对话", interaction: "交谈行动", memory: "记忆管理",
+  npcAgency: "NPC 自主行动", summary: "记忆摘要", embedding: "向量嵌入", worldGen: "世界生成", trade: "交易协商", "world-validation": "世界校验",
+};
 
 onMounted(() => {
   void store.loadConfigs();
@@ -60,6 +64,15 @@ function setTaskReasoningEffort(task: AiTask, event: Event): void {
   if (value === "provider-default" || value === "low" || value === "medium" || value === "high") next[task] = value;
   else delete next[task];
   editing.value.taskReasoningEffort = next;
+}
+
+function setTaskModel(task: AiTask, event: Event): void {
+  if (!editing.value) return;
+  const value = (event.target as HTMLInputElement).value.trim();
+  const next = { ...editing.value.taskModels };
+  if (value) next[task] = value.slice(0, 120);
+  else delete next[task];
+  editing.value.taskModels = next;
 }
 
 async function save(): Promise<void> {
@@ -226,14 +239,20 @@ async function confirmDelete(): Promise<void> {
               <option value="">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
             </select>
           </div>
-          <div v-for="task in (['narration', 'dialogue', 'memory', 'world-validation'] as const)" :key="task" class="field">
+          <div v-for="task in AI_TASKS" :key="task" class="field">
+            <label class="label" :for="`cfg-model-${task}`">{{ taskLabels[task] }}模型</label>
+            <input :id="`cfg-model-${task}`" class="input" type="text" :value="editing.taskModels?.[task] ?? ''" :placeholder="`跟随 ${editing.modelName || '通用模型'}`" @change="setTaskModel(task, $event)" />
+          </div>
+          <div v-for="task in AI_TASKS" :key="`reasoning-${task}`" class="field">
             <label class="label" :for="`cfg-reasoning-${task}`">{{ taskLabels[task] }}思考强度</label>
             <select :id="`cfg-reasoning-${task}`" class="select" :value="editing.taskReasoningEffort?.[task] ?? ''" @change="setTaskReasoningEffort(task, $event)">
               <option value="">跟随通用设置</option><option value="provider-default">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
             </select>
           </div>
           <label class="check memory-auto-check"><input v-model="editing.memoryAutoManagement" type="checkbox" /> 按世界档位定期自动维护记忆</label>
-          <p class="hint field-wide">强度以 reasoning_effort 参数发送；部分模型或兼容服务商可能不支持。自动维护开关只控制定期记忆整理，回合失败后的反思或上下文纠错始终按世界设置处理；记忆整理不会改写或删除原始事件。</p>
+          <label class="check memory-auto-check"><input v-model="editing.aiSummaries" type="checkbox" /> 使用 AI 生成定期记忆摘要</label>
+          <label class="check memory-auto-check"><input v-model="editing.aiEmbeddings" type="checkbox" /> 使用语义向量增强记忆检索</label>
+          <p class="hint field-wide">任务模型使用上方同一服务商、接口地址与密钥；价格按当前模型档案估算，覆盖模型价格未知时显示未知。摘要和向量会把记忆内容发送给你配置的 AI 服务；摘要只辅助检索，不是权威事实，向量检索要求服务商支持 OpenAI 兼容的 /embeddings 接口。自动维护按世界档位定期调整记忆检索等级和标签，并尝试修复可验证的来源引用，不会改写或删除原始事件。思考强度以 reasoning_effort 参数发送；部分模型或兼容服务商可能不支持。回合失败后的反思或上下文纠错按世界设置处理。</p>
         </div>
       </div>
 

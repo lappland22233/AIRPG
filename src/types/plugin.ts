@@ -82,6 +82,9 @@ export interface PluginInstance {
   updatedAt: number;
   errorInfo?: { message: string; at: number; failures: number };
   source: "builtin" | "external";
+  /** Old external plugins migrate to sandbox; trusted-main requires an explicit per-version approval. */
+  executionMode?: "sandbox" | "trusted-main";
+  trustedApproval?: { entry: string; version: string; approvedAt: number };
 }
 
 /** 命名空间存储（随存档保存） */
@@ -90,6 +93,8 @@ export interface PluginStorage {
   set<T = unknown>(key: string, value: T): Promise<void>;
   delete(key: string): Promise<void>;
   keys(): Promise<string[]>;
+  /** 显式选择一个世界的数据命名空间；插件不得跨世界共享本地数据。 */
+  forWorld(worldId: WorldId): PluginStorage;
 }
 
 export interface PluginLogger {
@@ -155,11 +160,14 @@ export interface EventTypeDefinition {
   reduce?: (state: import("./engine-state").GameState, event: import("./events").GameEvent) => void;
 }
 
-/** 插件命名空间数据（随存档保存，键 = pluginId:key） */
+/** 插件数据按世界隔离；新主键编码 [worldId, pluginId, key]，缺 worldId 表示旧全局记录。 */
 export interface PluginDataRecord {
   id: string;
   pluginId: string;
   key: string;
+  /** 缺失表示旧版本的全局数据；仅经用户选择目标世界后迁移。 */
+  worldId?: WorldId;
+  dataSchemaVersion?: number;
   value: unknown;
   updatedAt: number;
 }

@@ -139,6 +139,7 @@ export function createDefaultNarrativeConfig(): NarrativeConfig {
     repetitionSensitivity: "medium",
     allowHiddenEvents: true,
     allowIrreversibleEvents: false,
+    npcAgency: { enabled: false, maxNpcActorsPerTurn: 2 },
   };
 }
 

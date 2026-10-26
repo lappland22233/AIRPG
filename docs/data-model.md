@@ -317,6 +317,7 @@ interface NarrativeConfig {
   repetitionSensitivity: "low" | "medium" | "high";
   allowHiddenEvents: boolean;
   allowIrreversibleEvents: boolean;
+  npcAgency?: { enabled: boolean; maxNpcActorsPerTurn: number }; // 旧世界缺省关闭；1..3 个当前地点 NPC
 }
 interface MemoryConfig {
   contextBudget: ContextBudget;
@@ -622,6 +623,8 @@ interface MemoryRecord {
   status: "active" | "superseded" | "disputed";
   supersededBy?: string;         // 新记忆 ID
   tags: string[];
+  embedding?: number[];          // 用户启用 embeddings 后可选；向量保存在本地数据库/存档
+  embeddingModelName?: string;   // 仅与相同模型名的查询向量混合检索
 }
 interface SummaryRecord {
   id: string; worldId: WorldId; timelineId: TimelineId;
@@ -656,6 +659,12 @@ interface AiConfig {
   maxOutputTokens: number;
   temperature: number;
   topP: number;
+  reasoningEffort?: "low" | "medium" | "high";
+  taskModels?: Partial<Record<AiTask, string>>; // 留空沿用 modelName，共享供应商/地址/密钥
+  taskReasoningEffort?: Partial<Record<AiTask, "low" | "medium" | "high" | "provider-default">>;
+  memoryAutoManagement?: boolean;
+  aiEmbeddings?: boolean;        // 仅显式启用后调用配置的兼容 embeddings 接口
+  aiSummaries?: boolean;         // 仅显式启用后用聊天模型生成定期摘要
   streaming: boolean;
   jsonMode: boolean;
   customHeaders: Record<string, string>;   // 导出时剔除 Authorization 类
@@ -665,6 +674,7 @@ interface AiConfig {
   narrativeMode?: "split" | "combined";   // 2026-10-20 新增：缺省（旧配置）= split
   createdAt: number; updatedAt: number;
 }
+type AiTask = "narration" | "dialogue" | "interaction" | "memory" | "npcAgency" | "summary" | "embedding" | "worldGen" | "trade";
 interface ModelProfile {
   id: string; providerId: string; modelName: string;
   contextWindow?: number; maxOutputTokens?: number;
@@ -684,7 +694,7 @@ interface RequestLog {
   id: string; requestId: string;
   worldId: WorldId; timelineId: TimelineId; turnId?: TurnId;
   providerId: string; modelName: string; promptVersion: string;
-  channel?: "narration" | "dialogue" | "combined" | "world-gen" | "trade";  // 旧记录无此字段=未知
+  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory" | "npc-agency" | "summary" | "embedding"; // 旧记录无此字段=未知
   promptTokens?: number; completionTokens?: number;
   cachedReadTokens?: number; cachedWriteTokens?: number;  // undefined=供应商未提供=未知
   durationMs: number;
@@ -741,7 +751,7 @@ interface SaveSlot {
 
 ```ts
 interface SaveFile {
-  formatVersion: number;         // 当前 1
+  formatVersion: number;         // 当前 2
   exportedAt: number;
   meta: { engineVersion: string; slotName?: string; turnCount: number };
   world: WorldDefinition;
@@ -753,7 +763,7 @@ interface SaveFile {
   snapshots: Snapshot[];
   narrativeHistory: NarrativeEntry[];
   gameState: SerializedGameState;
-  pluginData?: Record<string, unknown>;  // 按插件 saveData 策略处理
+  pluginData?: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }>; // 按插件 saveData 策略处理
   checksum: string;              // 对以上内容的 SHA-256
 }
 interface NarrativeEntry {
@@ -866,6 +876,16 @@ interface PluginInstance {         // 运行态记录（plugins 仓库）
   updatedAt: number;
   errorInfo?: { message: string; at: number; failures: number };
   source: "builtin" | "external";
+  executionMode?: "sandbox" | "trusted-main"; // 旧外链插件缺省按 sandbox 处理
+  trustedApproval?: { entry: string; version: string; approvedAt: number };
+}
+
+interface PluginDataRecord {
+  id: string; pluginId: string; key: string;
+  worldId?: WorldId;              // 缺省表示旧版全局数据，仅手动复制到目标世界
+  dataSchemaVersion?: number;
+  value: unknown;
+  updatedAt: number;
 }
 
 interface PluginApi {
@@ -939,7 +959,7 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 | `aiProposals` | id | worldId, timelineId, turnId, status | AI 提议事件（confirm 级待确认项） |
 | `schemaVersions` | id（常量键） | — | 已应用的迁移记录 |
 | `plugins` | id | status | 插件运行态 |
-| `pluginData` | id（`pluginId:key`） | pluginId | 插件命名空间数据 |
+| `pluginData` | id（`[worldId, pluginId, key]` 的 JSON 编码；旧全局键保留） | pluginId, worldId, worldId+pluginId | 按世界隔离的插件数据；旧全局数据需显式复制 |
 
 约束：
 
@@ -949,7 +969,7 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 
 ## 11. 版本与迁移
 
-- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前。
+- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前；当前 IndexedDB 版本为 4，v3→v4 为世界级插件数据索引/命名空间支持，旧全局数据不自动分配世界。
 - `formatVersion`（SaveFile）：导出格式版本。
 - 世界数据 `schemaVersion`：世界定义结构版本，导入旧版本世界走 world-serializer 的迁移链。
 - 规则集 `version`：游戏内规则版本，变更产生 RULESET_CHANGED 事件；历史事件保留其发生时段的 rulesetVersion。

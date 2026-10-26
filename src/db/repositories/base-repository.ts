@@ -52,6 +52,15 @@ export class BaseRepository<T extends Entity> {
     });
   }
 
+  /** 单事务新增多条记录；主键冲突时事务整体失败，不覆盖已有内容。 */
+  async addMany(entities: T[]): Promise<void> {
+    if (entities.length === 0) return;
+    await runInTransaction([this.storeName], "readwrite", (tx) => {
+      const store = tx.objectStore(this.storeName);
+      for (const entity of entities) store.add(deepClone(entity));
+    });
+  }
+
   async delete(id: string): Promise<void> {
     await runInStore(this.storeName, "readwrite", (store) => {
       store.delete(id);

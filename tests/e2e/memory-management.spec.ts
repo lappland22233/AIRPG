@@ -12,7 +12,7 @@ test("记忆页可以展开查看单条记忆的完整属性", async ({ page }) 
 
   await page.evaluate(async (id) => {
     const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open("worldloom", 3);
+      const request = indexedDB.open("worldloom");
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);
     });

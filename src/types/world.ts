@@ -341,6 +341,12 @@ export interface NarrativeConfig {
   repetitionSensitivity: "low" | "medium" | "high";
   allowHiddenEvents: boolean;
   allowIrreversibleEvents: boolean;
+  /** 可选 NPC 自主决策；只对玩家附近的 NPC 生效，提议仍由规则引擎复核。 */
+  npcAgency?: {
+    enabled: boolean;
+    /** 每回合最多纳入决策的附近 NPC（1..3）。 */
+    maxNpcActorsPerTurn: number;
+  };
 }
 
 export interface ContextBudget {

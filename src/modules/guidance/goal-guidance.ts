@@ -132,7 +132,7 @@ function characterNameOf(input: GoalGuidanceInput, id: EntityId): string | null 
 
 /**
  * 推导「当前目标」。按序命中以下规则，永不返回「无内容」：
- * 1. 结局终态（endingId 非空）；
+ * 1. 已触发结局时保留结局提示；玩家仍可继续探索；
  * 2. 活跃任务（hidden 永不进入指引）：主线 > 周任务 > 支线，同类最近更新优先；
  *    焦点目标 = 当前阶段第一个未完成 → 回退扁平表第一个未完成 → 全完成进 wrap_up；
  * 3. 有可接任务：explore「寻找新任务」，detail 列出标题与去哪接的线索；
@@ -141,11 +141,11 @@ function characterNameOf(input: GoalGuidanceInput, id: EntityId): string | null 
 export function deriveCurrentGoal(input: GoalGuidanceInput): GuidanceGoal {
   const { world } = input;
 
-  // 规则 1：结局终态优先于一切任务
+  // 结局提示优先展示，但不会阻止玩家继续游玩。
   if (input.endingId) {
     const ending = world.endings.find((e) => e.id === input.endingId);
     const name = ending?.name ?? input.endingId;
-    const detail = [ending?.description, "可以回档或开启新世界"].filter(Boolean).join(" ");
+    const detail = [ending?.description, "故事已抵达一个结局；你仍可继续探索、完成其他任务，或回档开启分支。"].filter(Boolean).join(" ");
     return {
       kind: "ending",
       questId: null,

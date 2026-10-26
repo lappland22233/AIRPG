@@ -12,7 +12,7 @@ import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
 
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
-const AI_TASKS = ["narration", "dialogue", "memory", "world-validation"] as const;
+export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcAgency", "summary", "embedding", "worldGen", "trade", "world-validation"] as const;
 
 /**
  * 旧配置兼容：`narrativeMode` 是 2026-10-20 新增字段，缺失时按 `split` 处理。
@@ -25,12 +25,19 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
       return value === "provider-default" || REASONING_EFFORTS.has(value ?? "") ? [[task, value]] : [];
     }),
   ) as AiConfig["taskReasoningEffort"];
+  const taskModels = Object.fromEntries(AI_TASKS.flatMap((task) => {
+    const value = config.taskModels?.[task];
+    return typeof value === "string" && value.trim() ? [[task, value.trim().slice(0, 120)]] : [];
+  })) as AiConfig["taskModels"];
   return {
     ...config,
     narrativeMode: config.narrativeMode === "combined" ? "combined" : "split",
     reasoningEffort: REASONING_EFFORTS.has(config.reasoningEffort ?? "") ? config.reasoningEffort : undefined,
     taskReasoningEffort,
+    taskModels,
     memoryAutoManagement: config.memoryAutoManagement === true,
+    aiEmbeddings: config.aiEmbeddings === true,
+    aiSummaries: config.aiSummaries === true,
   };
 }
 
@@ -39,6 +46,11 @@ export function reasoningEffortForTask(config: AiConfig, task?: AiTask): AiConfi
   const override = config.taskReasoningEffort?.[task];
   if (override === "provider-default") return undefined;
   return override ?? config.reasoningEffort;
+}
+
+/** 任务级模型覆盖；所有任务仍共用该配置的 provider、base URL 和密钥。 */
+export function modelNameForTask(config: AiConfig, task: AiTask): string {
+  return config.taskModels?.[task]?.trim() || config.modelName;
 }
 
 /** 单次综合生成同时覆盖旁白和对白，选用两项中较高的有效强度。 */

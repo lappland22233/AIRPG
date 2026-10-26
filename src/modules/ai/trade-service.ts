@@ -11,6 +11,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
+import { modelNameForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
@@ -437,7 +438,7 @@ export async function negotiateTrade(options: {
     const response = await managedChat(
       adapter,
       {
-        model: options.config.modelName,
+        model: modelNameForTask(options.config, "trade"),
         messages,
         temperature: 0.7,
         topP: options.config.topP,
@@ -475,7 +476,7 @@ export async function negotiateTrade(options: {
       timelineId: options.state.timelineId,
       turnId: "trade",
       providerId: options.config.providerName,
-      modelName: options.config.modelName,
+      modelName: modelNameForTask(options.config, "trade"),
       promptVersion: TRADE_PROMPT_VERSION,
       channel: "trade",
       usage: response.usage ?? {},
@@ -495,7 +496,7 @@ export async function negotiateTrade(options: {
         timelineId: options.state.timelineId,
         turnId: "trade",
         providerId: options.config.providerName,
-        modelName: options.config.modelName,
+        modelName: modelNameForTask(options.config, "trade"),
         promptVersion: TRADE_PROMPT_VERSION,
         channel: "trade",
         usage: {},
@@ -515,7 +516,7 @@ export async function negotiateTrade(options: {
       timelineId: options.state.timelineId,
       turnId: "trade",
       providerId: options.config.providerName,
-      modelName: options.config.modelName,
+      modelName: modelNameForTask(options.config, "trade"),
       promptVersion: TRADE_PROMPT_VERSION,
       channel: "trade",
       usage: {},

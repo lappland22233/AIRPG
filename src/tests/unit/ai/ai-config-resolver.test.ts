@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
+import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { setMemoryKey } from "@/modules/ai/secure-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -85,5 +85,14 @@ describe("AI 配置解析", () => {
     expect(reasoningEffortForTask(cfg, "dialogue")).toBe("high");
     expect(reasoningEffortForTask(cfg, "memory")).toBeUndefined();
     expect(reasoningEffortForCombined(cfg)).toBe("high");
+  });
+
+  it("按任务选择模型并兼容旧配置；空模型覆盖会回退通用模型", () => {
+    const cfg = normalizeAiConfig(config({ taskModels: { dialogue: " dialogue-fast ", memory: "  " } }));
+    expect(modelNameForTask(cfg, "dialogue")).toBe("dialogue-fast");
+    expect(modelNameForTask(cfg, "memory")).toBe("gpt-test");
+    expect(modelNameForTask(cfg, "npcAgency")).toBe("gpt-test");
+    expect(cfg.taskModels).toEqual({ dialogue: "dialogue-fast" });
+    expect(modelNameForTask(normalizeAiConfig(config()), "narration")).toBe("gpt-test");
   });
 });

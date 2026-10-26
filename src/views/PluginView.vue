@@ -6,11 +6,17 @@ import { BUILTIN_PLUGIN_MODULES } from "@/modules/plugin/builtin";
 import { pluginManager } from "@/modules/plugin/plugin-manager";
 import { addAllowedHost, listAllowedHosts, removeAllowedHost } from "@/modules/plugin/host-whitelist";
 import { validateEntry } from "@/modules/plugin/manifest";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { pluginDataRepository } from "@/db/repositories/plugin-data-repository";
+import { copyLegacyPluginDataToWorld, deleteLegacyPluginData } from "@/modules/plugin/plugin-storage";
 import { SENSITIVE_PERMISSIONS } from "@/types";
-import type { PluginInstance, PluginPermission } from "@/types";
+import type { PluginInstance, PluginPermission, WorldDefinition } from "@/types";
 
 const { showError, showSuccess } = useToast();
 const instances = ref<PluginInstance[]>([]);
+const worlds = ref<WorldDefinition[]>([]);
+const legacyCounts = ref<Record<string, number>>({});
+const selectedWorlds = ref<Record<string, string>>({});
 const busy = ref(false);
 const expanded = ref<string | null>(null);
 /** 外链插件主机白名单（默认空 → 无法安装外链插件） */
@@ -19,8 +25,9 @@ const hostInput = ref("");
 /** 外链插件 manifest 来源：粘贴 JSON 或从白名单主机拉取 */
 const manifestJson = ref("");
 const manifestUrl = ref("");
+const externalExecutionMode = ref<"sandbox" | "trusted-main">("sandbox");
 /** 待确认的外链插件安装（完全信任） */
-const pendingTrust = ref<{ manifest: Record<string, unknown>; name: string; entry: string } | null>(null);
+const pendingTrust = ref<{ manifest: Record<string, unknown>; name: string; entry: string; version: string; executionMode: "sandbox" | "trusted-main" } | null>(null);
 
 const installedIds = computed(() => new Set(instances.value.map((i) => i.id)));
 const installableBuiltins = computed(() =>
@@ -41,6 +48,16 @@ async function load(): Promise<void> {
   await pluginManager.init();
   await pluginManager.restoreEnabled();
   instances.value = pluginManager.list();
+  worlds.value = await worldsRepository.getAll();
+  const counts: Record<string, number> = {};
+  for (const instance of instances.value) {
+    const records = await pluginDataRepository.legacyByPlugin(instance.id);
+    counts[instance.id] = records.length;
+  }
+  legacyCounts.value = counts;
+  for (const instance of instances.value) {
+    if (!selectedWorlds.value[instance.id] && worlds.value.length > 0) selectedWorlds.value[instance.id] = worlds.value[0].id;
+  }
 }
 
 async function run(action: () => Promise<void>, message: string): Promise<void> {
@@ -75,6 +92,20 @@ function restore(id: string): Promise<void> {
   return run(() => pluginManager.restore(id), "插件已恢复（需重新启用）");
 }
 
+function migrateLegacy(instance: PluginInstance): Promise<void> {
+  const worldId = selectedWorlds.value[instance.id];
+  if (!worldId) return Promise.resolve();
+  return run(
+    () => copyLegacyPluginDataToWorld(instance.id, worldId).then(() => undefined),
+    "旧插件数据已复制到所选世界，旧副本仍保留",
+  );
+}
+
+function clearLegacy(instance: PluginInstance): Promise<void> {
+  if (!window.confirm(`删除插件 ${instance.manifest.name} 的旧全局数据？此操作不可撤销。`)) return Promise.resolve();
+  return run(() => deleteLegacyPluginData(instance.id), "旧全局插件数据已删除");
+}
+
 function togglePermission(instance: PluginInstance, permission: PluginPermission, granted: boolean): Promise<void> {
   return run(() => pluginManager.setPermission(instance.id, permission, granted), granted ? "已授权" : "已撤销权限");
 }
@@ -82,7 +113,7 @@ function togglePermission(instance: PluginInstance, permission: PluginPermission
 function diagnosticsFor(id: string): string {
   const diag = pluginManager.diagnostics(id);
   if (!diag) return "";
-  const where = diag.sandboxed ? "沙箱内运行" : "内置（同 realm）";
+  const where = diag.sandboxed ? "iframe 沙箱" : diag.instance.source === "external" ? "可信主页面执行" : "内置代码";
   return `${where} · 扩展点 ${diag.extensionCount} · 最近日志 ${diag.logs.length}`;
 }
 
@@ -102,7 +133,7 @@ function removeHost(host: string): void {
   showSuccess(`已移除 ${host}`);
 }
 
-/** 解析 manifest（粘贴或从白名单主机拉取）→ 进入「完全信任」确认 */
+/** 解析 manifest（粘贴或从白名单主机拉取）→ 进入执行模式确认 */
 async function prepareExternalInstall(source: "json" | "url"): Promise<void> {
   const allowedHosts = listAllowedHosts();
   try {
@@ -129,19 +160,21 @@ async function prepareExternalInstall(source: "json" | "url"): Promise<void> {
       manifest,
       name: String(manifest.name ?? manifest.id ?? "(未命名插件)"),
       entry: String(manifest.entry),
+      version: String(manifest.version ?? ""),
+      executionMode: externalExecutionMode.value,
     };
   } catch (e) {
     showError((e as Error).message);
   }
 }
 
-/** 完全信任确认后安装（沙箱隔离宿主存储与 DOM，但不限制插件的网络出口） */
+/** 用户确认执行模式后安装外链插件。 */
 async function confirmTrustInstall(): Promise<void> {
   const pending = pendingTrust.value;
   if (!pending) return;
   await run(
-    () => pluginManager.install(pending.manifest, { trusted: true }).then(() => undefined),
-    `已安装外链插件 ${pending.name}（运行在沙箱中）`,
+    () => pluginManager.install(pending.manifest, { trusted: true, executionMode: pending.executionMode }).then(() => undefined),
+    `已安装外链插件 ${pending.name}`,
   );
   pendingTrust.value = null;
 }
@@ -175,7 +208,7 @@ async function confirmTrustInstall(): Promise<void> {
     </section>
 
     <section class="panel install-block">
-      <h2><ShieldAlert :size="16" /> 外链插件（沙箱）</h2>
+      <h2><ShieldAlert :size="16" /> 外链插件</h2>
       <p class="hint">
         外链插件运行在 <code>sandbox="allow-scripts"</code> 的 iframe 中（不透明源）：读不到本应用的
         localStorage / IndexedDB / DOM；能力经消息协议回到宿主并按权限逐调用检查。
@@ -194,6 +227,14 @@ async function confirmTrustInstall(): Promise<void> {
           </li>
         </ul>
         <p v-else class="hint">白名单为空：外链插件入口一律拒绝（fail-closed）。</p>
+      </div>
+      <div class="field">
+        <label class="label" for="plugin-execution-mode">外链插件执行模式</label>
+        <select id="plugin-execution-mode" v-model="externalExecutionMode" class="input">
+          <option value="sandbox">iframe 沙箱（受限能力）</option>
+          <option value="trusted-main">可信主页面执行（完整能力）</option>
+        </select>
+        <p class="hint">完整能力会在主页面执行插件任意代码，可读取本应用 DOM、IndexedDB、游戏数据与浏览器内 API 密钥。信任绑定入口与声明版本；远端可在不改版本号的情况下替换代码。</p>
       </div>
       <div class="field">
         <label class="label" for="plugin-manifest-url">从白名单主机拉取 manifest（需该主机允许 CORS）</label>
@@ -259,6 +300,18 @@ async function confirmTrustInstall(): Promise<void> {
           最近错误：{{ instance.errorInfo.message }}（失败 {{ instance.errorInfo.failures }} 次）
         </p>
 
+        <div v-if="legacyCounts[instance.id]" class="legacy-data">
+          <p class="hint">检测到 {{ legacyCounts[instance.id] }} 条旧全局插件数据。复制前请选择所属世界；复制成功后可单独删除旧副本。</p>
+          <label class="label" :for="`legacy-world-${instance.id}`">迁移目标世界</label>
+          <select :id="`legacy-world-${instance.id}`" v-model="selectedWorlds[instance.id]" class="input">
+            <option v-for="world in worlds" :key="world.id" :value="world.id">{{ world.name }}</option>
+          </select>
+          <div class="plugin-actions">
+            <button class="btn btn-sm" :disabled="busy || !selectedWorlds[instance.id]" @click="migrateLegacy(instance)">复制到所选世界</button>
+            <button class="btn btn-sm btn-danger" :disabled="busy" @click="clearLegacy(instance)">删除旧全局副本</button>
+          </div>
+        </div>
+
         <details class="plugin-detail" :open="expanded === instance.id" @toggle="expanded = expanded === instance.id ? null : instance.id">
           <summary>权限与诊断（{{ instance.grantedPermissions.length }}/{{ instance.manifest.permissions.length }} 已授权）</summary>
           <ul class="perm-list">
@@ -284,19 +337,24 @@ async function confirmTrustInstall(): Promise<void> {
     <transition name="fade">
       <div v-if="pendingTrust" class="modal-mask" @click.self="pendingTrust = null">
         <div class="modal panel" role="dialog" aria-modal="true">
-          <h3>完全信任确认</h3>
+          <h3>外链插件信任确认</h3>
           <p>
             即将安装外链插件 <strong>{{ pendingTrust.name }}</strong>，入口：
-            <code>{{ pendingTrust.entry }}</code>
+            <code>{{ pendingTrust.entry }}</code> · v{{ pendingTrust.version }} · {{ pendingTrust.executionMode === 'trusted-main' ? '可信主页面执行' : 'iframe 沙箱' }}
           </p>
-          <ul class="perm-list">
-            <li>插件代码运行在 sandbox iframe（不透明源）中：<strong>读不到</strong>本应用的存储、DOM 与 Cookie。</li>
-            <li>插件仍可自行访问网络：<strong>沙箱不限制网络出口</strong>，其可接触到的事件与配置数据可能被外发。</li>
-            <li>只能使用沙箱支持的扩展点（公式 / 世界模板 / 叙事钩子 + 命名空间存储）；aiProvider、UI 面板等能力对沙箱插件一律不可用。</li>
+          <ul v-if="pendingTrust.executionMode === 'sandbox'" class="perm-list">
+            <li>代码运行于 iframe 沙箱，无法读取本应用的 DOM、IndexedDB 和 Cookie；网络出口不受限制。</li>
+            <li>只开放沙箱可表达的扩展点；完整扩展点需选择可信主页面执行。</li>
+          </ul>
+          <ul v-else class="perm-list">
+            <li><strong>插件任意代码将在主页面执行。</strong>它可读取或修改 DOM、IndexedDB、游戏数据和浏览器内 API 密钥，也可发起网络请求。</li>
+            <li>PluginApi 权限只检查通过门面的注册调用，不能限制插件直接访问浏览器对象。</li>
+            <li>停用会调用 teardown 并撤销扩展点；插件启动的定时器和其他副作用可能要刷新页面才能停止。</li>
+            <li>授权绑定当前入口与声明版本；入口或版本升级需要重新确认。但系统不固定代码哈希，托管方可以在相同 URL、相同版本下替换代码。</li>
           </ul>
           <div class="modal-actions">
             <button class="btn" @click="pendingTrust = null">取消</button>
-            <button class="btn btn-danger" :disabled="busy" @click="confirmTrustInstall">完全信任并安装</button>
+            <button class="btn btn-danger" :disabled="busy" @click="confirmTrustInstall">确认并安装</button>
           </div>
         </div>
       </div>
@@ -367,6 +425,15 @@ async function confirmTrustInstall(): Promise<void> {
 .plugin-card {
   padding: var(--space-4);
   margin-bottom: var(--space-3);
+}
+
+.legacy-data {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
 }
 
 .plugin-head {

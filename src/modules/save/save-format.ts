@@ -6,7 +6,7 @@
  */
 
 export const ENGINE_VERSION = "0.1.0";
-export const SAVE_FORMAT_VERSION = 1;
+export const SAVE_FORMAT_VERSION = 2;
 
 export interface SaveMigrationStep {
   id: string;
@@ -47,6 +47,34 @@ registerSaveMigration({
         turnCount: Number(meta.turnCount ?? 0),
       },
     };
+  },
+});
+
+/** 把 v1 的全局键值对象迁为带版本的插件命名空间。 */
+registerSaveMigration({
+  id: "builtin:1-2-plugin-data-versions",
+  fromVersion: 1,
+  toVersion: 2,
+  description: "为插件存档数据加入独立 schema 版本",
+  migrate(save) {
+    const raw = save.pluginData;
+    const pluginData: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }> = {};
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      for (const [pluginId, value] of Object.entries(raw as Record<string, unknown>)) {
+        const namespace = value && typeof value === "object" && !Array.isArray(value)
+          ? value as Record<string, unknown>
+          : {};
+        if (Number.isInteger(namespace.dataSchemaVersion) && namespace.values && typeof namespace.values === "object") {
+          pluginData[pluginId] = {
+            dataSchemaVersion: Number(namespace.dataSchemaVersion),
+            values: namespace.values as Record<string, unknown>,
+          };
+        } else {
+          pluginData[pluginId] = { dataSchemaVersion: 1, values: namespace };
+        }
+      }
+    }
+    return { ...save, formatVersion: 2, pluginData };
   },
 });
 

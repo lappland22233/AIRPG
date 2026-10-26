@@ -3,8 +3,10 @@
  * 升级只允许向前（migration-manager 登记迁移）。
  */
 
+import { applyDatabaseMigrations } from "./migrations";
+
 export const DB_NAME = "worldloom";
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 export const STORE_NAMES = [
   "worlds",
@@ -188,7 +190,11 @@ export const SCHEMA: StoreSchema[] = [
   {
     name: "pluginData",
     keyPath: "id",
-    indexes: [{ name: "pluginId", keyPath: "pluginId" }],
+    indexes: [
+      { name: "pluginId", keyPath: "pluginId" },
+      { name: "worldId", keyPath: "worldId" },
+      { name: "worldId_pluginId", keyPath: ["worldId", "pluginId"] },
+    ],
   },
 ];
 
@@ -211,4 +217,5 @@ export function upgradeDatabase(tx: IDBTransaction, oldVersion: number): void {
   if (oldVersion === 0) {
     // 首次创建：无数据需要迁移
   }
+  applyDatabaseMigrations(tx, oldVersion, DB_VERSION, STORE_NAMES);
 }

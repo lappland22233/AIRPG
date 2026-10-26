@@ -68,7 +68,7 @@ import { checkConflicts, type ConflictReport } from "@/modules/memory/conflict-c
 import { AiServiceError } from "@/types/ai";
 import { estimateCost } from "./token-stats";
 import { writeRequestLog } from "./request-log";
-import { reasoningEffortForCombined, reasoningEffortForTask } from "./ai-config-resolver";
+import { modelNameForTask, reasoningEffortForCombined, reasoningEffortForTask } from "./ai-config-resolver";
 import { providerCacheTracker, contextCache, contextCacheKey, cacheParamsFor } from "./cache-manager";
 import { computeNarrativeState, decideDirection } from "@/modules/narrative/narrative-director";
 import {
@@ -192,6 +192,12 @@ interface InteractionOutcome {
 const DIALOGUE_FAILURE_LIMIT = 3;
 let consecutiveDialogueFailures = 0;
 
+function taskCost(usage: TokenUsage, config: AiConfig, task: "narration" | "dialogue" | "interaction") {
+  return modelNameForTask(config, task) === config.modelName
+    ? estimateCost(usage, config.modelProfile)
+    : { currency: config.modelProfile.currency, known: false as const };
+}
+
 /** 测试辅助：重置会话级失败计数 */
 export function resetAiSessionStateForTests(): void {
   consecutiveDialogueFailures = 0;
@@ -297,7 +303,7 @@ export class AiService {
       timelineId: request.state.timelineId,
       turnId: request.action.turnId,
       providerId: request.config.providerName,
-      modelName: request.config.modelName,
+      modelName: modelNameForTask(request.config, "narration"),
       promptVersion: mode === "split" ? NARRATION_PROMPT_VERSION : PROMPT_VERSION,
       channel: mode === "split" ? "narration" : "combined",
       usage: {},
@@ -333,7 +339,8 @@ export class AiService {
     const narrativeState = computeNarrativeState(state, history, action);
     const direction = decideDirection(narrativeState, action, history);
     const player = findPlayer(state);
-    const retrieval = this.retrieve(state, action, player);
+    const retrieval = await this.retrieve(state, action, player, config);
+    const summaries = await memoryService.recentSummaries(state.timelineId, 2, state.lastEventSeq);
 
     // ---- 旁白通道 ----
     const stablePrefix = buildNarrationStablePrefixMessage(state);
@@ -361,6 +368,7 @@ export class AiService {
       stateSceneText,
       recentText,
       retrieval,
+      summaries,
       constraintText: `${narrationStyleDirectives(state.world.narrativeConfig)}\n\n${buildNarrationConstraintText(state, config)}`,
       maxContextTokens: memoryPreset.maxContextTokens,
       ratios: state.world.memoryConfig.contextBudget,
@@ -404,7 +412,7 @@ export class AiService {
       timeToFirstTokenMs = undefined;
       generationDurationMs = undefined;
       const baseRequest = {
-        model: config.modelName,
+        model: modelNameForTask(config, "narration"),
         messages,
         temperature: config.temperature,
         topP: config.topP,
@@ -562,7 +570,7 @@ export class AiService {
       timelineId: state.timelineId,
       turnId: action.turnId,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName: modelNameForTask(config, "narration"),
       promptVersion: NARRATION_PROMPT_VERSION,
       channel: "narration",
       usage: usage ?? {},
@@ -572,7 +580,7 @@ export class AiService {
       diagnostics,
       status: "success",
       retryCount,
-      estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      estimatedCost: usage ? taskCost(usage, config, "narration") : { currency: config.modelProfile.currency, known: false },
       qualityScore: finalNarration.result.quality,
     });
     if (usage) providerCacheTracker.record(usage);
@@ -633,11 +641,11 @@ export class AiService {
     const diagnostics: RequestDiagnostics = { prompt: messages.map((message) => ({ ...message })), responseText: "", localParse: "等待交互规划" };
     try {
       const result = await managedChat(adapter, {
-        model: config.modelName,
+        model: modelNameForTask(config, "interaction"),
         messages,
         temperature: Math.min(0.5, config.temperature),
         topP: config.topP,
-        reasoningEffort: reasoningEffortForTask(config, "narration"),
+        reasoningEffort: reasoningEffortForTask(config, "interaction"),
         maxTokens: Math.min(1600, config.maxOutputTokens),
         jsonMode: config.jsonMode,
         stream: false,
@@ -656,11 +664,11 @@ export class AiService {
       diagnostics.localParse = `交互 Schema 通过；事件校验：接受 ${validated.proposedEvents.length}、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length}、拒绝 ${validated.rejected.length}；行动建议 ${suggestedChoices.length}。`;
       const log = await this.writeLog({
         worldId: state.worldId, timelineId: state.timelineId, turnId: action.turnId,
-        providerId: config.providerName, modelName: config.modelName,
+        providerId: config.providerName, modelName: modelNameForTask(config, "interaction"),
         promptVersion: INTERACTION_PROMPT_VERSION, channel: "interaction",
         usage: result.usage ?? {}, durationMs: Date.now() - startedAt,
         diagnostics, status: "success", retryCount: result.retryCount,
-        estimatedCost: result.usage ? estimateCost(result.usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+        estimatedCost: result.usage ? taskCost(result.usage, config, "interaction") : { currency: config.modelProfile.currency, known: false },
       });
       if (result.usage) providerCacheTracker.record(result.usage);
       return { validated, suggestedChoices, log };
@@ -669,7 +677,7 @@ export class AiService {
       if (diagnostics.localParse === "等待交互规划") diagnostics.localParse = `请求未完成：${aiError.type} · ${aiError.message}`;
       const log = await this.writeLog({
         worldId: state.worldId, timelineId: state.timelineId, turnId: action.turnId,
-        providerId: config.providerName, modelName: config.modelName,
+        providerId: config.providerName, modelName: modelNameForTask(config, "interaction"),
         promptVersion: INTERACTION_PROMPT_VERSION, channel: "interaction",
         usage: {}, durationMs: Date.now() - startedAt, diagnostics,
         status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
@@ -765,7 +773,7 @@ export class AiService {
         const result = await managedChat(
           context.adapter,
           {
-            model: config.modelName,
+            model: modelNameForTask(config, "dialogue"),
             messages,
             temperature: Math.min(1, config.temperature),
             topP: config.topP,
@@ -823,7 +831,7 @@ export class AiService {
           timelineId: state.timelineId,
           turnId: action.turnId,
           providerId: config.providerName,
-          modelName: config.modelName,
+          modelName: modelNameForTask(config, "dialogue"),
           promptVersion: DIALOGUE_PROMPT_VERSION,
           channel: "dialogue",
           usage: usage ?? {},
@@ -831,7 +839,7 @@ export class AiService {
           diagnostics,
           status: "success",
           retryCount,
-          estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+          estimatedCost: usage ? taskCost(usage, config, "dialogue") : { currency: config.modelProfile.currency, known: false },
         });
         if (usage) providerCacheTracker.record(usage);
         return { ...best, log };
@@ -854,7 +862,7 @@ export class AiService {
         timelineId: state.timelineId,
         turnId: action.turnId,
         providerId: config.providerName,
-        modelName: config.modelName,
+        modelName: modelNameForTask(config, "dialogue"),
         promptVersion: DIALOGUE_PROMPT_VERSION,
         channel: "dialogue",
         usage: usage ?? {},
@@ -862,7 +870,7 @@ export class AiService {
         diagnostics,
         status: "success",
         retryCount,
-        estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+        estimatedCost: usage ? taskCost(usage, config, "dialogue") : { currency: config.modelProfile.currency, known: false },
       });
       if (usage) providerCacheTracker.record(usage);
       return { ...best, log };
@@ -876,7 +884,7 @@ export class AiService {
       timelineId: state.timelineId,
       turnId: action.turnId,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName: modelNameForTask(config, "dialogue"),
       promptVersion: DIALOGUE_PROMPT_VERSION,
       channel: "dialogue",
       usage: {},
@@ -910,7 +918,8 @@ export class AiService {
     const narrativeState = computeNarrativeState(state, history, action);
     const direction = decideDirection(narrativeState, action, history);
     const player = findPlayer(state);
-    const retrieval = this.retrieve(state, action, player);
+    const retrieval = await this.retrieve(state, action, player, config);
+    const summaries = await memoryService.recentSummaries(state.timelineId, 2, state.lastEventSeq);
 
     const baseContext = assembleContext({
       state,
@@ -924,6 +933,7 @@ export class AiService {
         correctionPrompt(request, "game"),
       ].filter((part): part is string => !!part && part.trim().length > 0).join("\n\n"),
       retrieval,
+      summaries,
       constraintText: `${styleDirectives(state.world.narrativeConfig)}\n\n${buildOutputConstraintText(state, config.maxOutputTokens)}`,
       maxContextTokens: memoryPreset.maxContextTokens,
       ratios: state.world.memoryConfig.contextBudget,
@@ -967,7 +977,7 @@ export class AiService {
       timeToFirstTokenMs = undefined;
       generationDurationMs = undefined;
       const baseRequest = {
-        model: config.modelName,
+        model: modelNameForTask(config, "narration"),
         messages,
         temperature: config.temperature,
         topP: config.topP,
@@ -1114,7 +1124,7 @@ export class AiService {
       timelineId: state.timelineId,
       turnId: action.turnId,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName: modelNameForTask(config, "narration"),
       promptVersion: PROMPT_VERSION,
       channel: "combined",
       usage: usage ?? {},
@@ -1124,7 +1134,7 @@ export class AiService {
       diagnostics,
       status: "success",
       retryCount,
-      estimatedCost: usage ? estimateCost(usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      estimatedCost: usage ? taskCost(usage, config, "narration") : { currency: config.modelProfile.currency, known: false },
       qualityScore: finalAttempt.result.quality,
     });
     if (usage) providerCacheTracker.record(usage);
@@ -1150,7 +1160,7 @@ export class AiService {
   }
 
   /** 记忆检索（L3）：只取与当前场景/行动相关的少量记忆 */
-  private retrieve(state: GameState, action: GameAction, player: ReturnType<typeof findPlayer>) {
+  private async retrieve(state: GameState, action: GameAction, player: ReturnType<typeof findPlayer>, config: AiConfig) {
     const query: RetrievalQuery = {
       worldId: state.worldId,
       timelineId: state.timelineId,
@@ -1164,7 +1174,7 @@ export class AiService {
       currentSeq: state.lastEventSeq,
       topK: resolveMemoryPreset(state.world.memoryConfig).retrievalTopK,
     };
-    return memoryService.index.size > 0 ? memoryService.search(query) : null;
+    return memoryService.index.size > 0 ? memoryService.searchWithEmbeddings(query, config, action.turnId) : null;
   }
 
   private async writeLog(entry: Omit<RequestLog, "id" | "requestId" | "createdAt">): Promise<RequestLog> {

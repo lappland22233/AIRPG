@@ -9,12 +9,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { eventsRepository } from "@/db/repositories/events-repository";
+import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { favorabilityOf } from "@/modules/relations/favorability";
 import { resetAiSessionStateForTests } from "@/modules/ai/ai-service";
+import { validateProposals } from "@/modules/ai/output-validator";
+import { aiService } from "@/modules/ai/ai-service";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { resetDatabase, startTemplateWorld } from "@/tests/helpers/engine-test-utils";
 import type { AiConfig, WorldDefinition } from "@/types";
@@ -58,14 +63,18 @@ function baseConfig(): AiConfig {
   };
 }
 
-function stubChannelResponses(responses: Partial<Record<"dialogue" | "interaction" | "narration", unknown[]>>): void {
-  const indexes: Record<"dialogue" | "interaction" | "narration", number> = { dialogue: 0, interaction: 0, narration: 0 };
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_url: string, init?: RequestInit) => {
+function stubChannelResponses(responses: Partial<Record<"dialogue" | "interaction" | "narration" | "npcAgency", unknown[]>>): void {
+  const indexes: Record<"dialogue" | "interaction" | "narration" | "npcAgency", number> = { dialogue: 0, interaction: 0, narration: 0, npcAgency: 0 };
+  vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { messages: Array<{ role: string; content: string }> };
       const system = body.messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
-      const channel = system.includes("镜头叙述者") ? "narration" : system.includes("交谈行动规划 agent") ? "interaction" : "dialogue";
+      const channel = system.includes("负责为玩家附近的 NPC")
+        ? "npcAgency"
+        : system.includes("镜头叙述者")
+          ? "narration"
+          : system.includes("交谈行动规划 agent")
+            ? "interaction"
+            : "dialogue";
       const payloads = responses[channel] ?? [{ foo: "unexpected request" }];
       const payload = payloads[Math.min(indexes[channel], payloads.length - 1)];
       indexes[channel] += 1;
@@ -76,8 +85,7 @@ function stubChannelResponses(responses: Partial<Record<"dialogue" | "interactio
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
-    }),
-  );
+    }));
 }
 
 beforeEach(async () => {
@@ -155,5 +163,120 @@ describe("双通道叙事（Store 接线）", () => {
     expect(entry.dialogue[0].characterId).toBe(npc.id);
     expect(useToast().toast.value?.kind).toBe("warning");
     expect(useToast().toast.value?.message).toContain("本地对白");
+  });
+
+  it("世界启用 NPC 自主行动后自动落地微小行为并将重大事件留给玩家确认", async () => {
+    const configuredWorld: WorldDefinition = {
+      ...world,
+      narrativeConfig: {
+        ...world.narrativeConfig,
+        npcAgency: { enabled: true, maxNpcActorsPerTurn: 1 },
+      },
+    };
+    await worldsRepository.put(configuredWorld);
+
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const player = gameRuntime.getPlayer()!;
+    const npc = createNpcCharacter(configuredWorld, timelineId, { name: "老盐", locationId: player.locationId });
+    await gameRuntime.spawnCharacter(npc);
+    const questId = world.quests[0].id;
+    const majorProposal = {
+      type: "QUEST_COMPLETED",
+      actorId: npc.id,
+      targetIds: [],
+      payload: { questId },
+      reason: "老盐声称任务已经完成",
+      importance: 0.9,
+    };
+    const checkedMajor = validateProposals({ narration: "", proposedEvents: [majorProposal] }, gameRuntime.getState());
+    expect(checkedMajor.decisions).toHaveLength(1);
+    expect(checkedMajor.decisions[0].decision.allowed).toBe(true);
+
+    stubChannelResponses({
+      npcAgency: [{
+        narration: "老盐先和旅者打了招呼。",
+        proposedEvents: [
+          {
+            type: "CHARACTER_TALKED",
+            actorId: npc.id,
+            targetIds: [player.id],
+            payload: { characterId: npc.id, topic: "潮汐", message: "晚潮要来了。" },
+            reason: "回应旅者",
+            importance: 0.2,
+          },
+          {
+            type: "QUEST_COMPLETED",
+            actorId: npc.id,
+            targetIds: [],
+            payload: { questId },
+            reason: "老盐声称任务已经完成",
+            importance: 0.9,
+          },
+        ],
+      }],
+      narration: [{ narration: NARRATION, proposedEvents: [] }],
+      dialogue: [{ lines: [] }],
+    });
+
+    expect((await game.submitAction("rest", { hours: 1 })).ok).toBe(true);
+    const persistedEvents = await eventsRepository.byTimeline(timelineId);
+    const pendingProposals = await aiProposalsRepository.pendingByTimeline(timelineId);
+    expect(persistedEvents.some((event) => event.type === "CHARACTER_TALKED" && event.actorId === npc.id)).toBe(true);
+    expect(game.entries.at(-1)?.eventTypes).toContain("CHARACTER_TALKED");
+    const pendingQuest = pendingProposals.find((proposal) =>
+      proposal.batchActionId.startsWith("npc-agency-") && proposal.event.type === "QUEST_COMPLETED",
+    );
+    expect(pendingQuest).toBeDefined();
+    expect(game.proposals.some((proposal) => proposal.id === pendingQuest?.id)).toBe(true);
+    expect(gameRuntime.getState().quests.get(questId)?.status).not.toBe("completed");
+  });
+
+  it.each([
+    ["硬性旁白问题", [{ severity: "hard", detail: "空转叙述" }], { ok: true, conflicts: [] }],
+    ["权威事实冲突", [], { ok: false, conflicts: [{ kind: "character_dead", detail: "角色已经死亡", action: "reject" }] }],
+  ])("%s 后不落地 AI 提议", async (_name, narrationIssues, conflicts) => {
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const player = gameRuntime.getPlayer()!;
+    const currencyId = world.currencies[0].id;
+    const before = player.currencies[currencyId] ?? 0;
+    const event = {
+      type: "GOLD_CHANGED",
+      actorId: player.id,
+      targetIds: [],
+      payload: { currencyId, delta: 25, reason: "拒绝的剧情奖励" },
+      reason: "拒绝的剧情奖励",
+      importance: "B",
+    };
+    const proposed = {
+      response: { narration: NARRATION, dialogue: [], proposedEvents: [] },
+      proposedEvents: [event],
+      decisions: [{ event, decision: { tier: "auto", allowed: true, reason: "合法" }, index: 0 }],
+      rejected: [],
+    };
+    vi.spyOn(aiService, "generate").mockResolvedValue({
+      raw: "{}",
+      response: { narration: NARRATION, dialogue: [], proposedEvents: [] },
+      validated: proposed,
+      conflicts,
+      repetition: { overall: 0, findings: [], needsRetry: false },
+      quality: undefined,
+      qualityRetries: 0,
+      degrade: { mode: "none", reason: "" },
+      log: {} as never,
+      context: {} as never,
+      direction: { mode: "exploration", directive: "", reason: "" },
+      narrativeMode: "split",
+      dialogueFallback: false,
+      dialogueRejected: [],
+      narrationIssues,
+      logs: [],
+    } as never);
+
+    expect((await game.submitAction("rest", { hours: 1 })).ok).toBe(true);
+    expect(gameRuntime.getPlayer()!.currencies[currencyId] ?? 0).toBe(before);
   });
 });

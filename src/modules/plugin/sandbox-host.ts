@@ -15,6 +15,7 @@
 
 import { uuid } from "@/db/uuid";
 import type { PluginLogger, PluginPermission, PluginStorage } from "@/types";
+import { getActivePluginWorld } from "./plugin-storage";
 import {
   SANDBOX_PROTOCOL,
   isSandboxEnvelope,
@@ -54,106 +55,18 @@ interface PendingCall {
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_PAYLOAD_BYTES = 256 * 1024;
 
-/** 沙箱引导页（宿主内联生成，插件自身代码只从白名单 https 入口加载） */
-export function buildSandboxDocument(channel: string, entry: string): string {
-  return `<!doctype html>
-<html><head><meta charset="utf-8"><title>worldloom plugin sandbox</title></head>
-<body><script type="module">
-const PROTOCOL = ${JSON.stringify(SANDBOX_PROTOCOL)};
-const CHANNEL = ${JSON.stringify(channel)};
-const ENTRY = ${JSON.stringify(entry)};
-const SUPPORTED_KINDS = ["formula", "worldTemplate", "narrativeHook"];
-let granted = [];
-let plugin = null;
-let seq = 0;
-const handlers = new Map();
-const pending = new Map();
-const post = (envelope) => parent.postMessage(Object.assign({ protocol: PROTOCOL, channel: CHANNEL }, envelope), "*");
-const call = (method, params) => new Promise((resolve, reject) => {
-  const id = ++seq;
-  pending.set(id, { resolve, reject });
-  post({ from: "sandbox", kind: "request", id, method, params });
-});
-const unsupported = (name) => { throw new Error("沙箱不支持该能力：" + name); };
-const register = (kind, target, descriptor) => {
-  if (!SUPPORTED_KINDS.includes(kind)) unsupported(kind);
-  return call("register", { kind, target, descriptor });
-};
-const api = {
-  pluginId: CHANNEL,
-  hasPermission: (p) => granted.indexOf(p) >= 0,
-  registerFormula: (def) => register("formula", def.name, { name: def.name, expression: def.expression, overrideBuiltin: !!def.overrideBuiltin }),
-  registerWorldTemplate: (def) => register("worldTemplate", def.id, { id: def.id, template: def.template }),
-  registerNarrativeHook: (def) => {
-    if (typeof def.handler !== "function") unsupported("narrativeHook.handler 必须是函数");
-    handlers.set(def.id, def.handler);
-    return register("narrativeHook", def.id, { id: def.id, phase: def.phase });
-  },
-  registerActionType: () => unsupported("actionType（需要同步执行，跨 realm 无法表达）"),
-  registerEventType: () => unsupported("eventType（自定义事件归约需要就地修改权威状态）"),
-  registerQuestCondition: () => unsupported("questCondition（需要宿主状态读取器）"),
-  registerMemoryExtractor: () => unsupported("memoryExtractor（需要宿主状态读取器）"),
-  registerAiProvider: () => unsupported("aiProvider（适配器会拿到明文 API Key）"),
-  registerUiPanel: () => unsupported("uiPanel（活 Vue 组件无法跨 realm）"),
-  registerUiComponent: () => unsupported("uiComponent（活 Vue 组件无法跨 realm）"),
-  registerDebugTab: () => unsupported("debugTab（活 Vue 组件无法跨 realm）"),
-  registerSaveMigrator: () => unsupported("saveMigrator（迁移需要同步执行）"),
-  storage: {
-    get: (key) => call("storage.get", { key }),
-    set: (key, value) => call("storage.set", { key, value }),
-    delete: (key) => call("storage.delete", { key }),
-    keys: () => call("storage.keys", {}),
-  },
-  log: {
-    debug: (m, d) => void post({ from: "sandbox", kind: "request", id: ++seq, method: "log", params: { level: "debug", message: String(m), detail: d } }),
-    info: (m, d) => void post({ from: "sandbox", kind: "request", id: ++seq, method: "log", params: { level: "info", message: String(m), detail: d } }),
-    warn: (m, d) => void post({ from: "sandbox", kind: "request", id: ++seq, method: "log", params: { level: "warn", message: String(m), detail: d } }),
-    error: (m, d) => void post({ from: "sandbox", kind: "request", id: ++seq, method: "log", params: { level: "error", message: String(m), detail: d } }),
-  },
-};
-const reply = (id, ok, payload) => post(Object.assign({ from: "sandbox", kind: "reply", id, ok }, ok ? { result: payload } : { error: String(payload) }));
-window.addEventListener("message", (event) => {
-  const data = event.data;
-  if (!data || data.protocol !== PROTOCOL || data.channel !== CHANNEL) return;
-  if (data.from !== "host") return;
-  if (data.kind === "reply") {
-    const p = pending.get(data.id);
-    if (!p) return;
-    pending.delete(data.id);
-    if (data.ok) p.resolve(data.result);
-    else p.reject(new Error(data.error || "沙箱调用失败"));
-    return;
+function storageForActiveWorld(storage: PluginStorage, params: unknown): PluginStorage {
+  const activeWorldId = getActivePluginWorld();
+  if (!activeWorldId) throw new Error("插件存储需要先打开一个世界");
+  const requested = (params && typeof params === "object" ? (params as Record<string, unknown>).worldId : undefined);
+  if (requested !== undefined && requested !== activeWorldId) {
+    throw new Error("沙箱插件只能访问当前打开世界的插件数据");
   }
-  if (data.kind !== "request") return;
-  const run = async () => {
-    if (data.method === "setup") {
-      granted = (data.params && data.params.permissions) || [];
-      const mod = await import(ENTRY);
-      plugin = mod.default || mod;
-      if (!plugin || typeof plugin.setup !== "function") throw new Error("插件入口必须导出 setup(api)");
-      await plugin.setup(api);
-      return null;
-    }
-    if (data.method === "teardown") {
-      if (plugin && typeof plugin.teardown === "function") await plugin.teardown();
-      return null;
-    }
-    if (data.method === "invoke") {
-      const params = data.params || {};
-      if (params.method === "hook.narrative") {
-        const handler = handlers.get(params.hookId);
-        if (!handler) throw new Error("未注册的叙事钩子：" + params.hookId);
-        return (await handler(params.payload)) || null;
-      }
-      throw new Error("未知的沙箱回调：" + params.method);
-    }
-    throw new Error("未知方法：" + data.method);
-  };
-  run().then((result) => reply(data.id, true, result === undefined ? null : result), (error) => reply(data.id, false, error && error.message ? error.message : error));
-});
-post({ from: "sandbox", kind: "event", id: 0, method: "ready" });
-</script></body></html>`;
+  return storage.forWorld(activeWorldId);
 }
+
+import { buildSandboxDocument } from "./sandbox-document";
+export { buildSandboxDocument };
 
 /**
  * 沙箱宿主：生命周期（创建 iframe → ready → setup → invoke → dispose）、
@@ -334,27 +247,29 @@ export class PluginSandboxHost {
           }
           case "storage.get": {
             this.requirePermission("storage:namespaced");
-            const key = readKey(envelope.params);
-            reply(true, (await this.options.storage.get(key)) ?? null);
+            const params = (envelope.params ?? {}) as Record<string, unknown>;
+            const key = readKey(params);
+            reply(true, (await storageForActiveWorld(this.options.storage, params).get(key)) ?? null);
             return;
           }
           case "storage.set": {
             this.requirePermission("storage:namespaced");
             const params = (envelope.params ?? {}) as Record<string, unknown>;
             const key = readKey(params);
-            await this.options.storage.set(key, params.value);
+            await storageForActiveWorld(this.options.storage, params).set(key, params.value);
             reply(true, null);
             return;
           }
           case "storage.delete": {
             this.requirePermission("storage:namespaced");
-            await this.options.storage.delete(readKey(envelope.params));
+            const params = (envelope.params ?? {}) as Record<string, unknown>;
+            await storageForActiveWorld(this.options.storage, params).delete(readKey(params));
             reply(true, null);
             return;
           }
           case "storage.keys": {
             this.requirePermission("storage:namespaced");
-            reply(true, await this.options.storage.keys());
+            reply(true, await storageForActiveWorld(this.options.storage, envelope.params).keys());
             return;
           }
           case "log": {

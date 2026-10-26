@@ -11,7 +11,9 @@ import { getPluginEventReducer } from "@/modules/engine/plugin-reducer-registry"
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
-import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
+import { pluginDataRepository, pluginDataId, legacyPluginDataId } from "@/db/repositories/plugin-data-repository";
+import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
+import { copyLegacyPluginDataToWorld, createPluginStorage, setActivePluginWorld } from "@/modules/plugin/plugin-storage";
 import { exportSaveJson, importSaveFile } from "@/modules/save";
 import type { PluginModule, WorldDefinition } from "@/types";
 
@@ -43,6 +45,7 @@ describe("插件子系统", () => {
     }
     delete BUILTIN_PLUGIN_MODULES["test-throwing"];
     delete BUILTIN_PLUGIN_MODULES["test-needs-permission"];
+    setActivePluginWorld(undefined);
   });
 
   it("示例插件：安装→启用→新行动类型走统一管道产出插件事件并归约状态", async () => {
@@ -75,6 +78,21 @@ describe("插件子系统", () => {
     expect(eventTypeRegistry.has("PLUGIN:ELIXIR_BREWED")).toBe(false);
     expect(getPluginEventReducer("PLUGIN:ELIXIR_BREWED")).toBeUndefined();
     await expect(runtime.submit({ type: "brew_elixir", actorId: playerId, parameters: { potency: 1 } })).rejects.toThrow(/未登记的行动类型/);
+  });
+
+  it("应用刷新后按持久化的 enabled 意图重新注册扩展点", async () => {
+    await manager.install(exampleAlchemyPack.manifest);
+    await manager.enable(EXAMPLE_ID);
+    await manager.disable(EXAMPLE_ID);
+
+    const persisted = manager.get(EXAMPLE_ID)!;
+    persisted.status = "enabled";
+    await pluginInstancesRepository.put(persisted);
+    manager = new PluginManager();
+
+    expect(await manager.restoreEnabled()).toContain(EXAMPLE_ID);
+    expect(actionTypeRegistry.has("brew_elixir")).toBe(true);
+    expect(getPluginEventReducer("PLUGIN:ELIXIR_BREWED")).toBeTruthy();
   });
 
   it("敏感权限未授权时 setup 失败并标记错误", async () => {
@@ -155,18 +173,37 @@ describe("插件子系统", () => {
   it("插件数据随存档导出/导入；缺插件数据保留并提示", async () => {
     await manager.install(exampleAlchemyPack.manifest);
     await manager.enable(EXAMPLE_ID);
-    await pluginDataRepository.put({ id: pluginDataId(EXAMPLE_ID, "brews"), pluginId: EXAMPLE_ID, key: "brews", value: 3, updatedAt: Date.now() });
-    await pluginDataRepository.put({ id: pluginDataId("ghost.plugin", "k"), pluginId: "ghost.plugin", key: "k", value: "orphan", updatedAt: Date.now() });
+    await pluginDataRepository.put({ id: pluginDataId(world.id, EXAMPLE_ID, "brews"), worldId: world.id, dataSchemaVersion: 1, pluginId: EXAMPLE_ID, key: "brews", value: 3, updatedAt: Date.now() });
+    await pluginDataRepository.put({ id: pluginDataId(world.id, "ghost.plugin", "k"), worldId: world.id, dataSchemaVersion: 1, pluginId: "ghost.plugin", key: "k", value: "orphan", updatedAt: Date.now() });
+    const otherWorld = testWorld();
+    await worldsRepository.put(otherWorld);
+    await pluginDataRepository.put({ id: pluginDataId(otherWorld.id, EXAMPLE_ID, "private"), worldId: otherWorld.id, dataSchemaVersion: 1, pluginId: EXAMPLE_ID, key: "private", value: "other-world-secret", updatedAt: Date.now() });
 
     const json = await exportSaveJson(world.id, runtime.timelineId);
     expect(json.includes("brews")).toBe(true);
     expect(json.includes("orphan")).toBe(true);
+    expect(json.includes("other-world-secret")).toBe(false);
 
-    await pluginDataRepository.delete(pluginDataId(EXAMPLE_ID, "brews"));
-    await pluginDataRepository.delete(pluginDataId("ghost.plugin", "k"));
+    await pluginDataRepository.delete(pluginDataId(world.id, EXAMPLE_ID, "brews"));
+    await pluginDataRepository.delete(pluginDataId(world.id, "ghost.plugin", "k"));
     const imported = await importSaveFile(json);
-    const brews = await pluginDataRepository.get(pluginDataId(EXAMPLE_ID, "brews"));
+    const brews = await pluginDataRepository.get(pluginDataId(imported.worldId, EXAMPLE_ID, "brews"));
     expect(brews?.value).toBe(3);
     expect(imported.warnings.some((w) => w.includes("ghost.plugin"))).toBe(true);
+  });
+
+  it("插件存储按世界隔离；旧全局数据只能复制到用户指定世界", async () => {
+    const storage = createPluginStorage("test.world-scope");
+    setActivePluginWorld(world.id);
+    await storage.set("value", "world-one");
+    await storage.forWorld("world-two").set("value", "world-two");
+    expect(await storage.get("value")).toBe("world-one");
+    expect(await storage.forWorld("world-two").get("value")).toBe("world-two");
+
+    const legacyId = legacyPluginDataId("test.legacy", "setting");
+    await pluginDataRepository.put({ id: legacyId, pluginId: "test.legacy", key: "setting", value: 7, updatedAt: Date.now() });
+    expect(await copyLegacyPluginDataToWorld("test.legacy", "target-world")).toBe(1);
+    expect((await pluginDataRepository.get(pluginDataId("target-world", "test.legacy", "setting")))?.value).toBe(7);
+    expect(await pluginDataRepository.get(legacyId)).toBeDefined();
   });
 });

@@ -99,6 +99,15 @@ export const AI_NARRATION_SCHEMA: JsonSchema = {
   additionalProperties: true,
 };
 
+/** NPC agency proposes events without writing narration, so an empty narration is valid. */
+export const AI_NPC_AGENCY_SCHEMA: JsonSchema = {
+  ...AI_NARRATION_SCHEMA,
+  properties: {
+    ...AI_NARRATION_SCHEMA.properties,
+    narration: { type: "string", maxLength: 8000, description: "NPC 自主行动不生成旁白；允许为空字符串" },
+  },
+};
+
 /** 对白通道：只写在场角色的台词与好感度建议 */
 export const AI_DIALOGUE_SCHEMA: JsonSchema = {
   type: "object",

@@ -522,7 +522,7 @@ export class GameRuntime {
     state.lastEventSeq = Math.max(maxSeq, head?.lastEventSeq ?? 0, state.lastEventSeq);
     // turnCount 不编码在事件中：以状态头为准，缺失则按来源行动去重计数。
     // 兜底计数必须过滤系统伪行动（countPlayerTurns）：
-    // - AI 提议落地批（`ai-prop-`）与玩家确认单条（`ai-confirm-`）——submitProposals 产生；
+    // - AI 提议落地批（`ai-prop-`）、玩家确认单条（`ai-confirm-`）和 NPC 自主行动批（`npc-agency-`）；
     // - spawn_character / start_combat 同属此类伪行动（actionId 为随机 uuid，按事件类型识别）。
     // 旧实现直接按 sourceActionId 去重计数，这些伪行动会把 turnCount 撑大（提议批尤甚）。
     if (head) {

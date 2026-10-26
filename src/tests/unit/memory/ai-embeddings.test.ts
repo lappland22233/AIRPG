@@ -43,7 +43,7 @@ describe("记忆语义向量", () => {
     const lighthouse = memory("m-lighthouse", "haunted lighthouse by the north bay");
     const caravan = memory("m-caravan", "desert caravan crossed the salt road");
     await memoriesRepository.putMany([lighthouse, caravan]);
-    service.index.loadAll([lighthouse, caravan]);
+    await service.load("w1", "w1:main");
 
     vi.stubGlobal("fetch", vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body)) as { input: string[] };
@@ -57,5 +57,35 @@ describe("记忆语义向量", () => {
     }, config, "turn-1");
     expect(result.hits[0].memory.id).toBe("m-lighthouse");
     expect(result.hits[0].breakdown.semanticRelevance).toBeCloseTo(1);
+  });
+
+  it("切换世界后，迟到的向量结果只持久化，不污染当前索引", async () => {
+    const service = new MemoryService();
+    const oldWorldMemory = memory("m-old-world", "old world secret");
+    const currentWorldMemory = {
+      ...memory("m-current-world", "current world fact"),
+      worldId: "w2",
+      timelineId: "w2:main",
+    };
+    await memoriesRepository.putMany([oldWorldMemory, currentWorldMemory]);
+    await service.load("w1", "w1:main");
+
+    let resolveFetch!: (response: Response) => void;
+    let markRequestStarted!: () => void;
+    const requestStarted = new Promise<void>((resolve) => { markRequestStarted = resolve; });
+    const pendingResponse = new Promise<Response>((resolve) => { resolveFetch = resolve; });
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      markRequestStarted();
+      return pendingResponse;
+    }));
+
+    const embedding = service.embedMemories(config, [oldWorldMemory]);
+    await requestStarted;
+    await service.load("w2", "w2:main");
+    resolveFetch(new Response(JSON.stringify({ data: [{ embedding: [1, 0] }] }), { status: 200 }));
+    await embedding;
+
+    expect((await memoriesRepository.get(oldWorldMemory.id))?.embeddingModelName).toBe("embed-model");
+    expect(service.index.all().map((item) => item.id)).toEqual([currentWorldMemory.id]);
   });
 });

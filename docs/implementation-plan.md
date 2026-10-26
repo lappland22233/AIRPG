@@ -230,7 +230,7 @@
 4. 修复结局触发后锁定行动的问题；修复 NPC 自主重大事件因通用校验标为 `allowed: false` 而未进入确认队列的问题。
 5. README、数据模型、插件指南、已知限制与测试记录同步更新。
 
-**实际验证**：`npm run typecheck`、`npm run build` 通过；Vitest **76 个测试文件 / 591 个用例通过**；Playwright **12/12 通过（7 spec）**。运行环境初次未安装 Chromium 且默认阻止回环监听；临时安装浏览器并开放本地预览权限后完成 E2E。
+**实际验证**：`npm run typecheck`、`npm run build` 通过；Vitest **76 个测试文件 / 597 个用例通过**；Playwright **12/12 通过（7 spec）**。运行环境初次未安装 Chromium 且默认阻止回环监听；临时安装浏览器并开放本地预览权限后完成 E2E。
 
 ## 每阶段验证命令
 

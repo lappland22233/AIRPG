@@ -24,12 +24,19 @@ export interface MemoryCommitResult {
 
 export class MemoryService {
   readonly index = new MemoryIndex();
+  private activeScope: { worldId: string; timelineId: string } | null = null;
+
+  private isActiveScope(worldId: string, timelineId: string): boolean {
+    return this.activeScope?.worldId === worldId && this.activeScope.timelineId === timelineId;
+  }
 
   /** 从数据库加载索引 */
   async load(worldId: string, timelineId: string): Promise<void> {
+    this.activeScope = { worldId, timelineId };
+    this.index.clear();
     const all = await memoriesRepository.byTimeline(timelineId);
-    this.index.loadAll(all);
-    void worldId;
+    if (!this.isActiveScope(worldId, timelineId)) return;
+    this.index.loadAll(all.filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId));
   }
 
   /**
@@ -48,17 +55,17 @@ export class MemoryService {
     ];
     const created: MemoryRecord[] = [];
     const superseded: Array<{ oldId: string; newId: string }> = [];
+    const timelineMemories = (await memoriesRepository.byTimeline(timelineId))
+      .filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId);
 
     for (const input of inputs) {
       // 冲突检测：同主体 + 同类别 + 同 factKind 的 active 记忆视为旧事实
-      const conflicting = this.index
-        .bySubjectIds(input.subjectIds)
-        .filter(
-          (m) =>
-            m.status === "active" &&
-            m.category === input.category &&
-            m.subjectIds.some((s) => input.subjectIds.includes(s)),
-        );
+      const conflicting = timelineMemories.filter(
+        (m) =>
+          m.status === "active" &&
+          m.category === input.category &&
+          m.subjectIds.some((s) => input.subjectIds.includes(s)),
+      );
 
       const record: MemoryRecord = {
         ...input,
@@ -73,12 +80,19 @@ export class MemoryService {
         tags: input.tags ?? [],
       };
       await memoriesRepository.put(record);
-      this.index.add(record);
+      if (this.isActiveScope(worldId, timelineId)) this.index.add(record);
+      timelineMemories.push(record);
       created.push(record);
 
       for (const old of conflicting) {
         if (old.id === record.id) continue;
-        this.index.supersede(old.id, record.id);
+        if (this.isActiveScope(worldId, timelineId)) {
+          this.index.supersede(old.id, record.id);
+        } else {
+          old.status = "superseded";
+          old.supersededBy = record.id;
+          old.validUntil = old.validUntil ?? Date.now();
+        }
         await memoriesRepository.put(old);
         superseded.push({ oldId: old.id, newId: record.id });
       }
@@ -182,7 +196,11 @@ export class MemoryService {
       }
       if (updates.length > 0) {
         await memoriesRepository.putMany(updates);
-        for (const memory of updates) this.index.add(memory);
+        // Vector data is durable even if the player switched worlds while the request was in flight.
+        // The singleton index must only receive records for its currently loaded world and timeline.
+        if (this.isActiveScope(batch[0].worldId, batch[0].timelineId)) {
+          for (const memory of updates) this.index.add(memory);
+        }
         embedded += updates.length;
       }
     }

@@ -64,14 +64,9 @@ registerSaveMigration({
         const namespace = value && typeof value === "object" && !Array.isArray(value)
           ? value as Record<string, unknown>
           : {};
-        if (Number.isInteger(namespace.dataSchemaVersion) && namespace.values && typeof namespace.values === "object") {
-          pluginData[pluginId] = {
-            dataSchemaVersion: Number(namespace.dataSchemaVersion),
-            values: namespace.values as Record<string, unknown>,
-          };
-        } else {
-          pluginData[pluginId] = { dataSchemaVersion: 1, values: namespace };
-        }
+        // v1 had no reserved wrapper keys: even `dataSchemaVersion` and `values` may
+        // be ordinary plugin data, so preserve the complete namespace as its values.
+        pluginData[pluginId] = { dataSchemaVersion: 1, values: namespace };
       }
     }
     return { ...save, formatVersion: 2, pluginData };

@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
-import { gateNpcAgencyProposals } from "@/modules/ai/npc-agency";
+import { decideNpcActions, gateNpcAgencyProposals } from "@/modules/ai/npc-agency";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import type { ProposedEvent, WorldDefinition } from "@/types";
+import type { AiConfig } from "@/types";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 
 async function gameState() {
@@ -20,11 +21,57 @@ async function gameState() {
   return { state, player, npc };
 }
 
+const config: AiConfig = {
+  id: "cfg-npc-agency",
+  providerName: "openai-compatible",
+  apiBaseUrl: "https://api.example.test/v1",
+  apiKeyStorage: "memory",
+  modelName: "chat-model",
+  requestTimeoutMs: 5000,
+  maxOutputTokens: 1000,
+  temperature: 0.3,
+  topP: 1,
+  streaming: false,
+  jsonMode: true,
+  customHeaders: {},
+  extraParams: {},
+  modelProfile: { id: "p", providerId: "openai-compatible", modelName: "chat-model", currency: "USD", supportsJsonMode: true, supportsPromptCaching: false, supportsStreaming: false },
+  cacheConfig: { supportsCaching: false },
+  createdAt: 0,
+  updatedAt: 0,
+};
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
 function proposal(type: string, actorId: string, payload: Record<string, unknown>): ProposedEvent {
   return { type, actorId, targetIds: [], payload, reason: "test", importance: "B" };
 }
 
 describe("NPC 自主行动权限", () => {
+  it("解析 narration 为空但包含合法事件的自主行动响应", async () => {
+    const { state, npc } = await gameState();
+    state.world.narrativeConfig.npcProactivity = 1;
+    state.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 1 };
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({
+        narration: "",
+        proposedEvents: [{
+          type: "CHARACTER_TALKED",
+          actorId: npc.id,
+          targetIds: [],
+          payload: { characterId: npc.id, topic: "海况", message: "今晚风浪转大。" },
+          reason: "NPC 自主提醒",
+          importance: 0.2,
+        }],
+      }) } }],
+      usage: { prompt_tokens: 10, completion_tokens: 8 },
+    }), { status: 200, headers: { "Content-Type": "application/json" } })));
+
+    const result = await decideNpcActions({ state, config, turnId: "turn-1" as never, events: [] });
+
+    expect(result?.proposedEvents.map((event) => event.type)).toEqual(["CHARACTER_TALKED"]);
+  });
+
   it("保留通用校验器标为 allowed=false 的合法 confirm 提议", async () => {
     const { state, npc } = await gameState();
     const event = proposal("QUEST_COMPLETED", npc.id, { questId: "q-main" });

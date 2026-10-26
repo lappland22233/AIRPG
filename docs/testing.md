@@ -34,7 +34,7 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 
 ## 本轮验证（2026-10-26）
 
-- `npm run typecheck` 通过；`npm run test` **76 个测试文件 / 591 个用例通过**；`npm run build` 通过。
+- `npm run typecheck` 通过；`npm run test` **76 个测试文件 / 597 个用例通过**；`npm run build` 通过。
 - Playwright **12/12 通过**（7 spec）。测试环境初次缺少 Chromium；安装到 `/tmp/airpg-playwright-cache` 后运行。两条 E2E 夹具原先硬编码 IndexedDB v3，本轮数据库升级至 v4 后改成不指定版本打开现有数据库。
 - 外链可信主页面/沙箱在真实浏览器中的插件代码加载尚未纳入 E2E；当前自动化只覆盖入口校验、权限、协议和数据迁移等单元/集成逻辑。
 

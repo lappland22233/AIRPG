@@ -392,9 +392,12 @@ export class PluginManager {
     const instance = this.instances.get(id);
     if (!instance || instance.status === "isolated") return;
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    this.disposables.delete(id);
+    this.activePlugins.delete(id);
     releaseExtensions(id);
     this.sandboxModules.get(id)?.dispose();
     this.sandboxModules.delete(id);
+    this.loadedModules.delete(id);
     await this.setStatus(instance, "isolated");
   }
 }

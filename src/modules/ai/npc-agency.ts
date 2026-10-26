@@ -11,7 +11,7 @@ import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
 import { modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
-import { parseNarrationResponse, validateProposals, type ValidatedProposal } from "./output-validator";
+import { parseNpcAgencyResponse, validateProposals, type ValidatedProposal } from "./output-validator";
 import { writeRequestLog } from "./request-log";
 import { toAiError } from "./error-classifier";
 
@@ -188,7 +188,7 @@ export async function decideNpcActions(options: {
       customHeaders: config.customHeaders,
     }, signal, { maxRetries: 1 });
     diagnostics.responseText = response.content;
-    const parsed = parseNarrationResponse(response.content);
+    const parsed = parseNpcAgencyResponse(response.content);
     const validated = gateNpcAgencyProposals(validateProposals(parsed, state), state, MAX_NPC_AGENCY_EVENTS_PER_TURN);
     diagnostics.localParse = `NPC 自主提议校验完成：自动 ${validated.decisions.filter((item) => item.decision.allowed).length} 条、待确认 ${validated.decisions.filter((item) => item.decision.tier === "confirm").length} 条、拒绝 ${validated.rejected.length} 条。`;
     await writeRequestLog({

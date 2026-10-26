@@ -19,6 +19,7 @@ import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
 import {
   AI_DIALOGUE_SCHEMA,
   AI_INTERACTION_SCHEMA,
+  AI_NPC_AGENCY_SCHEMA,
   AI_NARRATION_SCHEMA,
   AI_STORY_RESPONSE_SCHEMA,
   extractJsonPayload,
@@ -44,8 +45,7 @@ export class OutputValidationError extends AiServiceError {
   }
 }
 
-/** 旁白通道：解析 + Schema 校验（不含 dialogue 字段） */
-export function parseNarrationResponse(raw: string): AIStoryResponse {
+function parseNarrationWithSchema(raw: string, schema: typeof AI_NARRATION_SCHEMA, label: string): AIStoryResponse {
   const payload = extractJsonPayload(raw);
   let parsed: unknown;
   try {
@@ -53,15 +53,25 @@ export function parseNarrationResponse(raw: string): AIStoryResponse {
   } catch {
     throw new OutputValidationError("invalid_json", "AI 输出不是有效 JSON");
   }
-  const result = validateAgainstSchema(parsed, AI_NARRATION_SCHEMA);
+  const result = validateAgainstSchema(parsed, schema);
   if (!result.ok) {
-    throw new OutputValidationError("schema_violation", `旁白输出不符合 Schema：${result.errors.join("；")}`);
+    throw new OutputValidationError("schema_violation", `${label}输出不符合 Schema：${result.errors.join("；")}`);
   }
   const response = parsed as AIStoryResponse;
   if (response.narration.length >= 7900) {
     throw new OutputValidationError("truncated_output", "AI 输出可能被 Token 上限截断");
   }
   return response;
+}
+
+/** 旁白通道：解析 + Schema 校验（不含 dialogue 字段） */
+export function parseNarrationResponse(raw: string): AIStoryResponse {
+  return parseNarrationWithSchema(raw, AI_NARRATION_SCHEMA, "旁白");
+}
+
+/** NPC 自主决策不负责写旁白，但仍校验同一组提议字段。 */
+export function parseNpcAgencyResponse(raw: string): AIStoryResponse {
+  return parseNarrationWithSchema(raw, AI_NPC_AGENCY_SCHEMA, "NPC 自主决策");
 }
 
 /** 对白通道：解析 + Schema 校验 */

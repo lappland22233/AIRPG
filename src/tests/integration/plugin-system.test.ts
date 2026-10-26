@@ -45,6 +45,7 @@ describe("插件子系统", () => {
     }
     delete BUILTIN_PLUGIN_MODULES["test-throwing"];
     delete BUILTIN_PLUGIN_MODULES["test-needs-permission"];
+    delete BUILTIN_PLUGIN_MODULES["test-recoverable"];
     setActivePluginWorld(undefined);
   });
 
@@ -168,6 +169,50 @@ describe("插件子系统", () => {
     expect(manager.get("test.throwing")!.errorInfo?.failures).toBeGreaterThanOrEqual(1);
     // 游戏可继续
     await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+  });
+
+  it("隔离后恢复并启用会重新执行 setup", async () => {
+    let setupCount = 0;
+    const module: PluginModule = {
+      manifest: {
+        id: "test.recoverable",
+        name: "可恢复插件",
+        version: "1.0.0",
+        engineRange: ">=0.1.0 <1.0.0",
+        schemaVersion: 1,
+        entry: "builtin:test-recoverable",
+        permissions: ["actionType:register"],
+        extensionPoints: [{ kind: "actionType", target: "recoverable_test" }],
+        saveData: "included",
+      },
+      setup(api) {
+        setupCount += 1;
+        api.registerActionType({
+          type: "recoverable_test",
+          label: "恢复测试",
+          description: "故意抛错以触发隔离",
+          parameterSchema: { type: "object" },
+          execute() { throw new Error("runtime failure"); },
+        });
+      },
+    };
+    BUILTIN_PLUGIN_MODULES["test-recoverable"] = module;
+    await manager.install(module.manifest);
+    await manager.enable("test.recoverable");
+
+    for (let i = 0; i < 3; i += 1) {
+      await expect(runtime.submit({ type: "recoverable_test", actorId: playerId, parameters: {} })).rejects.toThrow();
+    }
+    for (let i = 0; i < 20 && manager.get("test.recoverable")?.status !== "isolated"; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(manager.get("test.recoverable")?.status).toBe("isolated");
+
+    await manager.restore("test.recoverable");
+    await manager.enable("test.recoverable");
+    expect(setupCount).toBe(2);
+    expect(manager.get("test.recoverable")?.status).toBe("enabled");
+    expect(actionTypeRegistry.has("recoverable_test")).toBe(true);
   });
 
   it("插件数据随存档导出/导入；缺插件数据保留并提示", async () => {

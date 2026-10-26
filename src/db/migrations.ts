@@ -15,6 +15,12 @@ export interface Migration {
 
 export const MIGRATIONS: Migration[] = [
   {
+    fromVersion: 1,
+    toVersion: 2,
+    name: "builtin:1-2-world-identity-indexes",
+    run() { /* indexes are created by upgradeDatabase */ },
+  },
+  {
     fromVersion: 2,
     toVersion: 3,
     name: "builtin:2-3-ai-proposals",
@@ -24,6 +30,12 @@ export const MIGRATIONS: Migration[] = [
       /* 无数据迁移 */
     },
   },
+  {
+    fromVersion: 3,
+    toVersion: 4,
+    name: "builtin:3-4-world-scoped-plugin-data",
+    run() { /* legacy global records remain available for explicit migration */ },
+  },
 ];
 
 /** 已应用的 schema 版本记录（schemaVersions 仓库） */
@@ -32,4 +44,39 @@ export interface SchemaVersionRecord {
   version: number;
   appliedAt: number;
   migrations: string[];
+}
+
+/** 在 IndexedDB versionchange 事务中应用升级轨迹。 */
+export function applyDatabaseMigrations(
+  tx: IDBTransaction,
+  oldVersion: number,
+  targetVersion: number,
+  storeNames: readonly StoreName[],
+): void {
+  if (oldVersion === 0) {
+    const store = tx.objectStore("schemaVersions");
+    store.put({ id: "global", version: targetVersion, appliedAt: Date.now(), migrations: [] });
+    return;
+  }
+  let version = oldVersion;
+  const applied: string[] = [];
+  while (version < targetVersion) {
+    const migration = MIGRATIONS.find((candidate) => candidate.fromVersion === version);
+    if (!migration || migration.toVersion !== version + 1) {
+      throw new Error(`缺少数据库迁移：${version} → ${version + 1}`);
+    }
+    const stores = Object.fromEntries(storeNames.map((name) => [
+      name,
+      tx.db.objectStoreNames.contains(name) ? tx.objectStore(name) : undefined,
+    ])) as Record<StoreName, IDBObjectStore | undefined>;
+    migration.run(tx, stores);
+    applied.push(migration.name);
+    version = migration.toVersion;
+  }
+  tx.objectStore("schemaVersions").put({
+    id: "global",
+    version: targetVersion,
+    appliedAt: Date.now(),
+    migrations: applied,
+  });
 }

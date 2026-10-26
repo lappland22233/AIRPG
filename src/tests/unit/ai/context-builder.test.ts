@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createEmptyState } from "@/modules/engine/game-state";
 import { testWorld } from "@/tests/helpers/engine-test-utils";
-import type { GameAction, RetrievalResult } from "@/types";
+import type { GameAction, RetrievalResult, SummaryRecord } from "@/types";
 import { assembleContext, CONTEXT_VOLATILITY_ORDER } from "@/modules/ai/context-builder";
 
 const ratios = {
@@ -93,5 +93,28 @@ describe("按变动频率组装 AI 上下文", () => {
     expect(first.messages.slice(0, -1)).toEqual(second.messages.slice(0, -1));
     expect(first.messages.at(-1)?.content).not.toBe(second.messages.at(-1)?.content);
     expect(first.messages.slice(0, 2).every((message) => message.role === "system")).toBe(true);
+  });
+
+  it("把事件摘要作为非权威检索线索注入，不替代结构化记忆", () => {
+    const state = createEmptyState(testWorld(), "main");
+    const summary: SummaryRecord = {
+      id: "summary-1", worldId: "world", timelineId: "main", fromSeq: 1, toSeq: 12,
+      turnRange: ["turn-1", "turn-12"], content: "北港灯塔熄灭后，守卫封锁了海湾入口。",
+      keyFacts: ["CHARACTER_TALKED:守卫承认封锁入口"], createdAt: 1, sourceEventIds: ["event-12"],
+    };
+    const result = assembleContext({
+      state,
+      action: action("询问港口近况"),
+      fixedPrefixMessage: { role: "system", content: "固定世界前缀" },
+      stateSceneText: "当前地点与角色状态",
+      recentText: "近期记录",
+      retrieval: null,
+      summaries: [summary],
+      maxContextTokens: 10_000,
+      ratios,
+    });
+    const memoryMessage = result.messages.find((message) => message.content.includes("北港灯塔熄灭"));
+    expect(memoryMessage?.content).toContain("不是权威状态");
+    expect(memoryMessage?.content).toContain("CHARACTER_TALKED:守卫承认封锁入口");
   });
 });

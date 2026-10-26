@@ -24,11 +24,9 @@ import { listAllowedHosts } from "./host-whitelist";
 import { SandboxPluginModule } from "./sandbox-module";
 
 export interface InstallOptions {
-  /**
-   * 外链插件的「完全信任」确认（P1-6）：沙箱隔离宿主存储与 DOM，
-   * 但不限制插件的网络出口 —— 安装外链插件必须由用户显式确认后才能进行。
-   */
+  /** 外链插件必须经过用户显式信任确认。 */
   trusted?: boolean;
+  executionMode?: "sandbox" | "trusted-main";
 }
 
 export interface PluginDiagnosticsExtra {
@@ -54,6 +52,9 @@ export class PluginManager {
   private readonly logs = new Map<string, string[]>();
   /** 外链插件的沙箱模块（每个插件一个 iframe 会话） */
   private readonly sandboxModules = new Map<string, SandboxPluginModule>();
+  private readonly loadedModules = new Map<string, PluginModule>();
+  /** persisted status='enabled' is an intent; registrations are process-local. */
+  private readonly activePlugins = new Set<string>();
   private loaded = false;
 
   /** 从仓库加载已安装插件（应用启动时调用） */
@@ -101,7 +102,7 @@ export class PluginManager {
       extensionCount: this.disposables.get(id)?.length ?? 0,
       logs: [...(this.logs.get(id) ?? [])],
       extensions: extensionsOf(id),
-      sandboxed: this.sandboxModules.has(id),
+      sandboxed: instance.source === "external" && (instance.executionMode ?? "sandbox") === "sandbox",
     };
   }
 
@@ -122,12 +123,29 @@ export class PluginManager {
   }
 
   /**
-   * 解析插件入口：内置模块直接返回；外链入口返回沙箱适配器（模块级缓存，便于 teardown 精确收口）。
+   * 解析插件入口：内置模块直接返回；外链插件按授权模式进入沙箱适配器或可信主页面导入。
    */
-  private resolveModule(instance: PluginInstance): PluginModule | undefined {
+  private async resolveModule(instance: PluginInstance): Promise<PluginModule | undefined> {
     const entry = instance.manifest.entry;
     if (entry.startsWith("builtin:")) {
       return BUILTIN_PLUGIN_MODULES[entry.slice("builtin:".length)];
+    }
+    if (instance.executionMode === "trusted-main") {
+      const approval = instance.trustedApproval;
+      if (!approval || approval.entry !== entry || approval.version !== instance.manifest.version) {
+        throw new Error("可信主页面插件授权与当前入口或版本不匹配，请重新确认");
+      }
+      const url = new URL(entry);
+      url.searchParams.set("worldloom_version", instance.manifest.version);
+      const imported = await import(/* @vite-ignore */ url.toString()) as Record<string, unknown>;
+      const candidate = imported.default && typeof imported.default === "object"
+        ? imported.default as Record<string, unknown>
+        : imported;
+      const manifest = candidate.manifest as Record<string, unknown> | undefined;
+      if (typeof candidate.setup !== "function" || manifest?.id !== instance.id || manifest.version !== instance.manifest.version) {
+        throw new Error("可信插件模块导出无效，manifest ID 和版本必须与已确认版本一致");
+      }
+      return candidate as unknown as PluginModule;
     }
     const existing = this.sandboxModules.get(instance.id);
     if (existing) return existing;
@@ -141,7 +159,8 @@ export class PluginManager {
   /** 安装（内置或显式 manifest）。外链插件必须显式 `trusted: true`。 */
   async install(input: PluginManifest | unknown, options: InstallOptions = {}): Promise<PluginInstance> {
     await this.init();
-    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts() });
+    const executionMode = options.executionMode ?? "sandbox";
+    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts(), executionMode });
     if (!parsed.ok || !parsed.manifest) {
       throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
     }
@@ -149,7 +168,7 @@ export class PluginManager {
     const isExternal = manifest.entry.startsWith("https://");
     if (isExternal && !options.trusted) {
       throw new Error(
-        `外链插件 ${manifest.id} 需要显式的「完全信任」确认后才能安装（沙箱隔离宿主存储与 DOM，但不限制插件的网络出口）`,
+        `外链插件 ${manifest.id} 需要显式信任确认后才能安装`,
       );
     }
     const existing = this.instances.get(manifest.id);
@@ -177,6 +196,10 @@ export class PluginManager {
       installedAt: existing?.installedAt ?? Date.now(),
       updatedAt: Date.now(),
       source: manifest.entry.startsWith("builtin:") ? "builtin" : "external",
+      executionMode: isExternal ? executionMode : undefined,
+      trustedApproval: isExternal && options.trusted
+        ? { entry: manifest.entry, version: manifest.version, approvedAt: Date.now() }
+        : undefined,
     };
     this.instances.set(instance.id, instance);
     await pluginInstancesRepository.put(instance);
@@ -188,7 +211,7 @@ export class PluginManager {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
-    if (instance.status === "enabled") return;
+    if (this.activePlugins.has(id)) return;
     if ((this.failures.get(id) ?? 0) >= FAILURE_THRESHOLD) {
       await this.setStatus(instance, "isolated");
       throw new Error(`插件 ${id} 连续失败达阈值，已隔离`);
@@ -199,7 +222,7 @@ export class PluginManager {
       const detail = conflicts.map((c) => `${c.kind}:${c.target}（已被 ${c.owner} 占用）`).join("；");
       throw new Error(`扩展点冲突，无法启用插件 ${id}：${detail}`);
     }
-    const module = this.resolveModule(instance);
+    const module = await this.resolveModule(instance);
     if (!module) throw new Error(`无法解析插件入口：${instance.manifest.entry}`);
 
     const disposables: Disposable[] = [];
@@ -221,6 +244,8 @@ export class PluginManager {
       throw error;
     }
     this.disposables.set(id, disposables);
+    this.loadedModules.set(id, module);
+    this.activePlugins.add(id);
     await this.setStatus(instance, "enabled");
     if (!options.silent) this.logFor(id).info(`已启用，注册扩展点 ${disposables.length} 个`);
   }
@@ -230,8 +255,10 @@ export class PluginManager {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
-    const module = this.sandboxModules.get(id);
+    const module = this.loadedModules.get(id) ?? this.sandboxModules.get(id);
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    this.disposables.delete(id);
+    this.activePlugins.delete(id);
     try {
       await module?.teardown?.();
     } catch (error) {
@@ -239,6 +266,7 @@ export class PluginManager {
     }
     releaseExtensions(id);
     this.sandboxModules.delete(id);
+    this.loadedModules.delete(id);
     await this.setStatus(instance, "disabled");
   }
 
@@ -248,9 +276,17 @@ export class PluginManager {
     const instance = this.instances.get(id);
     if (!instance) return;
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    this.disposables.delete(id);
+    this.activePlugins.delete(id);
     releaseExtensions(id);
+    try {
+      await (this.loadedModules.get(id) ?? this.sandboxModules.get(id))?.teardown?.();
+    } catch (error) {
+      this.recordFailure(id, error, "teardown");
+    }
     this.sandboxModules.get(id)?.dispose();
     this.sandboxModules.delete(id);
+    this.loadedModules.delete(id);
     const data = await pluginDataRepository.byPlugin(id);
     if (data.length > 0) await pluginDataRepository.deleteMany(data.map((d) => d.id));
     this.instances.delete(id);
@@ -262,20 +298,28 @@ export class PluginManager {
   /** 升级：同 id 替换 manifest；若原为启用则重新 setup */
   async upgrade(input: PluginManifest | unknown, options: InstallOptions = {}): Promise<PluginInstance> {
     await this.init();
-    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts() });
+    const raw = input as Record<string, unknown>;
+    const id = typeof raw?.id === "string" ? raw.id : "";
+    const existing = this.instances.get(id);
+    const executionMode = options.executionMode ?? existing?.executionMode ?? "sandbox";
+    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts(), executionMode });
     if (!parsed.ok || !parsed.manifest) throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
     const manifest = parsed.manifest;
     if (manifest.entry.startsWith("https://") && !options.trusted) {
-      throw new Error(`外链插件 ${manifest.id} 升级同样需要「完全信任」确认`);
+      throw new Error(`外链插件 ${manifest.id} 升级同样需要重新确认执行模式与来源`);
     }
-    const existing = this.instances.get(manifest.id);
-    if (!existing) throw new Error(`插件未安装，无法升级：${manifest.id}`);
-    const wasEnabled = existing.status === "enabled";
+    const current = this.instances.get(manifest.id);
+    if (!current) throw new Error(`插件未安装，无法升级：${manifest.id}`);
+    const wasEnabled = current.status === "enabled";
     if (wasEnabled) await this.disable(manifest.id);
     const granted = manifest.permissions.filter((p) => !SENSITIVE_PERMISSIONS.has(p));
     const upgraded: PluginInstance = {
-      ...existing,
+      ...current,
       manifest,
+      executionMode: manifest.entry.startsWith("https://") ? executionMode : undefined,
+      trustedApproval: manifest.entry.startsWith("https://") && options.trusted
+        ? { entry: manifest.entry, version: manifest.version, approvedAt: Date.now() }
+        : undefined,
       grantedPermissions: granted,
       status: "installed",
       updatedAt: Date.now(),
@@ -348,9 +392,12 @@ export class PluginManager {
     const instance = this.instances.get(id);
     if (!instance || instance.status === "isolated") return;
     this.disposeAll(id, this.disposables.get(id) ?? []);
+    this.disposables.delete(id);
+    this.activePlugins.delete(id);
     releaseExtensions(id);
     this.sandboxModules.get(id)?.dispose();
     this.sandboxModules.delete(id);
+    this.loadedModules.delete(id);
     await this.setStatus(instance, "isolated");
   }
 }

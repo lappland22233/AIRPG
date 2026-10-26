@@ -4,7 +4,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
-import { reasoningEffortForTask } from "./ai-config-resolver";
+import { modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
@@ -168,6 +168,7 @@ export async function validateCurrentTurnWithAgent(input: {
   signal?: AbortSignal;
 }): Promise<WorldValidationResult> {
   const { state, action, response, config } = input;
+  const modelName = modelNameForTask(config, "world-validation");
   const authority = currentAuthoritySnapshot(state);
   const skillText = WORLD_VALIDATION_SKILLS.map((skill) => `【${skill.name}】${skill.instructions}`).join("\n");
   const messages = [
@@ -203,7 +204,7 @@ export async function validateCurrentTurnWithAgent(input: {
   let localParse = "等待世界事实校验";
   try {
     const result = await managedChat(createAdapter(config), {
-      model: config.modelName,
+      model: modelName,
       messages,
       temperature: 0.1,
       topP: config.topP,
@@ -227,7 +228,7 @@ export async function validateCurrentTurnWithAgent(input: {
       timelineId: state.timelineId,
       turnId: action.turnId,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName,
       promptVersion: WORLD_VALIDATION_PROMPT_VERSION,
       channel: "world-validation",
       usage: result.usage ?? {},
@@ -235,7 +236,11 @@ export async function validateCurrentTurnWithAgent(input: {
       status: "success",
       retryCount: result.retryCount,
       diagnostics,
-      estimatedCost: result.usage ? estimateCost(result.usage, config.modelProfile) : { currency: config.modelProfile.currency, known: false },
+      estimatedCost: result.usage
+        ? modelName === config.modelName
+          ? estimateCost(result.usage, config.modelProfile)
+          : { currency: config.modelProfile.currency, known: false }
+        : { currency: config.modelProfile.currency, known: false },
     });
     return { findings };
   } catch (error) {
@@ -246,7 +251,7 @@ export async function validateCurrentTurnWithAgent(input: {
       timelineId: state.timelineId,
       turnId: action.turnId,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName,
       promptVersion: WORLD_VALIDATION_PROMPT_VERSION,
       channel: "world-validation",
       usage: {},

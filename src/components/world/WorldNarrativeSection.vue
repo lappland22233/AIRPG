@@ -2,6 +2,7 @@
 import type { WorldDefinition } from "@/types";
 
 const model = defineModel<WorldDefinition>({ required: true });
+model.value.narrativeConfig.npcAgency ??= { enabled: false, maxNpcActorsPerTurn: 2 };
 
 const lengthOptions = [
   { value: "short", label: "简短" },
@@ -38,7 +39,7 @@ const ratioFields: Array<{ key: "dialogueRatio" | "npcProactivity" | "exploratio
 
 <template>
   <div class="section-form">
-    <p class="hint">这些参数进入 AI 叙事指令，影响生成风格与节奏，不改变游戏规则。</p>
+    <p class="hint">这些参数进入 AI 叙事指令，影响生成风格与节奏。NPC 自主行动为可选 AI 功能，会增加调用费用；所有状态提议仍由规则引擎复核。</p>
 
     <div class="field-row">
       <div class="field">
@@ -87,6 +88,15 @@ const ratioFields: Array<{ key: "dialogueRatio" | "npcProactivity" | "exploratio
     <div v-for="f in ratioFields" :key="f.key" class="slider-field">
       <label class="label">{{ f.label }}：{{ Math.round(model.narrativeConfig[f.key] * 100) }}%</label>
       <input v-model.number="model.narrativeConfig[f.key]" type="range" min="0" max="1" step="0.05" />
+    </div>
+
+    <div class="field-row agency-settings">
+      <label class="check"><input v-model="model.narrativeConfig.npcAgency!.enabled" type="checkbox" /> 启用附近 NPC 自主行动（每个玩家回合单独进行 AI 判定）</label>
+      <div class="field">
+        <label class="label" for="npc-agency-count">每回合参与判定的 NPC 上限</label>
+        <input id="npc-agency-count" v-model.number="model.narrativeConfig.npcAgency!.maxNpcActorsPerTurn" class="input" type="number" min="1" max="3" step="1" :disabled="!model.narrativeConfig.npcAgency?.enabled" />
+        <p class="hint">仅限当前地点存活角色。普通交谈、移动、认知和关系变化可以自动结算；任务、队伍、物品或经济等重要提议需确认。战斗中不运行。</p>
+      </div>
     </div>
   </div>
 </template>

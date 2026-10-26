@@ -12,6 +12,8 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
+import { pluginDataRepository, legacyPluginDataId } from "@/db/repositories/plugin-data-repository";
+import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
 import { saveService, validateSaveFile } from "@/modules/save";
 import { computeSaveChecksum } from "@/modules/save/save-validator";
 import type { SaveFile } from "@/types/save";
@@ -115,5 +117,31 @@ describe("存档导入加固", () => {
       save.pluginData = { "demo-plugin": 5 };
     });
     await expect(saveService.importSaveFile(notObject)).rejects.toThrow(/格式非法/);
+  });
+
+  it("导入收尾失败时恢复同名插件键的原值", async () => {
+    const { json } = await buildSaveJson();
+    const id = legacyPluginDataId("demo-plugin", "shared");
+    await pluginDataRepository.put({
+      id,
+      pluginId: "demo-plugin",
+      key: "shared",
+      value: { source: "existing" },
+      updatedAt: Date.now(),
+    });
+    const withCollision = await tampered(json, (save) => {
+      save.pluginData = { "demo-plugin": { dataSchemaVersion: 1, values: { shared: { source: "imported" } } } };
+    });
+
+    const failure = vi.spyOn(saveSlotsRepository, "put").mockRejectedValue(new Error("模拟收尾失败"));
+    try {
+      await expect(saveService.importSaveFile(withCollision)).rejects.toThrow(/已回滚/);
+    } finally {
+      failure.mockRestore();
+    }
+
+    expect(await pluginDataRepository.get(id)).toMatchObject({
+      value: { source: "existing" },
+    });
   });
 });

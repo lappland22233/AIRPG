@@ -26,6 +26,15 @@ describe("存档格式迁移链", () => {
     expect(outcome.save?.formatVersion).toBe(SAVE_FORMAT_VERSION);
   });
 
+  it("v1 插件命名空间把 dataSchemaVersion 和 values 作为普通键完整保留", () => {
+    const legacyNamespace = { dataSchemaVersion: 7, values: { nested: 1 }, other: "keep-me" };
+    const outcome = migrateSave({ formatVersion: 1, pluginData: { "test.plugin": legacyNamespace } });
+    expect(outcome.ok).toBe(true);
+    expect(outcome.save?.pluginData).toEqual({
+      "test.plugin": { dataSchemaVersion: 1, values: legacyNamespace },
+    });
+  });
+
   it("高于当前支持的格式版本被拒绝并说明原因", () => {
     const outcome = migrateSave({ formatVersion: SAVE_FORMAT_VERSION + 5 });
     expect(outcome.ok).toBe(false);

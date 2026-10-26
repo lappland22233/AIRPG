@@ -84,6 +84,7 @@ describe("P2-3 回合数推导（唯一实现）", () => {
       { sourceActionId: "action-1", type: "PLAYER_MOVED" },
       { sourceActionId: "ai-prop-turn-1", type: "GOLD_CHANGED" },
       { sourceActionId: "ai-confirm-prop-9", type: "ITEM_ACQUIRED" },
+      { sourceActionId: "npc-agency-turn-1", type: "CHARACTER_TALKED" },
       { sourceActionId: "combat-1", type: "COMBAT_STARTED" },
       { sourceActionId: "action-2", type: "CHARACTER_TALKED" },
     ] as unknown as GameEvent[];

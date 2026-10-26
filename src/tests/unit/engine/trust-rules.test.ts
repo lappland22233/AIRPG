@@ -13,6 +13,7 @@ import { applyEvent, applyEvents, type GameState } from "@/modules/engine/game-s
 import { verifyProposalEvent } from "@/modules/engine/proposal-verifier";
 import { deriveQuestEvents } from "@/modules/engine/quest-engine";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE, TRUST_PER_QUEST } from "@/modules/relations/favorability";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { resetDatabase, startTemplateWorld } from "@/tests/helpers/engine-test-utils";
@@ -81,6 +82,14 @@ describe("信任规则：任务与对话", () => {
     world.npcs![0].locationId = world.locations.find((location) => location.discoveredByDefault)?.id ?? world.locations[0].id;
     runtime = await startTemplateWorld(world);
     playerId = runtime.getPlayer()!.id;
+    const player = runtime.getPlayer()!;
+    const npc = createNpcCharacter(world, runtime.timelineId, {
+      id: "npc-trust-test",
+      name: "信任测试者",
+      locationId: player.locationId,
+    });
+    await runtime.spawnCharacter(npc);
+    npcId = npc.id;
   });
 
   it("完成任务 +15：显式 rewardGiverNpcId 发放者赢得信任", () => {

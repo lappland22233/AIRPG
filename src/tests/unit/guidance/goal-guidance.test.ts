@@ -383,7 +383,7 @@ describe("目标推导 deriveCurrentGoal", () => {
     expect(goal.detail.indexOf("周常补给")).toBeLessThan(goal.detail.indexOf("码头疑云"));
   });
 
-  it("结局触发后固定为结局终态（优先于一切任务）", () => {
+  it("结局触发后保留结局提示并说明可继续游玩", () => {
     const world = buildGrayHarborWorld();
     const activeMain = makeQuest({
       id: "q-main",
@@ -396,7 +396,7 @@ describe("目标推导 deriveCurrentGoal", () => {
     expect(goal.kind).toBe("ending");
     expect(goal.summary).toBe("结局 · 雾散天明");
     expect(goal.detail).toContain("灯塔重新点燃");
-    expect(goal.detail).toContain("可以回档或开启新世界");
+    expect(goal.detail).toContain("仍可继续探索");
     expect(goal.objective).toBeNull();
     expect(goal.progress).toBe(1);
     expect(goal.questId).toBeNull();

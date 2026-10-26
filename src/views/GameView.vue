@@ -309,10 +309,6 @@ function onRunStep(payload: { index: number; actionType: string; parameters: Rec
   void run(payload.actionType, payload.parameters, payload.targetIds);
 }
 
-// ===== 结局终态 =====
-/** 结局后右栏不再提供行动，改为「查看存档 / 返回首页」两个出口 */
-const isEndingState = computed(() => goal.value?.kind === "ending" || !!game.currentEnding);
-
 // ===== 教程高亮映射 =====
 /** 当前步骤指引的 UI 区域（none / topbar-goal 不在本视图处理） */
 const tutHighlight = computed(() => currentTutorialStep.value?.highlight ?? "none");
@@ -447,19 +443,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'extensions'" @click="actionTab = 'extensions'">扩展</button>
         </div>
 
-        <!-- 结局终态：行动分组整体替换为两个出口入口 -->
-        <template v-if="isEndingState">
-          <section class="action-group">
-            <h3><Sparkles :size="14" /> 冒险已抵达结局</h3>
-            <div class="chips">
-              <RouterLink to="/saves" class="btn btn-primary btn-sm">查看存档（回档 / 分支）</RouterLink>
-              <RouterLink to="/" class="btn btn-ghost btn-sm">返回首页</RouterLink>
-            </div>
-          </section>
-        </template>
-
-        <template v-else>
-          <div :inert="game.submitting || game.generating" :aria-busy="game.submitting || game.generating">
+        <div :inert="game.submitting || game.generating" :aria-busy="game.submitting || game.generating">
           <section v-if="actionTab === 'act'" class="action-group" :class="{ 'tut-hl': hlRecommend }">
             <h3><Compass :size="14" /> 推荐行动</h3>
             <RecommendedActions :items="displayedRecommendations" :busy="game.generating || game.submitting"
@@ -681,8 +665,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <textarea v-model="customParams" class="textarea" rows="2" placeholder='{"potency": 2}' />
           <button class="btn btn-sm" @click="runCustom">执行</button>
         </section>
-          </div>
-        </template>
+        </div>
 
         <p v-if="game.lastError" class="error-text"><AlertTriangle :size="13" /> {{ game.lastError }}</p>
 

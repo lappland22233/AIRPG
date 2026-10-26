@@ -31,6 +31,7 @@ import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 import { aiService } from "@/modules/ai/ai-service";
+import { decideNpcActions } from "@/modules/ai/npc-agency";
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
 import { errorMessage, toAiError } from "@/modules/ai/error-classifier";
 import { resolveApiKey } from "@/modules/ai/secure-config";
@@ -41,6 +42,7 @@ import { buildGreetings } from "@/modules/relations/greetings";
 import { negotiateTrade as negotiateTradeWithAi, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
+import { setActivePluginWorld } from "@/modules/plugin/plugin-storage";
 import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
 import type { AiProposalRecord } from "@/types/save";
 
@@ -93,14 +95,10 @@ export const useGameStore = defineStore("game", () => {
   let aiConfig: AiConfig | null = null;
   let abortController: AbortController | null = null;
   let lastEvents: GameEvent[] = [];
+  const summaryTasks = new Set<string>();
   const memoryMaintenanceInFlight = new Set<string>();
 
-  async function correctRuntimeFailures(turnId: string | undefined, issues: Array<{
-    scope: "game" | "memory";
-    channel: string;
-    summary: string;
-    evidence?: string;
-  }>): Promise<void> {
+  async function correctRuntimeFailures(turnId: string | undefined, issues: RuntimeFailureIssue[]): Promise<void> {
     if (!worldId.value || !timelineId.value || issues.length === 0) return;
     try {
       const currentWorld = await worldsRepository.get(worldId.value);
@@ -528,6 +526,31 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
+  /** Create one retrieval summary at the configured interval without delaying the player turn. */
+  async function maybeCreateSummary(turnId: string): Promise<void> {
+    if (!runtime || !worldId.value || !timelineId.value) return;
+    const state = runtime.getState();
+    const interval = Math.max(1, Math.floor(
+      world.value?.memoryConfig.summaryIntervalTurns ?? world.value?.ruleset.memoryRetention.summaryTriggerTurns ?? 50,
+    ));
+    if (state.turnCount <= 0 || state.turnCount % interval !== 0) return;
+    const taskKey = `${timelineId.value}:${turnId}`;
+    if (summaryTasks.has(taskKey)) return;
+    summaryTasks.add(taskKey);
+    try {
+      const summaries = await memoryService.recentSummaries(timelineId.value, 1, state.lastEventSeq);
+      if (summaries.some((summary) => summary.turnRange[1] === turnId)) return;
+      const previousSeq = summaries.at(-1)?.toSeq ?? 0;
+      const history = await eventsRepository.byTimeline(timelineId.value);
+      const events = history.filter((event) => event.seq > previousSeq && event.seq <= state.lastEventSeq).sort((a, b) => a.seq - b.seq);
+      if (events.length === 0) return;
+      const result = await memoryService.createSummary(worldId.value, timelineId.value, events, aiConfig ?? undefined);
+      for (const problem of result.problems) console.warn("[worldloom] 记忆摘要：", problem);
+    } finally {
+      summaryTasks.delete(taskKey);
+    }
+  }
+
   let turnSeq = 0;
 
   /**
@@ -623,6 +646,7 @@ export const useGameStore = defineStore("game", () => {
 
     // 2) confirm：入库存 pending 卡片（幂等键 = 提议内容哈希，重试叙事后重建同一张卡）
     const records: AiProposalRecord[] = [];
+    const aiBatchActionId = `ai-prop-${turnId}` as GameAction["id"];
     for (const d of validated.decisions) {
       if (d.decision.tier !== "confirm") continue;
       const index = d.index ?? validated.decisions.indexOf(d);
@@ -631,7 +655,7 @@ export const useGameStore = defineStore("game", () => {
         worldId: worldId.value,
         timelineId: timelineId.value,
         turnId,
-        batchActionId: `ai-prop-${turnId}` as GameAction["id"],
+        batchActionId: aiBatchActionId,
         index,
         event: d.event,
         tier: "confirm",
@@ -651,16 +675,79 @@ export const useGameStore = defineStore("game", () => {
       console.warn(`[worldloom] AI 提议未通过输出校验（${r.event.type}）：${r.reason}`);
     }
 
-    // replacePendingForTurn 按 turnId 整体替换 pending 卡片（已决保留）；空数组时显式清空该回合 pending
+    // 只替换本通道的 pending 卡片；NPC 自主行动使用同一 turnId 的独立批次，不能互相清理。
+    const existingPending = (await aiProposalsRepository.byTurn(turnId as TurnId))
+      .filter((proposal) => proposal.status === "pending" && proposal.batchActionId === aiBatchActionId);
+    if (existingPending.length > 0) await aiProposalsRepository.deleteMany(existingPending.map((proposal) => proposal.id));
     if (records.length > 0) {
-      await aiProposalsRepository.replacePendingForTurn(records);
-    } else {
-      const staleIds = (await aiProposalsRepository.byTurn(turnId))
-        .filter((p) => p.status === "pending")
-        .map((p) => p.id);
-      if (staleIds.length > 0) await aiProposalsRepository.deleteMany(staleIds);
+      await aiProposalsRepository.putMany(records);
     }
     await refreshProposals();
+  }
+
+  /** Run world-configured nearby NPC decisions once per real player turn. */
+  async function runNpcAgency(events: GameEvent[], turnId: string): Promise<GameEvent[]> {
+    if (!runtime || !aiConfig || !world.value?.narrativeConfig.npcAgency?.enabled || combat.value?.status === "active") return [];
+    const controller = new AbortController();
+    abortController = controller;
+    generating.value = true;
+    let committed: GameEvent[] = [];
+    try {
+      const turnKey = turnId as TurnId;
+      const validated = await decideNpcActions({
+        state: runtime.getState(),
+        config: aiConfig,
+        turnId: turnKey,
+        events,
+        signal: controller.signal,
+      });
+      if (!validated) return [];
+
+      const batchActionId = `npc-agency-${turnId}` as GameAction["id"];
+      const landable = validated.decisions.filter((item) => item.decision.allowed).map((item) => item.event);
+      if (landable.length > 0) {
+        const checked = verifyProposalEvents(landable, runtime.getState());
+        const reachable = await filterUnreachableKnowledge(checked.accepted);
+        if (checked.rejected.length > 0 || reachable.dropped.length > 0) {
+          useToast().show("部分 NPC 自主行动未通过规则或来源复核，已剔除", "warning");
+        }
+        if (reachable.accepted.length > 0) {
+          const result = await runtime.submitProposals({ actionId: batchActionId, turnId: turnKey, events: reachable.accepted });
+          committed = result.events;
+          if (!result.duplicate) applySnapshot();
+        }
+      }
+
+      const pending: AiProposalRecord[] = [];
+      for (const item of validated.decisions) {
+        if (item.decision.tier !== "confirm") continue;
+        const index = item.index ?? validated.decisions.indexOf(item);
+        pending.push({
+          id: `${await buildProposalId(turnKey, index, item.event)}-npc`,
+          worldId: worldId.value!,
+          timelineId: timelineId.value!,
+          turnId: turnKey,
+          batchActionId,
+          index,
+          event: item.event,
+          tier: "confirm",
+          confirmPrompt: item.decision.confirmPrompt ?? `NPC 自主提议：${item.event.type}（${item.event.reason}）`,
+          status: "pending",
+          createdAt: Date.now(),
+        });
+      }
+      if (pending.length > 0) await aiProposalsRepository.putMany(pending);
+      await refreshProposals();
+      return committed;
+    } catch (error) {
+      console.warn("[worldloom] NPC 自主决策失败：", error);
+      useToast().show(`NPC 自主行动判定未完成：${(error as Error).message}`, "warning");
+      return committed;
+    } finally {
+      if (abortController === controller) abortController = null;
+      generating.value = false;
+      await refreshUsage();
+    }
   }
 
   /**
@@ -800,6 +887,7 @@ export const useGameStore = defineStore("game", () => {
       if (!definition) throw new Error(`世界不存在：${id}`);
       world.value = definition;
       worldId.value = id;
+      setActivePluginWorld(id);
       const tl = mainTimelineId(id);
       timelineId.value = tl;
 
@@ -819,8 +907,9 @@ export const useGameStore = defineStore("game", () => {
       runtime.onAfterCommit(async (events) => {
         const config = aiConfig;
         const gameState = runtime!.getState();
+        let committed: Awaited<ReturnType<typeof memoryService.onEventsCommitted>>;
         try {
-          await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+          committed = await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
         } catch (error) {
           await handleRuntimeFailures({
             worldId: id,
@@ -832,6 +921,10 @@ export const useGameStore = defineStore("game", () => {
             state: gameState,
           });
           return;
+        }
+        if (config?.aiEmbeddings && committed.created.length > 0) {
+          void memoryService.embedMemories(config, committed.created, events[0]?.turnId as TurnId | undefined)
+            .catch((embeddingError) => console.warn("[worldloom] 新记忆向量生成失败：", (embeddingError as Error).message));
         }
         if (!config?.memoryAutoManagement) return;
         const timeline = await timelinesRepository.get(tl);
@@ -861,18 +954,13 @@ export const useGameStore = defineStore("game", () => {
             if (worldId.value === id && timelineId.value === tl) await memoryService.load(id, tl);
           } catch (error) {
             console.warn("[worldloom] 定期记忆维护未完成：", (error as Error).message);
-            const failedTurnId = events[0]?.turnId;
             await handleRuntimeFailures({
               worldId: id,
               timelineId: tl,
-              turnId: failedTurnId,
+              turnId: events[0]?.turnId,
               mode: gameState.world.memoryConfig.errorCorrectionMode ?? "reflection",
               config,
-              issues: [{
-                scope: "memory",
-                channel: "memory-maintenance",
-                summary: (error as Error).message,
-              }],
+              issues: [{ scope: "memory", channel: "memory-maintenance", summary: (error as Error).message }],
               state: gameState,
             });
           } finally {
@@ -933,6 +1021,13 @@ export const useGameStore = defineStore("game", () => {
     turnId: string,
     options: { landProposals?: boolean } = {},
   ): Promise<NarrativeEntry> {
+    const landProposalsEnabled = options.landProposals !== false;
+    let narrativeEvents = events;
+    if (landProposalsEnabled) {
+      const agencyEvents = await runNpcAgency(events, turnId);
+      if (agencyEvents.length > 0) narrativeEvents = [...events, ...agencyEvents];
+      lastEvents = narrativeEvents;
+    }
     const state = runtime!.getState();
     const [latestWorld, timelineMeta] = await Promise.all([
       worldsRepository.get(state.worldId),
@@ -943,7 +1038,7 @@ export const useGameStore = defineStore("game", () => {
       if (world.value?.id === latestWorld.id) world.value.memoryConfig = latestWorld.memoryConfig;
     }
     const memoryPreset = resolveMemoryPreset(state.world.memoryConfig, aiConfig?.modelProfile.contextWindow);
-    const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, events, state);
+    const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, narrativeEvents, state);
     const runtimeFailures: RuntimeFailureIssue[] = [];
     let aiGenerationSucceeded = false;
     const actionSnapshot = lastAction.value;
@@ -953,7 +1048,6 @@ export const useGameStore = defineStore("game", () => {
     entry.targetCharacterIds = targetCharacters.length ? [...targetCharacters] : undefined;
     /** 本地叙述器草稿：AI 叙事被冲突判为拒绝时回退到它（叙事不得与权威事实矛盾） */
     const localDraft = entry.narration;
-    const landProposalsEnabled = options.landProposals !== false;
     // AI 提议（AI 叙事成功后才落地；网络/解析失败 = 保留本地叙事、无提议可落地）
     let validated: ValidatedProposal | null = null;
     // favorDelta（AI 对话好感度变化；轻校验后转译成 FAVORABILITY_CHANGED 落地，见 landFavorDelta）
@@ -1015,7 +1109,7 @@ export const useGameStore = defineStore("game", () => {
           contextCorrections: timelineMeta?.contextCorrections ?? [],
           // P0-1：把真实历史窗口接进导演/重复检测；P0-4：对白通道需要每个 NPC 的近期台词
           narrativeHistory,
-          eventTypes: events.map((event) => event.type),
+          eventTypes: narrativeEvents.map((event) => event.type),
           recentNpcLines,
           onDelta: (delta) => {
             // 服务端已从 JSON 流中抽取纯旁白；预览不落库，解析失败时不会污染历史。
@@ -1177,7 +1271,7 @@ export const useGameStore = defineStore("game", () => {
     // 并进 entry.dialogue 最前面（AI 对白之前）。离线（无 AI）与 AI 覆盖之后都从这里走，
     // 保证最终 entry.dialogue = [...招呼, ...AI/本地对白]。
     // 幂等：随叙事条目持久化，恢复时由 narrativeHistoryRepository.byTimeline 还原，不会重复注入。
-    const lastMove = [...events].reverse().find((e) => e.type === "PLAYER_MOVED");
+    const lastMove = [...narrativeEvents].reverse().find((e) => e.type === "PLAYER_MOVED");
     const arriveAt = lastMove ? String(lastMove.payload.toLocationId ?? "") : "";
     if (arriveAt) {
       const greetings = buildGreetings(state, arriveAt, 3);
@@ -1216,6 +1310,9 @@ export const useGameStore = defineStore("game", () => {
       } catch (error) {
         console.warn("[worldloom] 已通过的游戏上下文纠错未能清除：", (error as Error).message);
       }
+    }
+    if (landProposalsEnabled) {
+      void maybeCreateSummary(turnId).catch((error) => console.warn("[worldloom] 定期摘要未完成：", (error as Error).message));
     }
     return entry;
   }
@@ -1285,6 +1382,7 @@ export const useGameStore = defineStore("game", () => {
     aiConfig = null;
     ready.value = false;
     worldId.value = null;
+    setActivePluginWorld(undefined);
     timelineId.value = null;
     world.value = null;
     player.value = null;

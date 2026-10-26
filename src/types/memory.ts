@@ -54,6 +54,9 @@ export interface MemoryRecord {
   status: MemoryStatus;
   supersededBy?: string;
   tags: string[];
+  /** 可选语义检索向量；仅在用户启用并配置 embeddings 模型后生成。 */
+  embedding?: number[];
+  embeddingModelName?: string;
 }
 
 /** 第四层：摘要（仅检索辅助，不是事实来源） */
@@ -117,6 +120,8 @@ export interface RetrievalHit {
     recency: number;
     causalRelevance: number;
     entityMatch: number;
+    /** 仅启用 embeddings 时存在；余弦相似度 0..1。 */
+    semanticRelevance?: number;
   };
 }
 

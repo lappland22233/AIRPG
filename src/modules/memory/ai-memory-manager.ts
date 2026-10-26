@@ -5,7 +5,7 @@ import { requestLogsRepository } from "@/db/repositories/request-logs-repository
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
 import { managedChat } from "@/modules/ai/request-manager";
 import { cacheParamsFor } from "@/modules/ai/cache-manager";
-import { reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
+import { modelNameForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { extractJsonPayload } from "@/modules/ai/output-schema";
 import { toAiError } from "@/modules/ai/error-classifier";
@@ -129,7 +129,7 @@ export async function manageMemoriesWithAi(options: {
     try {
       const adapter = createAdapter(options.config);
       const response = await managedChat(adapter, {
-        model: options.config.modelName,
+        model: modelNameForTask(options.config, "memory"),
         messages,
         temperature: 0.2,
         topP: options.config.topP,
@@ -219,7 +219,7 @@ export async function manageMemoriesWithAi(options: {
         worldId: options.worldId,
         timelineId: options.timelineId,
         providerId: options.config.providerName,
-        modelName: options.config.modelName,
+        modelName: modelNameForTask(options.config, "memory"),
         promptVersion: MEMORY_MANAGER_PROMPT_VERSION,
         channel: "memory",
         usage: response.usage ?? {},
@@ -241,7 +241,7 @@ export async function manageMemoriesWithAi(options: {
         worldId: options.worldId,
         timelineId: options.timelineId,
         providerId: options.config.providerName,
-        modelName: options.config.modelName,
+        modelName: modelNameForTask(options.config, "memory"),
         promptVersion: MEMORY_MANAGER_PROMPT_VERSION,
         channel: "memory",
         usage: {},

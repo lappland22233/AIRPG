@@ -40,6 +40,29 @@ describe("ai-config store", () => {
     expect(await aiConfigsRepository.get(draft.id)).toBeUndefined();
   });
 
+  it("编辑配置留空密钥时保留本地密钥", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    await store.saveConfig(draft, "sk-preserve-local-123", true);
+
+    const edited = { ...store.getConfig(draft.id)!, modelName: "changed-model" };
+    await store.saveConfig(edited, undefined, true);
+
+    expect(store.effectiveKey(store.getConfig(draft.id)!)).toBe("sk-preserve-local-123");
+  });
+
+  it("从本地切到会话内存时，留空密钥也保留现有值", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    await store.saveConfig(draft, "sk-preserve-memory-123", true);
+
+    await store.saveConfig({ ...store.getConfig(draft.id)!, modelName: "changed-model" }, undefined, false);
+    const saved = store.getConfig(draft.id)!;
+    expect(saved.apiKeyStorage).toBe("memory");
+    expect(saved.apiKey).toBeUndefined();
+    expect(store.effectiveKey(saved)).toBe("sk-preserve-memory-123");
+  });
+
   it("P1-7 遗留明文键清理：clearLegacyLocalKeys 清空旧前缀", async () => {
     const { clearLegacyLocalKeys } = await import("@/modules/ai/secure-config");
     localStorage.setItem("worldloom:ai-key:legacy-1", "sk-legacy-plain");

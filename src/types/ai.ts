@@ -6,7 +6,7 @@ import type { EntityId, EventId, QualityScore, TimelineId, TurnId, WorldId } fro
 import type { GameAction } from "./events";
 
 export type ReasoningEffort = "low" | "medium" | "high";
-export type AiTask = "narration" | "dialogue" | "memory" | "world-validation";
+export type AiTask = "narration" | "dialogue" | "interaction" | "memory" | "npcAgency" | "summary" | "embedding" | "worldGen" | "trade" | "world-validation";
 export type TaskReasoningEffort = ReasoningEffort | "provider-default";
 
 export interface ModelProfile {
@@ -48,10 +48,16 @@ export interface AiConfig {
   topP: number;
   /** 通用思考强度；不设置时遵循服务商默认值 */
   reasoningEffort?: ReasoningEffort;
+  /** 各 AI 任务可单独选择模型；留空时沿用 modelName，仍使用同一服务商、接口地址与密钥。 */
+  taskModels?: Partial<Record<AiTask, string>>;
   /** 通道覆盖；provider-default 可显式忽略通用强度 */
   taskReasoningEffort?: Partial<Record<AiTask, TaskReasoningEffort>>;
   /** Master switch for per-world scheduled memory maintenance. Failure correction is independent. */
   memoryAutoManagement?: boolean;
+  /** 启用后，调用配置的 embeddings 接口为新记忆建立向量并参与语义检索。 */
+  aiEmbeddings?: boolean;
+  /** 启用后，定期摘要使用配置的聊天模型；摘要只辅助检索，不作为事实来源。 */
+  aiSummaries?: boolean;
   streaming: boolean;
   jsonMode: boolean;
   /** 导出时剔除 Authorization 类 */
@@ -160,7 +166,7 @@ export interface RequestLog {
   modelName: string;
   promptVersion: string;
   /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
-  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory" | "world-validation";
+  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory" | "npc-agency" | "summary" | "embedding" | "world-validation";
   usage: TokenUsage;
   durationMs: number;
   /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */

@@ -100,6 +100,27 @@ describe("密钥转发（真实故障回归）", () => {
   });
 });
 
+describe("任务模型路由", () => {
+  it("叙事调用和请求日志使用任务覆盖模型；未配置该模型价格时不冒报费用", async () => {
+    const routed = {
+      ...config,
+      taskModels: { narration: "fast-narrator" },
+      modelProfile: { ...config.modelProfile, inputPrice: 1, outputPrice: 2 },
+    };
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+    await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-route", turnId: "turn-route", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config: routed,
+    });
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: Array<[string, { body: string }]> } };
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).model).toBe("fast-narrator");
+    const logs = await requestLogsRepository.recent(world.id, 10);
+    expect(logs[0].modelName).toBe("fast-narrator");
+    expect(logs[0].estimatedCost?.known).toBe(false);
+  });
+});
+
 describe("AI 用量记账（失败调用与汇总）", () => {
   it("失败调用也写请求日志：分类 + 脱敏摘要，不回显供应商原文", async () => {
     const secretBody = "invalid key sk-leak1234567890: upstream said no";

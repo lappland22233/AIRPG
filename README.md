@@ -11,7 +11,8 @@ Worldloom Engine 是一个单人文字冒险平台，由以下子系统组成：
 - **四层长期记忆**：权威状态 / 事件历史 / 结构化记忆 / 近期上下文，按需检索而非无限累积聊天记录
 - **上下文与 Prompt 缓存管理**：稳定前缀三段式 Prompt，适配各供应商缓存能力并诚实统计
 - **本地存档系统**：IndexedDB 持久化、多槽位、自动/手动存档、快照、时间线分支、回档、JSON 导入导出
-- **自定义插件子系统**：11 类扩展点 + 声明式权限，第三方可在不修改核心代码的前提下扩展引擎
+- **自定义插件子系统**：11 类扩展点 + 声明式权限；外链插件可选受限 iframe 沙箱或经确认的可信主页面执行
+- **可选 AI 记忆能力**：按任务选择模型，启用 AI 事件摘要与语义向量检索；附近 NPC 自主行动按世界配置启用
 
 最终目标：即使更换 AI 模型、清空聊天历史、关闭浏览器或在数千回合后重新打开存档，游戏仍然以本地权威状态为准，能够检索关键历史、恢复人物认知与剧情因果，并继续一段连贯、具有变化且不被固定模板束缚的冒险。
 
@@ -41,6 +42,7 @@ npm run typecheck  # TypeScript 严格类型检查
 
 ## 安全说明（重要）
 
+- **NPC 自主行动**：世界设置可启用附近 NPC 决策。低影响的对话、移动、认知和小幅关系变化经过引擎复核后自动落地；任务、队伍、物品与经济变化需要玩家确认。默认关闭，启用后符合条件的行动会增加一次 AI 请求。
 - **初始队友设定**：世界编辑器「NPC 名册」可为每个角色配**个性提示词**（说话风格/价值观/忌讳，随每回合上下文给模型）、**初始关系**（信任/敌意/尊重/好感，-100..100）与**初始队友**开关（开局即在队伍中）；「AI 生成」页可一键生成初始队友（含个性与初始关系）。
 - **回合制战斗**：按敏捷决定行动顺序，玩家行动后队友与敌人自动结算；支持攻击/防御（受伤减半）/使用物品/撤退，行动留痕（`COMBAT_ACTION_TAKEN`）供 AI 叙述。
 - **AI 即兴发挥**：AI 可以随剧情当场新增**地点**（`LOCATION_ADDED`）、**角色**（`NPC_ADDED`）、**物品**（`ITEM_ADDED`），并招募/召唤队友——只需符合世界观与结构约束，不必等作者预先写进世界。
@@ -51,6 +53,8 @@ npm run typecheck  # TypeScript 严格类型检查
 - **token 消耗实时可见**：游戏页底部面板显示本局 AI 调用的输入/输出/缓存 token、成败次数与缓存命中率；失败调用同样记账（含脱敏摘要），口径见 `docs/known-limitations.md`。
 - **分层现状（诚实说明）**：视图/组件已不再直连 db 层（统一经 `modules/save` 的查询/维护服务与各 store）；但 `engine ⇄ ai` 仍存在目录级双向依赖（`proposal-verifier` 复用 `output-validator.checkReferences`，反向为 `ai-service` 等引用 engine 类型与注册表），拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。
 - 本项目为纯静态网页，浏览器内的 API Key **无法对使用者本人保密**。密钥默认仅保存在当前会话内存中；只有用户明确勾选「本地保存」时才**以明文写入浏览器 IndexedDB**（随 AI 配置文件同库，不再有 localStorage 副本），删除该配置或「清空所有本地数据」时一并清除。
+- 可按 narration、dialogue、memory、NPC agency、summary、embedding、worldGen、trade 等任务单独选模型，但仍共用配置的服务商、API 地址和密钥。语义检索与 AI 摘要默认关闭；启用后相关记忆/事件会发送到配置的 AI 服务。
+- 外链插件默认在受限 iframe 沙箱运行；可信主页面模式可访问本地数据与 API Key。入口/版本确认不固定脚本哈希，远端可替换同 URL、同版本代码，详见 [docs/plugins.md](docs/plugins.md) 与 [docs/known-limitations.md](docs/known-limitations.md)。
 - 密钥不会写入源码、版本控制、日志或导出的存档文件；供应商错误信息会脱敏。
 - 部分 AI 服务商不允许浏览器跨域（CORS）直连。引擎会明确提示 CORS 限制，并提供兼容的服务地址或可选后端代理方案说明，不会通过关闭浏览器安全机制解决。
 
@@ -83,6 +87,7 @@ UI 组件不得直接修改核心游戏状态；AI 服务不得直接操作 Inde
 | [docs/testing.md](docs/testing.md) | 测试策略、覆盖范围与性能基线 |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | 故障排查（CORS、存储、导入导出、插件） |
 | [docs/known-limitations.md](docs/known-limitations.md) | 已知限制与未实现事项清单 |
+| [docs/review-2026-10-26.md](docs/review-2026-10-26.md) | 2026-10-26 全量审查结果与修复记录 |
 
 ## 测试与构建
 
@@ -101,11 +106,11 @@ npx playwright test    # E2E（首次需 npx playwright install chromium）
 ## 已知限制
 
 - 纯静态部署：无服务端，AI 请求由浏览器直连供应商；API Key 安全模型见上文。
-- 核心记忆检索基于结构化索引与关键词匹配；向量检索为可选扩展，不作为必要依赖。
+- 核心记忆检索基于结构化索引与关键词匹配；向量检索为可选扩展，不作为必要依赖。旧记忆不会自动补算向量。
 - 存档存于当前浏览器 IndexedDB，清理浏览器数据会丢失本地存档，重要进度请使用 JSON 导出备份。
 - 更完整的限制与未完成事项见 [docs/known-limitations.md](docs/known-limitations.md)。
 
 ## 开发状态
 
-阶段 0–9 均已完成（详见 [docs/implementation-plan.md](docs/implementation-plan.md) 顶部阶段状态表与各阶段"实际结果"）。
+阶段 0–12 均已完成（详见 [docs/implementation-plan.md](docs/implementation-plan.md) 顶部阶段状态表与各阶段"实际结果"）。
 当前版本：v0.1.0。

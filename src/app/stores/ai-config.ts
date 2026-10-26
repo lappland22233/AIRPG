@@ -10,6 +10,7 @@ import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { uuid } from "@/db/uuid";
 import {
   clearKeyEverywhere,
+  clearMemoryKey,
   maskKey,
   resolveApiKey,
   setMemoryKey,
@@ -63,7 +64,10 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       temperature: 0.8,
       topP: 0.95,
       taskReasoningEffort: {},
+      taskModels: {},
       memoryAutoManagement: false,
+      aiEmbeddings: false,
+      aiSummaries: false,
       streaming: true,
       jsonMode: true,
       customHeaders: {},
@@ -88,16 +92,20 @@ export const useAiConfigStore = defineStore("ai-config", () => {
   /** 保存配置（密钥按策略处理：local = 写入本记录（IndexedDB）；memory = 仅会话内存） */
   async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
     const toSave = stripSecrets(config);
-    if (storeLocally && keyInput) {
-      toSave.apiKeyStorage = "local";
-      toSave.apiKey = keyInput;
-      // 已落 IDB，会话内不再留副本（避免「清空数据后内存里还有」）
-    } else {
-      toSave.apiKeyStorage = "memory";
-      delete toSave.apiKey;
-      if (keyInput) setMemoryKey(config.id, keyInput);
-    }
+    // 表单允许空 key 表示「不更改」。读取当前 store/IDB 的配置，避免在
+    // 尚未 loadConfigs 的编辑路径中丢失本地密钥。
+    const existing = configs.value.find((item) => item.id === config.id)
+      ?? (await aiConfigsRepository.get(config.id));
+    const existingKey = existing ? resolveApiKey(existing) : resolveApiKey(config);
+    const effectiveKey = keyInput?.length ? keyInput : existingKey;
+    toSave.apiKeyStorage = storeLocally ? "local" : "memory";
+    delete toSave.apiKey;
+    if (storeLocally && effectiveKey) toSave.apiKey = effectiveKey;
+
     await aiConfigsRepository.put(toSave);
+    // 只在持久化成功后迁移会话密钥，写库失败时旧凭证仍然有效。
+    if (storeLocally) clearMemoryKey(config.id);
+    else if (effectiveKey) setMemoryKey(config.id, effectiveKey);
     const index = configs.value.findIndex((c) => c.id === config.id);
     if (index >= 0) configs.value[index] = toSave;
     else configs.value.push(toSave);

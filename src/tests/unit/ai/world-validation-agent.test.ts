@@ -134,4 +134,39 @@ describe("独立世界事实校验 Agent", () => {
 
     expect(result.findings[0]).toMatchObject({ severity: "uncertain", evidence: "" });
   });
+
+  it("世界校验模型覆盖会用于请求和成功日志", async () => {
+    const { world, state, playerId } = fixture();
+    const fetchMock = stubFinding({ detail: "事实已核对。", severity: "uncertain", target: "turn" });
+    const taskConfig = { ...config, taskModels: { "world-validation": "gpt-world-check" } };
+
+    await validateCurrentTurnWithAgent({
+      state,
+      action: actionFor(playerId),
+      response: { narration: "海雾弥漫。", proposedEvents: [] },
+      config: taskConfig,
+    });
+
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).model).toBe("gpt-world-check");
+    const logs = await requestLogsRepository.recent(world.id, 5);
+    expect(logs[0]).toMatchObject({ channel: "world-validation", modelName: "gpt-world-check", status: "success" });
+    expect(logs[0].estimatedCost?.known).toBe(false);
+  });
+
+  it("世界校验请求失败时错误日志也记录任务覆盖模型", async () => {
+    const { world, state, playerId } = fixture();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unavailable", { status: 503 })));
+    const taskConfig = { ...config, taskModels: { "world-validation": "gpt-world-check" } };
+
+    const result = await validateCurrentTurnWithAgent({
+      state,
+      action: actionFor(playerId),
+      response: { narration: "海雾弥漫。", proposedEvents: [] },
+      config: taskConfig,
+    });
+
+    expect(result.error).toBeTruthy();
+    const logs = await requestLogsRepository.recent(world.id, 5);
+    expect(logs[0]).toMatchObject({ channel: "world-validation", modelName: "gpt-world-check", status: "error" });
+  });
 });

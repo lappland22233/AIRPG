@@ -7,7 +7,7 @@
  * 保留 S 级与当前行动所需 A 级 → 仍超限则明确提示。
  */
 
-import type { GameAction, MemoryRecord, RetrievalResult } from "@/types";
+import type { GameAction, MemoryRecord, RetrievalResult, SummaryRecord } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import type { PromptMessage } from "./prompt-builder";
 import { PROMPT_VERSION } from "./prompt-builder";
@@ -66,6 +66,8 @@ export interface ContextBuildInput {
   stateSceneText: string;
   recentText: string;
   retrieval: RetrievalResult | null;
+  /** 事件摘要只辅助检索，绝不能覆盖权威状态与结构化记忆。 */
+  summaries?: SummaryRecord[];
   /** 本轮输出约束（放在动态消息最后，避免和状态上下文混在一起） */
   constraintText?: string;
   maxContextTokens: number;
@@ -73,7 +75,7 @@ export interface ContextBuildInput {
 }
 
 export function assembleContext(input: ContextBuildInput): AssembledContext {
-  const { state, action, fixedPrefixMessage, stateSceneText, recentText, retrieval, maxContextTokens, ratios } = input;
+  const { state, action, fixedPrefixMessage, stateSceneText, recentText, retrieval, summaries = [], maxContextTokens, ratios } = input;
   const report: ContextBudgetReport = {
     maxTokens: maxContextTokens,
     used: { fixedPrefix: 0, stateScene: 0, recent: 0, memories: 0 },
@@ -124,11 +126,20 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   }
 
   // 检索记忆（降级步骤 4/6：按分数从低到高剔除，S 级与当前行动相关 A 级保留）
-  let memoriesText = "";
+  const summariesText = summaries.map((summary) => {
+    const facts = summary.keyFacts.slice(0, 12).join("\n");
+    return `- [事件摘要 ${summary.fromSeq}-${summary.toSeq}，仅作检索线索] ${summary.content.slice(0, 1800)}${facts ? `\n  可追溯关键事实：\n  ${facts}` : ""}`;
+  }).join("\n");
+  let summaryContext = summariesText ? `【较早事件摘要，不是权威状态】\n${summariesText}` : "";
+  let retrievedMemoryText = "";
+  let memoriesText = summaryContext;
   const injected: MemoryRecord[] = [];
   if (retrieval && retrieval.hits.length > 0) {
     let hits = [...retrieval.hits];
-    memoriesText = hits.map((h) => `- [${h.memory.importanceLevel}] ${h.memory.content}`).join("\n");
+    const memoryLines = (): string => hits.map((h) => `- [${h.memory.importanceLevel}] ${h.memory.content}`).join("\n");
+    const combine = (): string => [summaryContext, memoryLines()].filter(Boolean).join("\n");
+    retrievedMemoryText = memoryLines();
+    memoriesText = combine();
     report.used.memories = estimateTokens(memoriesText);
     if (report.used.memories > report.limits.memories) {
       const sceneIds = new Set([
@@ -147,12 +158,24 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
       }
       // 重新按分数排序并重建文本
       kept.sort((a, b) => b.score - a.score);
-      memoriesText = kept.map((h) => `- [${h.memory.importanceLevel}] ${h.memory.content}`).join("\n");
-      report.used.memories = estimateTokens(memoriesText);
-      report.degradations.push(`降低低重要性记忆注入数量（${hits.length} → ${kept.length} 条，S 级与场景相关记忆保留）`);
+      const droppedCount = hits.length - kept.length;
       hits = kept;
+      retrievedMemoryText = memoryLines();
+      memoriesText = combine();
+      report.used.memories = estimateTokens(memoriesText);
+      report.degradations.push(`降低低重要性记忆注入数量（${hits.length + droppedCount} → ${kept.length} 条，S 级与场景相关记忆保留）`);
     }
     injected.push(...hits.map((h) => h.memory));
+  }
+  if (estimateTokens(memoriesText) > report.limits.memories && summariesText) {
+    const remainingTokens = Math.max(0, report.limits.memories - estimateTokens(retrievedMemoryText));
+    const budgetChars = Math.max(0, remainingTokens * 2);
+    summaryContext = budgetChars > 40
+      ? `【较早事件摘要，不是权威状态】\n${summariesText.slice(0, budgetChars)}`
+      : "";
+    memoriesText = [summaryContext, retrievedMemoryText].filter(Boolean).join("\n");
+    report.degradations.push("压缩较早事件摘要以符合记忆预算");
+    report.used.memories = estimateTokens(memoriesText);
   }
 
   const totalUsed = report.used.fixedPrefix + report.used.stateScene + report.used.recent + report.used.memories;

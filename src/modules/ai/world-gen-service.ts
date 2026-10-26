@@ -25,7 +25,7 @@ import type {
   WorldStory,
 } from "@/types";
 import { DEFAULT_ATTRIBUTES } from "@/modules/world/world-schema";
-import { requireAiConfigForWorld } from "./ai-config-resolver";
+import { modelNameForTask, requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
@@ -458,7 +458,7 @@ async function callGenerationModel(
     const response = await managedChat(
       adapter,
       {
-        model: config.modelName,
+        model: modelNameForTask(config, "worldGen"),
         messages,
         temperature: Math.min(GENERATION_TEMPERATURE, config.temperature ?? GENERATION_TEMPERATURE),
         topP: config.topP,
@@ -493,7 +493,7 @@ async function callGenerationModel(
       timelineId: "world-gen",
       turnId: WORLD_GEN_TURN_ID,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName: modelNameForTask(config, "worldGen"),
       promptVersion: WORLD_GEN_PROMPT_VERSION,
       channel: "world-gen",
       usage: response.usage ?? {},
@@ -512,7 +512,7 @@ async function callGenerationModel(
       timelineId: "world-gen",
       turnId: WORLD_GEN_TURN_ID,
       providerId: config.providerName,
-      modelName: config.modelName,
+      modelName: modelNameForTask(config, "worldGen"),
       promptVersion: WORLD_GEN_PROMPT_VERSION,
       channel: "world-gen",
       usage: {},

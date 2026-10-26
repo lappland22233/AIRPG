@@ -6,6 +6,12 @@ import { createNpcCharacter, createPlayerCharacter } from "@/modules/engine/char
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import type { AiConfig, CharacterState, GameAction, GameState, WorldDefinition } from "@/types";
 
+// Keep provider-call ordering assertions focused on split generation; the
+// independent verifier is covered separately.
+vi.mock("@/modules/ai/world-validation-agent", () => ({
+  validateCurrentTurnWithAgent: vi.fn(async () => ({ findings: [] })),
+}));
+
 const NARRATION =
   "老盐把腌好的鱼一条条搬上码头，木箱在水汽里发黑。他抬脚踢开挡路的缆绳，又弯腰把秤砣挂回钩上。远处传来铁链拖过石板的声响，雾里的灯闪了一下。";
 

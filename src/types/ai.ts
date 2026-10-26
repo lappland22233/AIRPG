@@ -6,7 +6,7 @@ import type { EntityId, EventId, QualityScore, TimelineId, TurnId, WorldId } fro
 import type { GameAction } from "./events";
 
 export type ReasoningEffort = "low" | "medium" | "high";
-export type AiTask = "narration" | "dialogue" | "memory";
+export type AiTask = "narration" | "dialogue" | "memory" | "world-validation";
 export type TaskReasoningEffort = ReasoningEffort | "provider-default";
 
 export interface ModelProfile {
@@ -50,7 +50,7 @@ export interface AiConfig {
   reasoningEffort?: ReasoningEffort;
   /** 通道覆盖；provider-default 可显式忽略通用强度 */
   taskReasoningEffort?: Partial<Record<AiTask, TaskReasoningEffort>>;
-  /** 开启后，每次行动生成新记忆时在后台自动整理其检索等级与标签 */
+  /** Master switch for per-world scheduled memory maintenance. Failure correction is independent. */
   memoryAutoManagement?: boolean;
   streaming: boolean;
   jsonMode: boolean;
@@ -160,7 +160,7 @@ export interface RequestLog {
   modelName: string;
   promptVersion: string;
   /** 调用通道（拆分后可区分旁白/对白成本；旧记录无此字段 = 未知） */
-  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory";
+  channel?: "narration" | "dialogue" | "interaction" | "combined" | "world-gen" | "trade" | "memory" | "world-validation";
   usage: TokenUsage;
   durationMs: number;
   /** 首个非空流式输出到达时间；非流式调用或供应商未流式输出时未知 */
@@ -205,6 +205,17 @@ export interface RequestDiagnostics {
     relatedMemoryIds: string[];
     assessment: string;
   }>;
+  /** Independent current-turn world verifier findings; they are diagnostic, never world facts. */
+  worldValidationFindings?: WorldValidationFinding[];
+}
+
+export interface WorldValidationFinding {
+  severity: "hard" | "uncertain";
+  target: "narration" | "dialogue" | "proposal" | "turn";
+  kind: string;
+  detail: string;
+  evidence: string;
+  correction?: string;
 }
 
 /** 供应商适配器接口 */

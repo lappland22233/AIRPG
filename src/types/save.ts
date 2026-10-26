@@ -9,6 +9,7 @@ import type { CharacterState, ItemInstance, LocationRuntime, PromiseRecord } fro
 import type { GameEvent, ProposedEvent } from "./events";
 import type { EventPermissionTier } from "./ai";
 import type { MemoryRecord, SummaryRecord } from "./memory";
+import type { ContextCorrectionIssue } from "./memory";
 import type { QuestState } from "./quests";
 import type { ItemDefinition, LocationConnection, LocationDefinition, WorldDefinition } from "./world";
 
@@ -21,6 +22,10 @@ export interface TimelineMeta {
   branchReason?: "rollback" | "manual" | "import";
   createdAt: number;
   label?: string;
+  /** Player turn count at the last scheduled memory maintenance attempt. */
+  lastMemoryMaintenanceTurn?: number;
+  /** Temporary errors fed back to this timeline in context-correction mode. */
+  contextCorrections?: ContextCorrectionIssue[];
 }
 
 /** 权威状态全量序列化（快照内容） */

@@ -80,7 +80,7 @@ describe("本地冒险闭环（无 AI）", () => {
     while (runtime.getCombat()?.status === "active" && guard < 30) {
       const player = runtime.getPlayer()!;
       if (!player.alive) break;
-      await runtime.submit({ type: "attack", actorId: playerId, targetIds: [crab.id] });
+      await runtime.combatAct({ actorId: playerId, kind: "attack", targetId: crab.id });
       guard++;
     }
     const combat = runtime.getCombat()!;

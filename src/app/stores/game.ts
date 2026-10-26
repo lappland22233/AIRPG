@@ -13,6 +13,7 @@ import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/mo
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
+import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
@@ -20,6 +21,9 @@ import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
 import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
+import { resolveMemoryPreset } from "@/modules/memory/memory-settings";
+import { clearTimelineContextCorrections, handleRuntimeFailures } from "@/modules/memory/error-correction-service";
+import type { RuntimeFailureIssue } from "@/modules/memory/error-correction-service";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
 import { buildLocalDialogue, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
@@ -89,6 +93,30 @@ export const useGameStore = defineStore("game", () => {
   let aiConfig: AiConfig | null = null;
   let abortController: AbortController | null = null;
   let lastEvents: GameEvent[] = [];
+  const memoryMaintenanceInFlight = new Set<string>();
+
+  async function correctRuntimeFailures(turnId: string | undefined, issues: Array<{
+    scope: "game" | "memory";
+    channel: string;
+    summary: string;
+    evidence?: string;
+  }>): Promise<void> {
+    if (!worldId.value || !timelineId.value || issues.length === 0) return;
+    try {
+      const currentWorld = await worldsRepository.get(worldId.value);
+      await handleRuntimeFailures({
+        worldId: worldId.value,
+        timelineId: timelineId.value,
+        turnId: turnId as TurnId | undefined,
+        mode: currentWorld?.memoryConfig.errorCorrectionMode ?? "reflection",
+        config: aiConfig,
+        issues,
+        state: runtime?.getState(),
+      });
+    } catch (error) {
+      console.warn("[worldloom] 纠错维护未完成：", (error as Error).message);
+    }
+  }
 
   const isReady = computed(() => ready.value && player.value !== null);
   const playerLocation = computed(() =>
@@ -207,6 +235,7 @@ export const useGameStore = defineStore("game", () => {
       const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config });
       return { ok: true, deal: result.deal, dropped: result.dropped };
     } catch (e) {
+      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "trade-generation", summary: (e as Error).message }]);
       return { ok: false, error: (e as Error).message };
     }
   }
@@ -371,6 +400,7 @@ export const useGameStore = defineStore("game", () => {
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
+      await correctRuntimeFailures(turnId, [{ scope: "game", channel: "event-landing", summary: message }]);
       return { ok: false, error: message };
     } finally {
       submitting.value = false;
@@ -418,6 +448,7 @@ export const useGameStore = defineStore("game", () => {
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
+      await correctRuntimeFailures(turnId, [{ scope: "game", channel: "event-landing", summary: message }]);
       return { ok: false, error: message };
     } finally {
       submitting.value = false;
@@ -437,6 +468,7 @@ export const useGameStore = defineStore("game", () => {
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
+      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
       return { ok: false, error: message };
     } finally {
       submitting.value = false;
@@ -462,6 +494,7 @@ export const useGameStore = defineStore("game", () => {
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
+      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
       return { ok: false, error: message };
     } finally {
       submitting.value = false;
@@ -533,7 +566,7 @@ export const useGameStore = defineStore("game", () => {
    * - restricted：拒绝（仅记原因）。
    * 失败隔离：落地失败只丢 AI 提议批次（整批丢弃），玩家回合与叙事绝不回滚。
    */
-  async function landProposals(turnId: TurnId, validated: ValidatedProposal): Promise<void> {
+  async function landProposals(turnId: TurnId, validated: ValidatedProposal, failures: RuntimeFailureIssue[]): Promise<void> {
     if (!runtime || !worldId.value || !timelineId.value) return;
     const toast = useToast();
 
@@ -543,6 +576,7 @@ export const useGameStore = defineStore("game", () => {
       const check = verifyProposalEvents(landable, runtime.getState());
       for (const r of check.rejected) {
         console.warn(`[worldloom] AI 提议被复核剔除（${r.event.type}）：${r.reason}`);
+        failures.push({ scope: "game", channel: "event-validation", summary: r.reason });
       }
       // P2-6：复核剔除不再只写 console——显式提示玩家「哪些提议没落地、为什么」
       if (check.rejected.length > 0) {
@@ -554,6 +588,7 @@ export const useGameStore = defineStore("game", () => {
       const reachable = await filterUnreachableKnowledge(check.accepted);
       for (const dropped of reachable.dropped) {
         console.warn(`[worldloom] AI 提议被知识可达性检查剔除：${dropped}`);
+        failures.push({ scope: "game", channel: "knowledge-validation", summary: dropped });
       }
       if (reachable.dropped.length > 0) {
         toast.show(`AI 有 ${reachable.dropped.length} 条知识注入缺少可靠来源，已剔除`, "warning");
@@ -571,6 +606,7 @@ export const useGameStore = defineStore("game", () => {
           const droppedReduction =
             (result.stateDiff.droppedProposals as Array<{ type: string; reason: string }> | undefined) ?? [];
           if (droppedReduction.length > 0) {
+            failures.push(...droppedReduction.map((item) => ({ scope: "game" as const, channel: "event-validation", summary: item.reason })));
             toast.show(
               `AI 有 ${droppedReduction.length} 条提议在规则归约阶段失败，已逐条剔除：${droppedReduction[0].type}（${droppedReduction[0].reason}）`,
               "warning",
@@ -580,6 +616,7 @@ export const useGameStore = defineStore("game", () => {
           // schema / 归约抛错 → 整批丢弃（草稿销毁、内存状态与事件日志不变），保留本地叙事
           console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
           toast.show("AI 提议落地失败，已忽略", "warning");
+          failures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
         }
       }
     }
@@ -607,6 +644,7 @@ export const useGameStore = defineStore("game", () => {
     for (const d of validated.decisions) {
       if (d.decision.tier === "restricted") {
         console.warn(`[worldloom] AI 提议被拒（restricted）：${d.event.type}——${d.decision.reason}`);
+        failures.push({ scope: "game", channel: "event-validation", summary: d.decision.reason });
       }
     }
     for (const r of validated.rejected) {
@@ -702,6 +740,7 @@ export const useGameStore = defineStore("game", () => {
       await aiProposalsRepository.put({ ...record, status: "stale", resolvedAt: Date.now() });
       await refreshProposals();
       toast.show(`提议已失效：${check.reason}`, "warning");
+      await correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-validation", summary: check.reason }]);
       return { ok: false, error: check.reason };
     }
 
@@ -726,6 +765,7 @@ export const useGameStore = defineStore("game", () => {
       // schema / 归约抛错 → 整批（单条）丢弃：内存状态与事件日志不变，叙事条目不受影响
       console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
       toast.show("AI 提议落地失败，已忽略", "warning");
+      await correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-landing", summary: (e as Error).message }]);
       return { ok: false, error: (e as Error).message };
     }
   }
@@ -777,16 +817,68 @@ export const useGameStore = defineStore("game", () => {
       memoryService.index.clear();
       await memoryService.load(id, tl);
       runtime.onAfterCommit(async (events) => {
-        const committed = await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
         const config = aiConfig;
-        if (!config?.memoryAutoManagement || committed.created.length === 0) return;
-        const memoryIds = committed.created.map((memory) => memory.id);
-        void eventsRepository.byTimeline(tl)
-          .then((eventHistory) => manageMemoriesWithAi({ worldId: id, timelineId: tl, config, events: eventHistory, memoryIds }))
-          .then(async () => {
+        const gameState = runtime!.getState();
+        try {
+          await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
+        } catch (error) {
+          await handleRuntimeFailures({
+            worldId: id,
+            timelineId: tl,
+            turnId: events[0]?.turnId,
+            mode: gameState.world.memoryConfig.errorCorrectionMode ?? "reflection",
+            config,
+            issues: [{ scope: "memory", channel: "memory-extraction", summary: (error as Error).message }],
+            state: gameState,
+          });
+          return;
+        }
+        if (!config?.memoryAutoManagement) return;
+        const timeline = await timelinesRepository.get(tl);
+        if (!timeline) return;
+        const preset = resolveMemoryPreset(gameState.world.memoryConfig, config.modelProfile.contextWindow);
+        const completedTurns = gameState.turnCount;
+        const lastAttempt = timeline.lastMemoryMaintenanceTurn ?? 0;
+        if (completedTurns - lastAttempt < preset.maintenanceIntervalTurns || memoryMaintenanceInFlight.has(tl)) return;
+        timeline.lastMemoryMaintenanceTurn = completedTurns;
+        await timelinesRepository.put(timeline);
+        memoryMaintenanceInFlight.add(tl);
+        void (async () => {
+          try {
+            const [eventHistory, currentWorld] = await Promise.all([
+              eventsRepository.byTimeline(tl),
+              worldsRepository.get(id),
+            ]);
+            const maintenance = await manageMemoriesWithAi({
+              worldId: id,
+              timelineId: tl,
+              config,
+              events: eventHistory,
+              promptCorrections: currentWorld?.memoryConfig.promptCorrections ?? [],
+              contextCorrections: timeline.contextCorrections ?? [],
+            });
+            if (maintenance.processed > 0) await clearTimelineContextCorrections(tl, "memory");
             if (worldId.value === id && timelineId.value === tl) await memoryService.load(id, tl);
-          })
-          .catch((error) => console.warn("[worldloom] 新记忆自动整理未完成：", (error as Error).message));
+          } catch (error) {
+            console.warn("[worldloom] 定期记忆维护未完成：", (error as Error).message);
+            const failedTurnId = events[0]?.turnId;
+            await handleRuntimeFailures({
+              worldId: id,
+              timelineId: tl,
+              turnId: failedTurnId,
+              mode: gameState.world.memoryConfig.errorCorrectionMode ?? "reflection",
+              config,
+              issues: [{
+                scope: "memory",
+                channel: "memory-maintenance",
+                summary: (error as Error).message,
+              }],
+              state: gameState,
+            });
+          } finally {
+            memoryMaintenanceInFlight.delete(tl);
+          }
+        })();
       });
       attachSnapshotPolicy(runtime);
 
@@ -842,7 +934,18 @@ export const useGameStore = defineStore("game", () => {
     options: { landProposals?: boolean } = {},
   ): Promise<NarrativeEntry> {
     const state = runtime!.getState();
+    const [latestWorld, timelineMeta] = await Promise.all([
+      worldsRepository.get(state.worldId),
+      timelinesRepository.get(state.timelineId),
+    ]);
+    if (latestWorld) {
+      state.world.memoryConfig = latestWorld.memoryConfig;
+      if (world.value?.id === latestWorld.id) world.value.memoryConfig = latestWorld.memoryConfig;
+    }
+    const memoryPreset = resolveMemoryPreset(state.world.memoryConfig, aiConfig?.modelProfile.contextWindow);
     const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, events, state);
+    const runtimeFailures: RuntimeFailureIssue[] = [];
+    let aiGenerationSucceeded = false;
     const actionSnapshot = lastAction.value;
     const playerText = actionSnapshot?.parameters.message ?? actionSnapshot?.parameters.intent;
     entry.playerMessage = typeof playerText === "string" && playerText.trim() ? playerText.trim().slice(0, 1000) : undefined;
@@ -857,8 +960,8 @@ export const useGameStore = defineStore("game", () => {
     let favorDelta: AIStoryResponse["favorDelta"];
     /** AI 旁白是否真正采用（失败/冲突/空转时保持 false，用于补本地对白） */
     let aiApplied = false;
-    // 历史窗口（P0-1）：最近 8 条叙事 → 重复检测/反模板输入。只读内存，不查库。
-    const narrativeHistory: NarrativeSample[] = entries.value.slice(-8).map((item) => ({
+    // 历史窗口按世界上下文档位保留，既用于叙事提示也用于连续性检测。
+    const narrativeHistory: NarrativeSample[] = entries.value.slice(-memoryPreset.recentTurns).map((item) => ({
       turnId: item.turnId,
       narration: item.narration,
       eventTypes: item.eventTypes ?? [],
@@ -870,7 +973,7 @@ export const useGameStore = defineStore("game", () => {
     }));
     // 每个 NPC 最近三条台词：让对白通道避免口头禅复读（只取长度 ≥6 的有效台词）
     const recentNpcLines: Record<string, string[]> = {};
-    for (const item of entries.value.slice(-12)) {
+    for (const item of entries.value.slice(-memoryPreset.recentTurns)) {
       for (const line of item.dialogue ?? []) {
         if (line.text.length < 6) continue;
         (recentNpcLines[line.characterId] ??= []).push(line.text);
@@ -908,6 +1011,8 @@ export const useGameStore = defineStore("game", () => {
           config: aiConfig,
           signal: abortController.signal,
           promptAddendum: beforeHook.promptAddendum,
+          promptCorrections: latestWorld?.memoryConfig.promptCorrections ?? [],
+          contextCorrections: timelineMeta?.contextCorrections ?? [],
           // P0-1：把真实历史窗口接进导演/重复检测；P0-4：对白通道需要每个 NPC 的近期台词
           narrativeHistory,
           eventTypes: events.map((event) => event.type),
@@ -925,7 +1030,39 @@ export const useGameStore = defineStore("game", () => {
             }
             revision.value += 1;
           },
+          onValidationRetry: () => {
+            if (generationPreview.value) generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
+            revision.value += 1;
+          },
         });
+
+        aiGenerationSucceeded = true;
+        for (const log of result.logs.filter((item) => item.status === "error" || item.status === "timeout")) {
+          runtimeFailures.push({ scope: "game", channel: log.channel ?? "generation", summary: `${log.errorType ?? log.status}：${log.errorMessageSanitized ?? "AI 请求失败"}` });
+        }
+        for (const conflict of result.conflicts.conflicts) {
+          runtimeFailures.push({ scope: "game", channel: "local-consistency", summary: conflict.detail, evidence: conflict.kind });
+        }
+        for (const finding of result.worldValidationFindings ?? []) {
+          if (finding.severity === "hard") {
+            runtimeFailures.push({ scope: "game", channel: "world-validation", summary: finding.detail, evidence: finding.evidence });
+          }
+        }
+        if (result.worldValidationError) {
+          runtimeFailures.push({ scope: "game", channel: "world-validation", summary: result.worldValidationError });
+        }
+        for (const rejection of result.validated.rejected) {
+          runtimeFailures.push({ scope: "game", channel: "event-validation", summary: rejection.reason });
+        }
+        for (const rejection of result.dialogueRejected) {
+          runtimeFailures.push({ scope: "game", channel: "dialogue-validation", summary: rejection.reason });
+        }
+        for (const issue of result.narrationIssues.filter((item) => item.severity === "hard")) {
+          runtimeFailures.push({ scope: "game", channel: "narration-validation", summary: issue.detail });
+        }
+        if (result.unresolvedWorldConflict) {
+          runtimeFailures.push({ scope: "game", channel: "world-validation", summary: "一次定向重写后仍存在有权威依据的硬冲突。" });
+        }
 
         // 旁白复核硬问题（空/空转）：按「叙事不得含糊」原则回退本地，不让玩家读到无信息段落
         const hardIssue = result.narrationIssues.find((issue) => issue.severity === "hard");
@@ -975,6 +1112,15 @@ export const useGameStore = defineStore("game", () => {
             );
           }
         }
+        if (result.unresolvedWorldConflict) {
+          entry.narration = localDraft;
+          entry.dialogue = buildLocalDialogue(events, state);
+          delete entry.suggestedChoices;
+          validated = null;
+          favorDelta = undefined;
+          aiApplied = false;
+          useToast().show("校验 Agent 重写后仍发现事实冲突，已回退本地叙事并丢弃 AI 提议", "warning");
+        }
         // 生成后钩子：仅修订未提交草稿（钩子异常已由注册表隔离，不影响主流程）
         const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: entry.narration });
         if (afterHook.narration) entry.narration = afterHook.narration;
@@ -986,13 +1132,12 @@ export const useGameStore = defineStore("game", () => {
         }
         // AI 建议的下一步选项：随条目持久化（最多 4 条），供 GameView「推荐行动」合并展示；
         // 仅 UI 建议、不是已发生事实，不产生任何事件。经 suggestionToAction 规范化为可执行三元组。
-        if (result.response?.suggestedChoices?.length) {
+        if (aiApplied && result.response?.suggestedChoices?.length) {
           entry.suggestedChoices = result.response.suggestedChoices.slice(0, 4).map((c) => {
             const a = suggestionToAction(c, player.value?.id ?? "");
             return { id: c.id, text: c.text, actionType: a.type, parameters: a.parameters, targetIds: a.targetIds };
           });
         }
-        validated = result.validated;
       } catch (e) {
         // P0-3：无论失败原因（含解析失败/中止），叙事必须回到本地草稿——
         // 修前流式增量已写进 entry.narration，解析失败时会把 `{"narration":…` 原样入库。
@@ -1004,6 +1149,18 @@ export const useGameStore = defineStore("game", () => {
           console.warn("[worldloom] AI 叙事失败，使用本地叙事：", e);
           const aiError = toAiError(e, resolveApiKey(aiConfig) || undefined);
           useToast().show(`AI 生成失败，本回合改用本地叙事：${errorMessage(aiError.type)}`, "warning");
+          if (aiError.type !== "aborted") {
+            const attachedFindings = (e as Error & { worldValidationFindings?: Array<{ severity: string; detail: string; evidence: string }> }).worldValidationFindings ?? [];
+            runtimeFailures.push(
+              ...attachedFindings.filter((finding) => finding.severity === "hard").map((finding) => ({
+                scope: "game" as const,
+                channel: "world-validation",
+                summary: finding.detail,
+                evidence: finding.evidence,
+              })),
+              { scope: "game", channel: "generation", summary: `${aiError.type}：${aiError.message}` },
+            );
+          }
         }
       } finally {
         generating.value = false;
@@ -1039,15 +1196,25 @@ export const useGameStore = defineStore("game", () => {
       } catch (e) {
         console.warn("[worldloom] 好感度落地失败，已忽略：", e);
         useToast().show("好感度落地失败，已忽略", "warning");
+        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
       }
     }
     // AI 提议落地在叙事条目落库之后：落地失败只丢提议批次，玩家叙事绝不回滚
     if (landProposalsEnabled && validated) {
       try {
-        await landProposals(turnId as TurnId, validated);
+        await landProposals(turnId as TurnId, validated, runtimeFailures);
       } catch (e) {
         console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
         useToast().show("AI 提议落地失败，已忽略", "warning");
+        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
+      }
+    }
+    if (runtimeFailures.length > 0) await correctRuntimeFailures(turnId, runtimeFailures);
+    else if (aiGenerationSucceeded && timelineMeta?.contextCorrections?.length) {
+      try {
+        await clearTimelineContextCorrections(state.timelineId, "game");
+      } catch (error) {
+        console.warn("[worldloom] 已通过的游戏上下文纠错未能清除：", (error as Error).message);
       }
     }
     return entry;
@@ -1081,6 +1248,10 @@ export const useGameStore = defineStore("game", () => {
     } catch (e) {
       const message = e instanceof ActionRejectedError ? e.message : (e as Error).message;
       lastError.value = message;
+      const errorType = toAiError(e, aiConfig ? resolveApiKey(aiConfig) || undefined : undefined).type;
+      if (errorType !== "aborted") {
+        await correctRuntimeFailures(turnId, [{ scope: "game", channel: "action-validation", summary: message }]);
+      }
       return { ok: false, error: message };
     } finally {
       submitting.value = false;

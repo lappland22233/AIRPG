@@ -77,9 +77,10 @@ describe("信任规则：任务与对话", () => {
     world = buildGrayHarborWorld();
     // 派生周任务的随机奖励/信任会扰动本组用例的精确断言（周任务另有专项测试），此处关闭
     if (world.ruleset.time.weekly) world.ruleset.time.weekly.enabled = false;
+    npcId = world.npcs![0].id;
+    world.npcs![0].locationId = world.locations.find((location) => location.discoveredByDefault)?.id ?? world.locations[0].id;
     runtime = await startTemplateWorld(world);
     playerId = runtime.getPlayer()!.id;
-    npcId = world.npcs![0].id;
   });
 
   it("完成任务 +15：显式 rewardGiverNpcId 发放者赢得信任", () => {

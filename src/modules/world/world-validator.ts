@@ -286,6 +286,30 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
     err("memoryConfig.contextBudget", `上下文预算比例之和必须为 1（当前 ${sum.toFixed(3)}）`);
   }
 
+  if (world.memoryConfig.maintenanceSensitivity && !["low", "medium", "high"].includes(world.memoryConfig.maintenanceSensitivity)) {
+    err("memoryConfig.maintenanceSensitivity", "记忆维护灵敏度只能为 low / medium / high");
+  }
+  if (world.memoryConfig.contextLength && !["low", "medium", "high"].includes(world.memoryConfig.contextLength)) {
+    err("memoryConfig.contextLength", "上下文长度只能为 low / medium / high");
+  }
+  if (world.memoryConfig.errorCorrectionMode && !["reflection", "context"].includes(world.memoryConfig.errorCorrectionMode)) {
+    err("memoryConfig.errorCorrectionMode", "错误纠正模式只能为 reflection / context");
+  }
+  for (const [index, correction] of (world.memoryConfig.promptCorrections ?? []).entries()) {
+    if (!correction || typeof correction !== "object") {
+      err(`memoryConfig.promptCorrections.${index}`, "提示词修正规则必须为有效对象");
+      continue;
+    }
+    if (typeof correction.id !== "string" || !correction.id || typeof correction.issueId !== "string" || !correction.issueId
+      || typeof correction.instruction !== "string" || !correction.instruction.trim()) {
+      err(`memoryConfig.promptCorrections.${index}`, "提示词修正规则必须包含 ID、来源问题和修正内容");
+      continue;
+    }
+    if (correction.instruction.length > 500) {
+      err(`memoryConfig.promptCorrections.${index}.instruction`, "提示词修正规则不能超过 500 字");
+    }
+  }
+
   // ---- 检索权重 ----
   const w = world.ruleset.memoryRetention.retentionWeights;
   const wsum = w.relevance + w.importance + w.recency + w.causalRelevance + w.entityMatch;

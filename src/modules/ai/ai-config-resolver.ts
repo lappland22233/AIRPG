@@ -7,12 +7,12 @@
  * 界面直接显示「未配置 AI」）。这里统一口径，并顺带检查密钥是否可用，给出可执行提示。
  */
 
-import type { AiConfig } from "@/types/ai";
+import type { AiConfig, AiTask } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
 
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
-const AI_TASKS = ["narration", "dialogue", "memory"] as const;
+const AI_TASKS = ["narration", "dialogue", "memory", "world-validation"] as const;
 
 /**
  * 旧配置兼容：`narrativeMode` 是 2026-10-20 新增字段，缺失时按 `split` 处理。
@@ -34,7 +34,7 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
   };
 }
 
-export function reasoningEffortForTask(config: AiConfig, task?: "narration" | "dialogue" | "memory"): AiConfig["reasoningEffort"] {
+export function reasoningEffortForTask(config: AiConfig, task?: AiTask): AiConfig["reasoningEffort"] {
   if (!task) return config.reasoningEffort;
   const override = config.taskReasoningEffort?.[task];
   if (override === "provider-default") return undefined;

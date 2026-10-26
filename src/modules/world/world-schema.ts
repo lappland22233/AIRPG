@@ -13,6 +13,7 @@ import type {
   WorldRuleset,
 } from "@/types/world";
 
+// Memory preset fields are additive and normalized on read, so existing world documents remain schema v1 compatible.
 export const WORLD_SCHEMA_VERSION = 1;
 
 /** 六项主属性（世界创建者可增删改） */
@@ -117,6 +118,10 @@ export function createDefaultMemoryConfig(): MemoryConfig {
     contextBudget: createDefaultContextBudget(),
     summaryIntervalTurns: 50,
     retrievalTopK: 12,
+    maintenanceSensitivity: "medium",
+    contextLength: "medium",
+    errorCorrectionMode: "reflection",
+    promptCorrections: [],
   };
 }
 

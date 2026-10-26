@@ -83,6 +83,27 @@ describe("bounded agent runtime", () => {
     expect(parts.join("")).toBe("开门。");
     expect(result.logs[0].usage).toMatchObject({ promptTokens: 123, completionTokens: 17, cachedReadTokens: 100 });
   });
+  it.each(["native", "json"] as const)("keeps final narration streaming after %s tool-only steps", async protocol => {
+    const input = fixture(); input.config.streaming = true;
+    if (protocol === "json") input.config.modelProfile.supportsTools = false;
+    const sse = (chunks: unknown[]) => new Response(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join("") + "data: [DONE]\n\n");
+    const fetchMock = vi.fn().mockResolvedValueOnce(sse([
+      { choices: [{ delta: protocol === "native" ? { tool_calls: [{ index: 0, ...call() }] } : { content: JSON.stringify({ toolCalls: [{ id: "call-1", name: "lookup", arguments: {} }] }) }, finish_reason: protocol === "native" ? "tool_calls" : "stop" }] },
+      { choices: [], usage: { prompt_tokens: 100, completion_tokens: 10 } },
+    ])).mockResolvedValueOnce(sse([
+      { choices: [{ delta: { content: '{"narration":"开' } }] },
+      { choices: [{ delta: { content: '门。","proposedEvents":[]}' }, finish_reason: "stop" }] },
+      { choices: [], usage: { prompt_tokens: 130, completion_tokens: 20 } },
+    ]));
+    vi.stubGlobal("fetch", fetchMock);
+    const parts: string[] = [];
+    const result = await runAgent({ ...input, task: "narration", promptVersion: "test", onDelta: delta => parts.push(delta) });
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).stream)).toEqual([true, true]);
+    expect(input.tools.execute).toHaveBeenCalledTimes(1);
+    expect(parts.join("")).toBe("开门。");
+    expect(JSON.parse(result.content).narration).toBe("开门。");
+    expect(result.logs[1].usage).toMatchObject({ promptTokens: 130, completionTokens: 20 });
+  });
   it("cancels while a local read is pending without starting another model request", async () => {
     const input = fixture(); const controller = new AbortController();
     let started!: () => void; const ready = new Promise<void>(resolve => { started = resolve; });

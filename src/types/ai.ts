@@ -218,6 +218,8 @@ export interface RequestDiagnostics {
   worldValidationFindings?: WorldValidationFinding[];
 }
 
+export type ProposalOrigin = "npcAgency" | "interaction" | "dialogue";
+
 export interface WorldValidationFinding {
   severity: "hard" | "uncertain";
   target: "narration" | "dialogue" | "proposal" | "turn";
@@ -225,6 +227,8 @@ export interface WorldValidationFinding {
   detail: string;
   evidence: string;
   correction?: string;
+  /** Zero-based index in generatedTurn.proposedEvents; the host owns origin metadata. */
+  proposalIndex?: number;
 }
 
 /** 供应商适配器接口 */

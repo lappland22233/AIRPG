@@ -75,6 +75,21 @@ describe("world query tools", () => {
     expect(JSON.stringify(await tools.execute("read_world", { section: "rules", path: "/formulas/maxHp" }))).toContain("/world/ruleset/formulas/maxHp");
     expect(JSON.stringify(await tools.execute("read_entity", { kind: "character", id: player.id, path: "/__proto__" }))).toContain("not_found");
   });
+  it.each(["interaction", "narration", "world-validation"] as const)("exposes authored settings through bounded %s world queries", async role => {
+    const { state, world } = fixture();
+    world.geography = "环形群岛"; world.socialStructure = "船长议会";
+    world.attributeDefinitions[0].description = "衡量角色对潮汐的敏感程度";
+    const tools = createWorldTools({ state, role });
+    expect(await tools.execute("read_world", { section: "settings", path: "/geography" })).toMatchObject({ data: { data: "环形群岛", evidencePath: "/world/geography" } });
+    expect(await tools.execute("read_world", { section: "settings", path: "/socialStructure" })).toMatchObject({ data: { data: "船长议会", evidencePath: "/world/socialStructure" } });
+    expect(await tools.execute("read_world", { section: "settings", path: "/attributeDefinitions/0/description" })).toMatchObject({ data: { data: "衡量角色对潮汐的敏感程度", evidencePath: "/world/attributeDefinitions/0/description" } });
+    const listing = await tools.execute("read_world", { section: "settings" });
+    expect(JSON.stringify(listing)).not.toContain('"evidencePath":"/world"');
+    expect(await tools.execute("read_world", { section: "settings", path: "/story" })).toMatchObject({ data: { error: "not_found" } });
+    expect(await tools.execute("read_world", { section: "settings", path: "/__proto__" })).toMatchObject({ data: { error: "not_found" } });
+    world.geography = "大陆盆地"; world.updatedAt++;
+    expect(await createWorldTools({ state, role }).execute("read_world", { section: "settings", path: "/geography" })).toMatchObject({ data: { data: "大陆盆地" } });
+  });
   it("validates tools, pagination bounds, and blocks NPC mutation tools", async () => {
     const { state, npc } = fixture(); const tools = createWorldTools({ state, role: "dialogue", characterIds: [npc.id] });
     expect(await tools.execute("reserve_id", { kind: "item", key: "foo" })).toEqual({ error: "unknown_tool" });

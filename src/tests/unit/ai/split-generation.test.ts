@@ -98,6 +98,54 @@ describe("runtime role orchestration", () => {
     expect(result.unresolvedWorldConflict).toBe(false);
     expect(result.worldValidationFindings).toHaveLength(1);
   });
+  it("keeps validated dialogue and sanitized choices when a narration repair adds foreign fields", async () => {
+    const input = fixture();
+    const accepted = [{ characterId: input.npc.id, text: "等潮水退了再走。" }];
+    const choice = { id: "move", text: "前往码头", action: { type: "move", actorId: input.player.id, parameters: { toLocationId: input.world.locations[1].id } } };
+    vi.mocked(validateCurrentTurnWithAgent).mockResolvedValueOnce({ findings: [{ severity: "hard", target: "narration", kind: "history", detail: "只修正旁白", evidence: "/current/player/alive = true" }] }).mockResolvedValueOnce({ findings: [] });
+    mockChannels({ dialogue: [{ lines: accepted, suggestedChoices: [choice] }], narration: [
+      { narration: NARRATION, proposedEvents: [], continuityNotes: [{ subjectIds: [], claim: "此前情况" }] },
+      { narration: NARRATION + "木门合上了。", proposedEvents: [], dialogue: [{ characterId: input.player.id, text: "替玩家作出决定。" }], suggestedChoices: [{ id: "bad", text: "未经校验", action: { type: "arbitrary", actorId: input.player.id } }], favorDelta: [{ characterId: input.npc.id, delta: 100 }] },
+    ] });
+    const result = await aiService.generate(input);
+    expect(result.response.narration).toContain("木门合上了");
+    expect(result.response.dialogue).toEqual(accepted);
+    expect(result.response.suggestedChoices).toEqual([expect.objectContaining({ id: "move", text: "前往码头" })]);
+    expect(result.response.favorDelta).toBeUndefined();
+    expect(result.validated.proposedEvents).toEqual([]);
+    expect(result.unresolvedWorldConflict).toBe(false);
+  });
+  it.each([undefined, 0])("routes an interaction finding to its planner when NPC agency returns no proposals (index %s)", async proposalIndex => {
+    const input = fixture(); input.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 1 }; input.world.narrativeConfig.npcProactivity = 1;
+    const event = { type: "GOLD_CHANGED", actorId: input.player.id, payload: { currencyId: input.world.currencies[0].id, delta: 1, reason: "赠予" }, reason: "赠予", importance: 0.3 };
+    vi.mocked(validateCurrentTurnWithAgent).mockResolvedValueOnce({ findings: [{ severity: "hard", target: "proposal", kind: "cause", detail: "互动奖励缺少来源", evidence: "/current/player/alive = true", proposalIndex }] }).mockResolvedValueOnce({ findings: [] });
+    const fetchMock = mockChannels({ npcAgency: [{ narration: "", proposedEvents: [] }], dialogue: [{ lines: [] }], interaction: [{ proposedEvents: [event] }, { proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    await aiService.generate({ ...input, prepareProposals: () => ({ id: "draft", baseSeq: input.state.lastEventSeq, state: input.state, events: [] }), discardPreparedProposals: vi.fn() });
+    const bodies = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body)));
+    expect(bodies.filter(body => channelOf(body.messages) === "npcAgency")).toHaveLength(1);
+    expect(bodies.filter(body => channelOf(body.messages) === "dialogue")).toHaveLength(1);
+    const plans = bodies.filter(body => channelOf(body.messages) === "interaction");
+    expect(plans).toHaveLength(2);
+    expect(JSON.parse(plans[1].messages.find((m: { role: string }) => m.role === "user").content).repairFeedback).toContain("互动奖励缺少来源");
+  });
+  it.each(["npcAgency", "interaction", "dialogue"] as const)("routes mixed-origin proposal findings back to %s", async owner => {
+    const input = fixture(); input.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 1 }; input.world.narrativeConfig.npcProactivity = 1;
+    const npcEvent = { type: "CHARACTER_TALKED", actorId: input.npc.id, targetIds: [input.player.id], payload: { characterId: input.npc.id, topic: "潮汐", message: "晚潮快来了。" }, reason: "搭话", importance: 0.2 };
+    const interactionEvent = { type: "GOLD_CHANGED", actorId: input.player.id, payload: { currencyId: input.world.currencies[0].id, delta: 1, reason: "赠予" }, reason: "赠予", importance: 0.3 };
+    const origins = ["npcAgency", "interaction", "dialogue"] as const;
+    vi.mocked(validateCurrentTurnWithAgent).mockResolvedValueOnce({ findings: [{ severity: "hard", target: "proposal", kind: "cause", detail: `请修正 ${owner} 后果`, evidence: "/current/player/alive = true", proposalIndex: origins.indexOf(owner) }] }).mockResolvedValueOnce({ findings: [] });
+    const fetchMock = mockChannels({ npcAgency: [{ narration: "", proposedEvents: [npcEvent] }], dialogue: [{ lines: [], favorDelta: [{ characterId: input.npc.id, delta: 1, reason: "回应" }] }], interaction: [{ proposedEvents: [interactionEvent] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate({ ...input, prepareProposals: () => ({ id: "draft", baseSeq: input.state.lastEventSeq, state: input.state, events: [] }), discardPreparedProposals: vi.fn() });
+    const bodies = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body)));
+    const ownerCalls = bodies.filter(body => channelOf(body.messages) === owner);
+    expect(ownerCalls).toHaveLength(2);
+    const repairInput = JSON.parse(ownerCalls[1].messages.find((m: { role: string }) => m.role === "user").content);
+    expect(repairInput.repairFeedback).toContain(`请修正 ${owner} 后果`);
+    expect(bodies.filter(body => channelOf(body.messages) === "npcAgency")).toHaveLength(owner === "npcAgency" ? 2 : 1);
+    expect(bodies.filter(body => channelOf(body.messages) === "dialogue")).toHaveLength(owner === "interaction" ? 1 : 2);
+    expect(vi.mocked(validateCurrentTurnWithAgent).mock.calls[0][0].proposalOrigins).toEqual(origins);
+    expect(result.unresolvedWorldConflict).toBe(false);
+  });
   it("migrates old combined configurations onto the same independent Agent roles", async () => {
     const input = fixture(); const fetchMock = mockChannels({ dialogue: [{ lines: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
     const result = await aiService.generate({ ...input, config: { ...input.config, narrativeMode: "combined" } });

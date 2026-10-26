@@ -1,5 +1,5 @@
 /** Runtime agents share budgets and tools; only the deterministic engine can commit. */
-import type { AiConfig, AIStoryResponse, AiActionChoice, DialogueLine, GameAction, GameEvent, ProposedEvent, QualityScore, RequestLog, ContextCorrectionIssue, MemoryPromptCorrection, WorldValidationFinding, ChatMessage, DialogueResponse, AIInteractionResponse } from "@/types";
+import type { AiConfig, AIStoryResponse, AiActionChoice, DialogueLine, GameAction, GameEvent, ProposedEvent, QualityScore, RequestLog, ContextCorrectionIssue, MemoryPromptCorrection, WorldValidationFinding, ChatMessage, DialogueResponse, ProposalOrigin } from "@/types";
 import { AiServiceError } from "@/types/ai";
 import type { GameState } from "@/modules/engine/game-state";
 import { cloneGameState } from "@/modules/engine/game-state";
@@ -130,7 +130,7 @@ export function materializeAgentIds(events: AIStoryResponse["proposedEvents"], s
 interface StageRepair {
   repaired: boolean;
   feedback: string;
-  role: RuntimeAgentRole;
+  roles: RuntimeAgentRole[];
   npc?: ValidatedProposal | null;
   dialogue?: DialogueResponse;
 }
@@ -155,17 +155,17 @@ export class AiService {
     let preparedId: string | undefined;
     let current = base;
     const npc = repair?.npc !== undefined ? repair.npc : request.prepareProposals ? await decideNpcActions({ state: base, config, turnId: action.turnId,
-      events: request.events ?? [], signal: request.signal, budget, feedback: repair?.role === "npcAgency" ? repair.feedback : undefined }) : null;
+      events: request.events ?? [], signal: request.signal, budget, feedback: repair?.roles.includes("npcAgency") ? repair.feedback : undefined }) : null;
     const npcAuto = npc?.decisions.filter(d => d.decision.allowed).map(d => d.event) ?? [];
     // NPC outcomes remain provisional until the whole turn is ready.
     if (npcAuto.length) current = previewAgentEvents({ narration: "", proposedEvents: npcAuto.map(e => ({ ...e, importance: 0.5 })) }, base).state;
     const sceneMessages = (data: unknown): ChatMessage[] => [{ role: "user", content: JSON.stringify(data) }];
     const task = async <T>(role: RuntimeAgentRole, state: GameState, data: unknown, parse: (raw: string) => T, maxTokens?: number, stream = false): Promise<T> => {
-      let messages: ChatMessage[] = [await runtimePrefix(state, role), ...sceneMessages({ scene: compactScene(state), data, corrections, repairFeedback: repair?.role === role ? repair.feedback : undefined })];
+      let messages: ChatMessage[] = [await runtimePrefix(state, role), ...sceneMessages({ scene: compactScene(state), data, corrections, repairFeedback: repair?.roles.includes(role) ? repair.feedback : undefined })];
       // Keep action as data even if presentation text changes in the future.
       const scene = compactScene(state);
       const visibleScene = role === "dialogue" ? { worldTime: scene.worldTime, player: scene.player && { id: scene.player.id, name: scene.player.name, locationId: scene.player.locationId }, presentCharacters: scene.presentCharacters } : scene;
-      messages[1].content = JSON.stringify({ scene: visibleScene, action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters }, data, corrections, repairFeedback: repair?.role === role ? repair.feedback : undefined });
+      messages[1].content = JSON.stringify({ scene: visibleScene, action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters }, data, corrections, repairFeedback: repair?.roles.includes(role) ? repair.feedback : undefined });
       const characterIds = [...state.characters.values()].filter(c => c.kind === "npc" && c.alive && c.locationId === findPlayer(state)?.locationId).map(c => c.id);
       const tools = createWorldTools({ state, role, characterIds, config, budget, signal: request.signal, turnId: action.turnId, reservedIds: reservations,
         preview: request.prepareProposals && role === "interaction" ? events => {
@@ -238,6 +238,9 @@ export class AiService {
       const favEvents: AIStoryResponse["proposedEvents"] = (favor ?? []).map(f => ({ type: "FAVORABILITY_CHANGED", actorId: f.characterId, targetIds: [action.actorId],
         payload: { subjectId: f.characterId, targetId: action.actorId, delta: f.delta, reason: f.reason ?? "本轮交谈" }, reason: f.reason ?? "本轮交谈", importance: 0.3 }));
       const npcStoryEvents = (npcAuto as ProposedEvent[]).map(e => ({ ...e, reason: e.reason ?? "NPC 自主行动", importance: e.importance === "S" ? 0.9 : e.importance === "A" ? 0.7 : e.importance === "B" ? 0.5 : 0.2 }));
+      const proposalOrigins: ProposalOrigin[] = request.allowProposals === false ? [] : [
+        ...npcStoryEvents.map(() => "npcAgency" as const), ...proposed.map(() => "interaction" as const), ...favEvents.map(() => "dialogue" as const),
+      ];
       const allEvents = request.allowProposals === false ? [] : materializeAgentIds([...npcStoryEvents, ...proposed, ...favEvents], base, reservations);
       const preview = previewAgentEvents({ narration: "", proposedEvents: allEvents }, base);
       const validated = preview.validated;
@@ -274,7 +277,7 @@ export class AiService {
           (narrationIssues.some(i => i.severity === "hard") || repetition.needsRetry || (request.retryPolicy?.acceptThreshold !== undefined && quality.overall < request.retryPolicy.acceptThreshold))) {
           qualityRetries++; throw new AiServiceError("schema_violation", feedback);
         }
-        return parsed;
+        return { narration: parsed.narration, proposedEvents: [], continuityNotes: parsed.continuityNotes, unresolvedQuestions: parsed.unresolvedQuestions };
       };
       let narration = await task("narration", current, narrativeData, assess, config.maxOutputTokens, true);
       const beforeTransform = narration.narration;
@@ -290,7 +293,7 @@ export class AiService {
       const needsValidation = repair?.repaired === true || beforeTransform !== narration.narration || allEvents.length > 0 || npcPending.length > 0 || (response.continuityNotes?.length ?? 0) > 0 || validated.rejected.length > 0 ||
         /曾经|上次|此前|当年|记得|历史|死去|死亡|复活/.test(`${response.narration} ${dialogue.map(l => l.text).join(" ")}`);
       if (needsValidation) {
-        const check = await validateCurrentTurnWithAgent({ state: current, action, response, config, signal: request.signal, budget });
+        const check = await validateCurrentTurnWithAgent({ state: current, action, response, config, signal: request.signal, budget, proposalOrigins });
         findings.push(...check.findings); worldValidationError = check.error;
         if (check.error) throw new AiServiceError("schema_violation", "必要的世界事实校验未完成，未提交草稿");
         const hard = check.findings.filter(f => f.severity === "hard");
@@ -301,12 +304,22 @@ export class AiService {
             else {
               if (preparedId) { request.discardPreparedProposals?.(preparedId); preparedId = undefined; }
               request.onValidationRetry?.();
-              const target: RuntimeAgentRole = hard.some(f => f.target === "dialogue") ? "dialogue"
-                : npc ? "npcAgency" : "interaction";
+              const roles = new Set<RuntimeAgentRole>();
+              for (const finding of hard) {
+                if (finding.target === "dialogue" || finding.target === "narration") { roles.add(finding.target); continue; }
+                const origin = finding.proposalIndex === undefined ? undefined : proposalOrigins[finding.proposalIndex];
+                if (origin) roles.add(origin);
+                else {
+                  // Legacy/turn-level findings without an index must reach every candidate owner.
+                  proposalOrigins.forEach(owner => roles.add(owner));
+                  if (npcPending.length) roles.add("npcAgency");
+                  if (!roles.size) roles.add(needsPlanning ? "interaction" : "narration");
+                }
+              }
               const next = await this.generateTurn({ ...request, budget }, {
-                repaired: true, feedback: `独立世界事实校验发现硬冲突：${JSON.stringify(hard)}`, role: target,
-                npc: target === "npcAgency" ? undefined : npc,
-                dialogue: target === "interaction" ? dialoguePlan : undefined,
+                repaired: true, feedback: `独立世界事实校验发现硬冲突：${JSON.stringify(hard)}`, roles: [...roles],
+                npc: roles.has("npcAgency") ? undefined : npc,
+                dialogue: roles.has("npcAgency") || roles.has("dialogue") ? undefined : dialoguePlan,
               });
               return { ...next, worldValidationFindings: [...findings, ...(next.worldValidationFindings ?? [])] };
             }
@@ -315,8 +328,8 @@ export class AiService {
             request.onValidationRetry?.();
             narration = await task("narration", current, { ...narrativeData,
               feedback: `独立世界事实校验发现硬冲突：${JSON.stringify(hard)}` }, assess);
-            response = { ...response, ...narration, proposedEvents: allEvents };
-            const recheck = await validateCurrentTurnWithAgent({ state: current, action, response, config, signal: request.signal, budget });
+            response = { ...response, narration: narration.narration, continuityNotes: narration.continuityNotes, unresolvedQuestions: narration.unresolvedQuestions };
+            const recheck = await validateCurrentTurnWithAgent({ state: current, action, response, config, signal: request.signal, budget, proposalOrigins });
             findings.push(...recheck.findings); worldValidationError = recheck.error;
             unresolvedWorldConflict = !!recheck.error || recheck.findings.some(f => f.severity === "hard");
           }

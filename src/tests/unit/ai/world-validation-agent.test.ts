@@ -124,6 +124,27 @@ describe("独立世界事实校验 Agent", () => {
     const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [] }, config });
     expect(result.findings[0]).toMatchObject({ severity: "hard", evidence: '/events/past/payload/message = "明确拒绝"' });
   });
+  it.each(["member", "wrong-member"])("authorizes supplied party evidence only when its value matches (%s)", async evidenceValue => {
+    const { state, playerId } = fixture(); state.party = ["member"];
+    stubFinding({ severity: "hard", target: "narration", kind: "party", detail: "旁白否认队伍成员", evidencePath: "/current/party/0", evidenceValue });
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "队伍空无一人。", proposedEvents: [] }, config });
+    expect(result.findings[0].severity).toBe(evidenceValue === "member" ? "hard" : "uncertain");
+    expect(result.findings[0].evidence).toBe(evidenceValue === "member" ? '/current/party/0 = "member"' : "");
+  });
+  it("can verify an authored setting omitted from the compact prefix", async () => {
+    const { world, state, playerId } = fixture(); world.geography = "环形群岛";
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: null, tool_calls: [{ id: "settings", type: "function", function: { name: "read_world", arguments: '{"section":"settings","path":"/geography"}' } }] } }] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ findings: [{ severity: "hard", target: "narration", kind: "geography", detail: "地理设定不符", evidencePath: "/world/geography", evidenceValue: "环形群岛" }] }) } }] }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "无边大陆。", proposedEvents: [] }, config });
+    expect(result.findings[0]).toMatchObject({ severity: "hard", evidence: '/world/geography = "环形群岛"' });
+  });
+  it.each([0, -1, 1, 0.5])("validates the proposal index independently of a matching evidence value (%s)", async proposalIndex => {
+    const { state, playerId } = fixture();
+    stubFinding({ severity: "hard", target: "proposal", kind: "proposal", detail: "需要修复提议", proposalIndex, evidencePath: "/current/player/alive", evidenceValue: true });
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [{ type: "NPC_MOVED", payload: {}, reason: "测试", importance: 0.2 }] }, proposalOrigins: ["interaction"], config });
+    expect(result.findings[0].proposalIndex).toBe(proposalIndex === 0 ? 0 : undefined);
+  });
   it("缺失或不匹配的权威证据会把硬冲突降为未证实", async () => {
     const { state, playerId } = fixture();
     stubFinding({

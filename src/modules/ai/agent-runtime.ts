@@ -149,7 +149,6 @@ export async function runAgent(input: {
     let error: ReturnType<typeof toAiError> | undefined;
     try {
       if (input.onDelta && config.streaming && input.adapter.chatStream && !streamed) {
-        streamed = true;
         let finishReason: string | undefined;
         const fragments = new Map<number, ToolCall>();
         const extractor = new NarrationStreamExtractor();
@@ -161,7 +160,10 @@ export async function runAgent(input: {
             responseText += chunk.delta;
             // Only narration fields, never tool arguments, enter the provisional preview.
             const delta = extractor.push(chunk.delta);
-            if (delta) input.onDelta(delta);
+            if (delta) {
+              streamed = true;
+              input.onDelta(delta);
+            }
           }
           for (const part of chunk.toolCalls ?? []) {
             const call = fragments.get(part.index) ?? { id: "", type: "function", function: { name: "", arguments: "" } };

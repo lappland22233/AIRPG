@@ -2,7 +2,7 @@ import { runAgent, AgentBudget } from "./agent-runtime";
 import { createWorldTools, compactScene } from "./agent-tools";
 import { runtimePrefix } from "./agent-prompts";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
-import type { AiConfig, AIStoryResponse, WorldValidationFinding } from "@/types";
+import type { AiConfig, AIStoryResponse, WorldValidationFinding, ProposalOrigin } from "@/types";
 import type { GameAction } from "@/types/events";
 import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
@@ -11,7 +11,7 @@ import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
 import { WORLD_VALIDATION_SKILLS } from "./world-validation-skills";
 
-export const WORLD_VALIDATION_PROMPT_VERSION = "world-validation-v1";
+export const WORLD_VALIDATION_PROMPT_VERSION = "world-validation-v2";
 
 export interface WorldValidationResult {
   findings: WorldValidationFinding[];
@@ -129,7 +129,7 @@ function resolveEvidencePath(authority: unknown, pointer: string): unknown {
   return value;
 }
 
-function parseFindings(content: string, authority: unknown): WorldValidationFinding[] {
+function parseFindings(content: string, authority: unknown, proposalCount = 0): WorldValidationFinding[] {
   const parsed = JSON.parse(extractJsonPayload(content)) as { findings?: unknown };
   if (!Array.isArray(parsed.findings)) throw new Error("校验结果缺少 findings 数组");
   return parsed.findings.slice(0, 20).flatMap((value): WorldValidationFinding[] => {
@@ -149,6 +149,8 @@ function parseFindings(content: string, authority: unknown): WorldValidationFind
     return [{
       severity,
       target,
+      ...(target === "proposal" && Number.isInteger(item.proposalIndex) && Number(item.proposalIndex) >= 0 && Number(item.proposalIndex) < proposalCount
+        ? { proposalIndex: Number(item.proposalIndex) } : {}),
       kind: typeof item.kind === "string" ? item.kind.trim().slice(0, 80) : "unspecified",
       detail,
       evidence: validEvidence ? `${evidencePath} = ${JSON.stringify(actualEvidence)}`.slice(0, 400) : "",
@@ -160,7 +162,7 @@ function parseFindings(content: string, authority: unknown): WorldValidationFind
 }
 
 export async function validateCurrentTurnWithAgent(input: {
-  state: GameState; action: GameAction; response: AIStoryResponse; config: AiConfig; signal?: AbortSignal; budget?: AgentBudget;
+  state: GameState; action: GameAction; response: AIStoryResponse; config: AiConfig; signal?: AbortSignal; budget?: AgentBudget; proposalOrigins?: ProposalOrigin[];
 }): Promise<WorldValidationResult> {
   const { state, action, response, config } = input;
   const scene = compactScene(state);
@@ -173,7 +175,7 @@ export async function validateCurrentTurnWithAgent(input: {
     currency: Object.fromEntries(state.world.currencies.map(v => [v.id, v])),
   };
   const supplied = { world: { name: state.world.name, lore: { naturalLaws: state.world.lore.naturalLaws, supernaturalRules: state.world.lore.supernaturalRules } }, current: scene };
-  const evidencePrefixes = ["/current/player/", "/current/worldTime", "/world/name", "/world/lore/naturalLaws/", "/world/lore/supernaturalRules/"];
+  const evidencePrefixes = ["/current/player/", "/current/worldTime", "/current/party/", "/world/name", "/world/lore/naturalLaws/", "/world/lore/supernaturalRules/"];
   const budget = input.budget ?? new AgentBudget(config.agentConfig, config.maxOutputTokens);
   const baseTools = createWorldTools({ state, role: "world-validation", config, budget, signal: input.signal, turnId: action.turnId });
   const tools = { definitions: baseTools.definitions.filter(t => !["reserve_id", "preview_events"].includes(t.function.name)), execute: async (name: string, args: Record<string, unknown>) => {
@@ -199,10 +201,10 @@ export async function validateCurrentTurnWithAgent(input: {
       scope: { worldId: state.worldId, timelineId: state.timelineId, turnId: action.turnId }, budget, signal: input.signal,
       messages: [await runtimePrefix(state, "world-validation"), { role: "system", content: WORLD_VALIDATION_SKILLS.map(s => `${s.name}：${s.instructions}`).join("\n") }, { role: "user", content: JSON.stringify({
         currentTurnOnly: true, authorityStage: "引擎预演后的隔离草稿，尚未提交。已通过的后果可作为本轮呈现依据，待确认与被拒绝的后果不可以。不要再次执行 proposedEvents。", action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters },
-        authority: supplied, generatedTurn: response,
-      }) }], tools, validateFinal: content => parseFindings(content, authority), promptVersion: WORLD_VALIDATION_PROMPT_VERSION, maxTokens: Math.min(1800, config.maxOutputTokens),
+        authority: supplied, generatedTurn: response, proposalOrigins: input.proposalOrigins,
+      }) }], tools, validateFinal: content => parseFindings(content, authority, response.proposedEvents.length), promptVersion: WORLD_VALIDATION_PROMPT_VERSION, maxTokens: Math.min(1800, config.maxOutputTokens),
     });
-    const findings = parseFindings(result.content, authority).map(finding => {
+    const findings = parseFindings(result.content, authority, response.proposedEvents.length).map(finding => {
       const path = finding.evidence.split(" = ")[0];
       return finding.severity === "hard" && !evidencePrefixes.some(prefix => path === prefix.replace(/\/$/, "") || path.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`)) ? { ...finding, severity: "uncertain" as const, evidence: "" } : finding;
     });

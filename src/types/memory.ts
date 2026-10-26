@@ -4,6 +4,29 @@
 
 import type { EntityId, EventId, Importance, TimelineId, TurnId, WorldId } from "./common";
 
+export type MemorySensitivity = "low" | "medium" | "high";
+export type ContextLength = "low" | "medium" | "high";
+export type ErrorCorrectionMode = "reflection" | "context";
+export type CorrectionScope = "game" | "memory";
+
+/** Persistent, world-scoped prompt guidance generated from a reviewed failure. */
+export interface MemoryPromptCorrection {
+  id: string;
+  issueId: string;
+  scope: CorrectionScope;
+  instruction: string;
+  createdAt: number;
+}
+
+/** Timeline-scoped issue injected into prompts until one successful generation. */
+export interface ContextCorrectionIssue {
+  id: string;
+  turnId?: TurnId;
+  scope: CorrectionScope;
+  summary: string;
+  createdAt: number;
+}
+
 export type MemoryStatus = "active" | "superseded" | "disputed";
 export type FactKind = "certain" | "belief" | "rumor" | "speculation";
 

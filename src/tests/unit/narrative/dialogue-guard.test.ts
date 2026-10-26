@@ -60,9 +60,10 @@ describe("对白守卫：清洗", () => {
     expect(cleanDialogueText("他说：你好")).toBe("你好");
   });
 
-  it("纯动作/纯情绪不当作台词", () => {
+  it("纯动作不当作台词，普通情绪表达仍可作为台词", () => {
     expect(cleanDialogueText("（沉默地点了点头）")).toBe("");
-    expect(cleanDialogueText("我很担心你。")).toBe("");
+    expect(cleanDialogueText("沉默")).toBe("");
+    expect(cleanDialogueText("我很担心你。")).toBe("我很担心你。");
   });
 
   it("批量清洗时去重", () => {

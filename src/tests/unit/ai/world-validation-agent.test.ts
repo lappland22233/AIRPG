@@ -1,0 +1,137 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { createEmptyState } from "@/modules/engine/game-state";
+import { createPlayerCharacter } from "@/modules/engine/character-factory";
+import { validateCurrentTurnWithAgent } from "@/modules/ai/world-validation-agent";
+import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
+import type { AiConfig, GameAction, WorldDefinition } from "@/types";
+
+const config: AiConfig = {
+  id: "cfg-world-validator",
+  providerName: "openai-compatible",
+  apiBaseUrl: "https://api.example.com/v1",
+  apiKeyStorage: "memory",
+  modelName: "gpt-validator",
+  requestTimeoutMs: 5000,
+  maxOutputTokens: 1500,
+  temperature: 0.2,
+  topP: 0.9,
+  streaming: false,
+  jsonMode: true,
+  customHeaders: {},
+  extraParams: {},
+  modelProfile: {
+    id: "profile-validator",
+    providerId: "openai-compatible",
+    modelName: "gpt-validator",
+    contextWindow: 32000,
+    supportsJsonMode: true,
+    supportsPromptCaching: "unknown",
+    supportsStreaming: false,
+    currency: "USD",
+  },
+  cacheConfig: { supportsCaching: "unknown" },
+  createdAt: 1,
+  updatedAt: 1,
+};
+
+function actionFor(actorId: string): GameAction {
+  return {
+    id: "action-current-turn",
+    turnId: "turn-current-turn",
+    type: "wait",
+    actorId,
+    targetIds: [],
+    parameters: {},
+    source: "player",
+    createdAt: 1,
+    rulesetVersion: 1,
+  };
+}
+
+function fixture(): { world: WorldDefinition; state: ReturnType<typeof createEmptyState>; playerId: string } {
+  const world = testWorld();
+  const state = createEmptyState(world, "timeline-current-turn");
+  const player = createPlayerCharacter(world, {
+    name: "旅者",
+    startLocationId: world.locations[0].id,
+  });
+  state.characters.set(player.id, player);
+  return { world, state, playerId: player.id };
+}
+
+function stubFinding(finding: Record<string, unknown>) {
+  const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({
+    choices: [{ message: { content: JSON.stringify({ findings: [finding] }) } }],
+    usage: { prompt_tokens: 100, completion_tokens: 20 },
+  }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+beforeEach(async () => {
+  await resetDatabase();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("独立世界事实校验 Agent", () => {
+  it("只传本轮与权威状态，并记录可核对的硬冲突", async () => {
+    const { world, state, playerId } = fixture();
+    const fetchMock = stubFinding({
+      severity: "hard",
+      target: "narration",
+      kind: "state-conflict",
+      detail: "叙事与玩家存活状态相反。",
+      evidencePath: "/current/player/alive",
+      evidenceValue: true,
+    });
+
+    const result = await validateCurrentTurnWithAgent({
+      state,
+      action: actionFor(playerId),
+      response: { narration: "旅者已经死去。", proposedEvents: [] },
+      config,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.findings).toEqual([expect.objectContaining({
+      severity: "hard",
+      evidence: "/current/player/alive = true",
+    })]);
+
+    const payload = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { messages: Array<{ role: string; content: string }> };
+    expect(payload.messages).toHaveLength(2);
+    const userInput = JSON.parse(payload.messages[1].content) as Record<string, unknown>;
+    expect(userInput.currentTurnOnly).toBe(true);
+    expect(userInput).not.toHaveProperty("narrativeHistory");
+    expect(userInput).not.toHaveProperty("longTermMemory");
+    expect(userInput).toHaveProperty("authority.current.player");
+
+    const logs = await requestLogsRepository.recent(world.id, 5);
+    expect(logs[0]).toMatchObject({ channel: "world-validation", status: "success" });
+  });
+
+  it("缺失或不匹配的权威证据会把硬冲突降为未证实", async () => {
+    const { state, playerId } = fixture();
+    stubFinding({
+      severity: "hard",
+      target: "turn",
+      kind: "unsupported",
+      detail: "没有来源的断言。",
+      evidencePath: "/current/player/alive",
+      evidenceValue: false,
+    });
+
+    const result = await validateCurrentTurnWithAgent({
+      state,
+      action: actionFor(playerId),
+      response: { narration: "一阵雾在港口升起。", proposedEvents: [] },
+      config,
+    });
+
+    expect(result.findings[0]).toMatchObject({ severity: "uncertain", evidence: "" });
+  });
+});

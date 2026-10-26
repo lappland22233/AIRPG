@@ -19,7 +19,7 @@ const testResult = ref<ConnectionTestResult | null>(null);
 const pendingDelete = ref<AiConfig | null>(null);
 
 const configs = computed(() => store.configs);
-const taskLabels: Record<AiTask, string> = { narration: "旁白", dialogue: "对话", memory: "记忆管理" };
+const taskLabels: Record<AiTask, string> = { narration: "旁白", dialogue: "对话", memory: "记忆管理", "world-validation": "世界校验" };
 
 onMounted(() => {
   void store.loadConfigs();
@@ -226,14 +226,14 @@ async function confirmDelete(): Promise<void> {
               <option value="">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
             </select>
           </div>
-          <div v-for="task in (['narration', 'dialogue', 'memory'] as const)" :key="task" class="field">
+          <div v-for="task in (['narration', 'dialogue', 'memory', 'world-validation'] as const)" :key="task" class="field">
             <label class="label" :for="`cfg-reasoning-${task}`">{{ taskLabels[task] }}思考强度</label>
             <select :id="`cfg-reasoning-${task}`" class="select" :value="editing.taskReasoningEffort?.[task] ?? ''" @change="setTaskReasoningEffort(task, $event)">
               <option value="">跟随通用设置</option><option value="provider-default">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
             </select>
           </div>
-          <label class="check memory-auto-check"><input v-model="editing.memoryAutoManagement" type="checkbox" /> 自动整理新生成的记忆</label>
-          <p class="hint field-wide">强度以 reasoning_effort 参数发送；部分模型或兼容服务商可能不支持。自动整理只调整记忆检索等级与标签，并尝试修复可验证的记忆来源引用，不会改写或删除原始事件。</p>
+          <label class="check memory-auto-check"><input v-model="editing.memoryAutoManagement" type="checkbox" /> 按世界档位定期自动维护记忆</label>
+          <p class="hint field-wide">强度以 reasoning_effort 参数发送；部分模型或兼容服务商可能不支持。自动维护开关只控制定期记忆整理，回合失败后的反思或上下文纠错始终按世界设置处理；记忆整理不会改写或删除原始事件。</p>
         </div>
       </div>
 

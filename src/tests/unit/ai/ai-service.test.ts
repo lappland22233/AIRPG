@@ -6,9 +6,16 @@ import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { loadUsageReport } from "@/modules/ai/usage-service";
+import { validateCurrentTurnWithAgent } from "@/modules/ai/world-validation-agent";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
 import type { AiConfig, WorldDefinition } from "@/types";
 import type { GameRuntime as Runtime } from "@/modules/engine/turn-pipeline";
+
+// These tests target the generation channels and request accounting directly;
+// current-turn validation has its own focused tests.
+vi.mock("@/modules/ai/world-validation-agent", () => ({
+  validateCurrentTurnWithAgent: vi.fn(async () => ({ findings: [] })),
+}));
 
 let world: WorldDefinition;
 let runtime: Runtime;
@@ -49,6 +56,7 @@ function stubStory(story: unknown, usage?: unknown): void {
 
 beforeEach(async () => {
   await resetDatabase();
+  vi.mocked(validateCurrentTurnWithAgent).mockReset().mockResolvedValue({ findings: [] });
   world = testWorld();
   await worldsRepository.put(world);
   runtime = await GameRuntime.startNewGame(world, { name: "测试者", startLocationId: world.locations[0].id, startingGold: 100 });
@@ -184,9 +192,10 @@ describe("AI 用量记账（失败调用与汇总）", () => {
 
 describe("prompt-builder 分层上下文", () => {
   it("稳定前缀不含时间戳/随机 ID；动态上下文包含真实状态", () => {
+    const createdAt = Date.now();
     const prompt = buildPrompt(runtime.getState(), {
       id: "act-1", turnId: "turn-1", type: "move", actorId: playerId, targetIds: [],
-      parameters: { toLocationId: world.locations[1].id }, source: "player", createdAt: Date.now(), rulesetVersion: 1,
+      parameters: { toLocationId: world.locations[1].id }, source: "player", createdAt, rulesetVersion: 1,
     }, config);
     expect(prompt.promptVersion).toBe(PROMPT_VERSION);
     const [system, constraint, dynamic, actionMessage] = prompt.messages;
@@ -194,7 +203,7 @@ describe("prompt-builder 分层上下文", () => {
     expect(system.content).toContain(world.name);
     expect(system.content).toContain("生命上限");
     expect(system.content).not.toContain("act-1");
-    expect(system.content).not.toMatch(/\d{10,}/); // 无毫秒时间戳
+    expect(system.content).not.toContain(String(createdAt)); // 无本次行动的毫秒时间戳
     expect(constraint.role).toBe("system");
     expect(constraint.content).toContain("只输出 JSON");
     // 动态上下文：当前状态
@@ -214,6 +223,33 @@ describe("prompt-builder 分层上下文", () => {
 });
 
 describe("AiService 端到端（Mock API）", () => {
+  it("硬冲突会触发一次带证据的定向重写", async () => {
+    vi.mocked(validateCurrentTurnWithAgent)
+      .mockResolvedValueOnce({ findings: [{
+        severity: "hard",
+        target: "narration",
+        kind: "state-conflict",
+        detail: "旁白称玩家已死亡，但玩家仍存活。",
+        evidence: "/current/player/alive = true",
+        correction: "保留玩家存活状态。",
+      }] })
+      .mockResolvedValueOnce({ findings: [] });
+    stubStory({ narration: "雾散了一些。", proposedEvents: [] });
+
+    const result = await aiService.generate({
+      state: runtime.getState(),
+      action: { id: "act-validation-retry", turnId: "t-validation-retry", type: "wait", actorId: playerId, targetIds: [], parameters: {}, source: "player", createdAt: Date.now(), rulesetVersion: 1 },
+      config,
+      retryPolicy: { maxRetries: 0, acceptThreshold: 0 },
+    });
+
+    const fetchMock = globalThis.fetch as unknown as { mock: { calls: Array<[string, { body: string }]> } };
+    expect(fetchMock.mock.calls).toHaveLength(2);
+    expect(JSON.stringify(JSON.parse(fetchMock.mock.calls[1][1].body))).toContain("独立世界事实校验发现硬冲突");
+    expect(result.unresolvedWorldConflict).toBe(false);
+    expect(result.worldValidationFindings).toHaveLength(1);
+  });
+
   it("基于真实状态生成叙事并提出合法事件；合法事件经管道提交改变状态", async () => {
     const npc = createNpcCharacter(world, runtime.timelineId, { name: "码头商人", locationId: world.locations[0].id });
     await runtime.spawnCharacter(npc);

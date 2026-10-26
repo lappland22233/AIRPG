@@ -3,6 +3,7 @@
  */
 
 import type { EntityId, RuleCondition, RuleEffect, WorldId } from "./common";
+import type { ErrorCorrectionMode, MemoryPromptCorrection, MemorySensitivity, ContextLength } from "./memory";
 
 export type WorldStyle =
   | "fantasy"
@@ -355,6 +356,14 @@ export interface MemoryConfig {
   contextBudget: ContextBudget;
   summaryIntervalTurns: number;
   retrievalTopK: number;
+  /** Automatic maintenance frequency; old world documents default to medium. */
+  maintenanceSensitivity?: MemorySensitivity;
+  /** Recent turn and context token preset; old world documents default to medium. */
+  contextLength?: ContextLength;
+  /** How runtime failures become future prompt corrections. */
+  errorCorrectionMode?: ErrorCorrectionMode;
+  /** Persistent guidance shared by the world's timelines. */
+  promptCorrections?: MemoryPromptCorrection[];
 }
 
 /** 教程步骤完成条件（数据驱动，不引入任意代码） */

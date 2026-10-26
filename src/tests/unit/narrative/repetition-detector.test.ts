@@ -207,11 +207,12 @@ describe("叙事导演", () => {
     expect(decision.mode).toBe("combat");
   });
 
-  it("连续探索后改为氛围模式", () => {
+  it("连续探索后保持探索模式并提示反模板", () => {
     const ns = computeNarrativeState(state, [], { type: "move", parameters: {} });
     const history = [sample("t1", "a", ["PLAYER_MOVED"]), sample("t2", "b", ["PLAYER_MOVED"])];
     const decision = decideDirection(ns, { type: "move", parameters: {} }, history);
-    expect(decision.mode).toBe("atmosphere");
+    expect(decision.mode).toBe("exploration");
+    expect(decision.directive).toContain("反模板");
   });
 });
 

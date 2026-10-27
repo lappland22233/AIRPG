@@ -10,6 +10,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { checksumOf } from "@/db/checksum";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import {
@@ -78,6 +79,17 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     const reloaded = await GameRuntime.load(worldId, timelineId);
     expect(reloaded).not.toBeNull();
     expect(reloaded!.getState().turnCount).toBe(3);
+  });
+
+  it("摘要正确但奖励清单结构损坏的快照仍会跳过并回放日志", async () => {
+    await setup(3);
+    const snapshot = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    const damaged = structuredClone(snapshot.state);
+    damaged.pendingLoot = [{ id: "broken" } as NonNullable<typeof damaged.pendingLoot>[number]];
+    await snapshotsRepository.put({ ...snapshot, state: damaged, checksum: await checksumOf(damaged) });
+    const reloaded = (await GameRuntime.load(worldId, timelineId))!;
+    expect(reloaded.getState().turnCount).toBe(3);
+    expect(reloaded.getState().pendingLoot.size).toBe(0);
   });
 
   it("回档：状态与 NPC 认知恢复到目标 seq，其后事件被删除", async () => {

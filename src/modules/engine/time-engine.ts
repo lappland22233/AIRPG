@@ -5,7 +5,6 @@
 
 import type { ProposedEvent } from "@/types";
 import type { GameState } from "./game-state";
-import { checkQuestTimeouts } from "./quest-engine";
 
 export const MINUTES_PER_DAY = 24 * 60;
 
@@ -25,7 +24,7 @@ export function buildTimeAdvanceEvents(state: GameState, minutes: number, reason
   ];
 }
 
-/** 时间推进后的派生事件（定时事件 + 任务超时） */
+/** 时间推进后的派生事件；普通任务期限由下次玩家行动边界结算。 */
 export function deriveTimeEvents(state: GameState, previousWorldTime: number): ProposedEvent[] {
   const events: ProposedEvent[] = [];
   const rules = state.world.ruleset.time;
@@ -39,7 +38,6 @@ export function deriveTimeEvents(state: GameState, previousWorldTime: number): P
       });
     }
   }
-  events.push(...checkQuestTimeouts(state));
   return events;
 }
 

@@ -8,7 +8,7 @@ import { uuid } from "@/db/uuid";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
 import { managedChat } from "@/modules/ai/request-manager";
 import { cacheParamsFor } from "@/modules/ai/cache-manager";
-import { reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
+import { maxOutputTokensForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { extractJsonPayload } from "@/modules/ai/output-schema";
 import { toAiError } from "@/modules/ai/error-classifier";
@@ -109,7 +109,7 @@ async function reflectAndSave(input: {
       temperature: 0.2,
       topP: input.config.topP,
       reasoningEffort: reasoningEffortForTask(input.config, "memory"),
-      maxTokens: 800,
+      maxTokens: maxOutputTokensForTask(input.config, "memory"),
       jsonMode: true,
       stream: false,
       extraParams: input.config.extraParams,

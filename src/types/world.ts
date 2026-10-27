@@ -141,6 +141,8 @@ export interface SkillDefinition {
   name: string;
   description: string;
   type: "active" | "passive";
+  /** 旧定义：伤害技能默认为 enemy，其余默认为 self。 */
+  target?: "self" | "ally" | "enemy";
   maxLevel: number;
   cost?: { resource: "mp" | "stamina"; amount: number | string };
   cooldownTurns?: number;
@@ -447,6 +449,8 @@ export interface WorldDefinition {
   ruleset: WorldRuleset;
   attributeDefinitions: AttributeDefinition[];
   skills: SkillDefinition[];
+  /** 作者指定的玩家初始技能；缺省为空，不自动学会世界全部技能。 */
+  initialSkills?: Array<{ skillId: EntityId; level: number }>;
   classes: ClassDefinition[];
   races: RaceDefinition[];
   locations: LocationDefinition[];

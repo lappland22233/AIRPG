@@ -23,6 +23,24 @@ describe("ai-config store", () => {
     expect(store.keyDisplay(saved)).toBe("sk-s…3456");
   });
 
+  it("任务额度保存后重新加载，并拒绝无效数值", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    expect(draft.maxOutputTokens).toBe(8192);
+    draft.taskMaxOutputTokens = { dialogue: 10000, interaction: 12000 };
+    draft.agentConfig = { maxRequests: 25, maxStepsPerAgent: 8, maxTotalTokens: 128000 };
+    await store.saveConfig(draft);
+    await store.loadConfigs();
+    expect(store.getConfig(draft.id)?.taskMaxOutputTokens).toEqual({ dialogue: 10000, interaction: 12000 });
+    expect(store.getConfig(draft.id)?.agentConfig).toEqual({ maxRequests: 25, maxStepsPerAgent: 8, maxTotalTokens: 128000 });
+
+    await expect(store.saveConfig({ ...draft, maxOutputTokens: 0 })).rejects.toThrow(/通用输出 Token 上限/);
+    await expect(store.saveConfig({ ...draft, taskMaxOutputTokens: { dialogue: 1.5 } })).rejects.toThrow(/任务输出 Token 上限/);
+    await expect(store.saveConfig({ ...draft, agentConfig: { maxRequests: 0 } })).rejects.toThrow(/Agent 回合额度/);
+    await expect(store.saveConfig({ ...draft, agentConfig: { maxDurationMs: 2147483648 } })).rejects.toThrow(/Agent 回合额度/);
+    expect(store.getConfig(draft.id)?.taskMaxOutputTokens?.dialogue).toBe(10000);
+  });
+
   it("本地保存策略：密钥只写 IndexedDB（不落 localStorage），删除配置即清除（P1-7）", async () => {
     const store = useAiConfigStore();
     const draft = store.createDraft();

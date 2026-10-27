@@ -1,5 +1,10 @@
 # 测试与性能记录
 
+## 主分支整合验证（2026-10-27）
+
+- `npm run test`：88 个测试文件、734 个用例通过；`npm run build`（含类型检查）通过；系统 Chromium 下 Playwright 14/14 通过（9 spec）。
+- Agent 额度覆盖回合共享预算、超过原默认步骤数的工具循环、各角色单次输出上限，以及配置保存与刷新。模型调用使用模拟服务商，未验证真实服务商的费用和限额。
+
 ## 运行时 Agent 验证（2026-10-26）
 
 - 类型检查、完整测试（80文件 / 646用例）、生产构建通过；Playwright 13项全部通过。
@@ -17,6 +22,8 @@ npm run typecheck      # vue-tsc strict
 npm run test           # vitest run（单元 + 集成 + 性能）
 npm run build          # 类型检查 + Vite 生产构建
 npx playwright test    # E2E（需先 npx playwright install chromium）
+# 或复用已安装的 Chromium：
+PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npx playwright test
 ```
 
 沙箱提示：node/npm 的 stdout 可能被过滤，可用 `npm run test > report.txt 2>&1` 后读文件判断。
@@ -30,7 +37,7 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 | 性能 | `src/tests/performance/**` | 长历史检索与状态提交 P95 |
 | E2E | `tests/e2e/**` | Playwright：世界持久化、AI 配置流程、游戏三栏界面与子页面（离线本地叙事） |
 
-## E2E 清单（7 spec / 12 用例）
+## E2E 清单（9 spec / 14 用例）
 
 1. `ai-settings.spec.ts` — AI 配置新建 → 保存 → 列表显示。
 2. `world-persistence.spec.ts` — 模板创建 → 编辑保存 → 刷新恢复；导出 JSON → 删除 → 导入恢复。
@@ -39,6 +46,17 @@ npx playwright test    # E2E（需先 npx playwright install chromium）
 5. `memory-management.spec.ts` — 记忆页展开单条记忆的完整属性。
 6. `storage-management.spec.ts` — 本地调用记录管理入口、gzip 导出与逐条删除、AI 思考强度设置持久化。
 7. `world-generation.spec.ts` — AI 快捷建世界位于独立工作区。
+8. `core-gameplay.spec.ts` — 配置战斗规则、接受限时任务、使用技能、战斗中刷新并逐项领取战利品。
+9. `runtime-agent.spec.ts` — 旧配置迁入 Agent、多轮工具查询与剧情和用量持久化。
+
+## 阶段 13 覆盖要点（2026-10-27）
+
+- 实测：`npm run test` **84 个测试文件 / 679 个用例通过**；`npm run build`（含严格类型检查）通过；Playwright 使用系统 Chromium **13/13 通过（8 spec）**。
+- 性能用例：5000 回合合成历史检索 P95 为 0.10ms；30 次真实运行时提交 P95 为 2.55ms。IndexedDB 使用 `fake-indexeddb`，不代表真实浏览器磁盘性能。
+- 任务期限：接受回合、最后一次行动的 AI 后续结果、重复任务、旧记录回补，以及快照、分支和导入后的期限。
+- 主动技能：已学技能、目标、公式费用、资源不足、命中、冷却、临时效果与旧冷却字段兼容。
+- 战斗与战利品：三种顺序、多 AP、防御、投降、致死/击倒、重复指令、写失败回滚、刷新和分支恢复、三种拾取模式。
+- 事件引用：状态中的任务、物品与状态效果引用真实提交事件；导入快照和分支后的引用与新时间线一致，失败的 AI 提议不会留下部分状态。
 
 ## 本轮验证（2026-10-26）
 

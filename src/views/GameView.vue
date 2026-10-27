@@ -27,6 +27,7 @@ import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import { useToast } from "@/app/composables/useToast";
 import PluginPanelHost from "@/components/plugin/PluginPanelHost.vue";
 import TokenUsagePanel from "@/components/game/TokenUsagePanel.vue";
+import LootPanel from "@/components/game/LootPanel.vue";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
 import RecommendedActions from "@/components/guidance/RecommendedActions.vue";
@@ -436,6 +437,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       <!-- 右栏：行动 -->
       <aside class="col col-right panel" :class="{ 'tut-hl': hlActionPanel }">
         <h2><Swords :size="16" /> 行动</h2>
+        <LootPanel v-if="game.pendingLoot.length" />
         <div class="action-tabs" role="tablist" aria-label="行动分类">
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'act'" @click="actionTab = 'act'">行动</button>
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'people'" @click="actionTab = 'people'">人物</button>

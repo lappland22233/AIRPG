@@ -83,6 +83,7 @@ export function buildNeonAbyssWorld(): WorldDefinition {
       endingConditions: [],
     },
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
+    initialSkills: [{ skillId: skillShot, level: 1 }, { skillId: skillPatch, level: 1 }],
     skills: [
       {
         id: skillHack,
@@ -95,6 +96,8 @@ export function buildNeonAbyssWorld(): WorldDefinition {
       },
       {
         id: skillShot,
+        target: "enemy",
+        cooldownTurns: 1,
         name: "精准射击",
         description: "一发入魂的远程攻击。",
         type: "active",
@@ -104,6 +107,8 @@ export function buildNeonAbyssWorld(): WorldDefinition {
       },
       {
         id: skillPatch,
+        target: "ally",
+        cooldownTurns: 2,
         name: "紧急修复",
         description: "战场纳米修复，稳定伤势。",
         type: "active",

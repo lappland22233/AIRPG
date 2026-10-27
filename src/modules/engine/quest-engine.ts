@@ -428,30 +428,7 @@ function compare(a: number, op: ">=" | "<=" | ">" | "<" | "==", b: number): bool
   }
 }
 
-/** 超时检查（时间推进后调用） */
-export function checkQuestTimeouts(state: GameState): ProposedEvent[] {
-  const events: ProposedEvent[] = [];
-  for (const quest of state.quests.values()) {
-    if (quest.status !== "active") continue;
-    const def = questDefinitionOf(state, quest);
-    if (!def?.timeoutTurns) continue;
-    // 以回合数近似超时（世界时间为连续值，此处用 turnCount 差值）
-    const startedTurn = quest.history.find((h) => h.to === "active");
-    void startedTurn;
-    if (state.turnCount > 0 && def.timeoutTurns > 0 && state.turnCount % def.timeoutTurns === 0) {
-      // 仅在恰好到达超时回合时触发一次（由 history 记录保证不重复）
-      const alreadyFailed = quest.history.some((h) => h.to === "failed");
-      if (!alreadyFailed) {
-        events.push({
-          type: "QUEST_FAILED",
-          payload: { questId: quest.id, reason: "超过时限" },
-          reason: "任务超时",
-          importance: "S",
-        });
-      }
-    }
-  }
-  return events;
-}
+/** 兼容既有调用名；仅能在下一次玩家探索行动前调用。 */
+export { buildExpiredQuestEvents as checkQuestTimeouts } from "./quest-deadline";
 
 export type { ObjectiveDefinition };

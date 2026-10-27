@@ -7,12 +7,19 @@
  * 界面直接显示「未配置 AI」）。这里统一口径，并顺带检查密钥是否可用，给出可执行提示。
  */
 
-import type { AiConfig, AiTask } from "@/types/ai";
+import type { AiConfig, AiTask, AiTextTask } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
 
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
 export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcAgency", "summary", "embedding", "worldGen", "trade", "world-validation"] as const;
+export const AI_TEXT_TASKS: readonly AiTextTask[] = AI_TASKS.filter((task): task is AiTextTask => task !== "embedding");
+const LEGACY_WORLD_GENERATION_MIN_TOKENS = 4000;
+const FALLBACK_OUTPUT_TOKENS = 2000;
+
+export function isValidOutputTokenLimit(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
 
 /** All legacy generation modes migrate to the bounded runtime Agent pipeline. */
 export function normalizeAiConfig(config: AiConfig): AiConfig {
@@ -26,16 +33,34 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
     const value = config.taskModels?.[task];
     return typeof value === "string" && value.trim() ? [[task, value.trim().slice(0, 120)]] : [];
   })) as AiConfig["taskModels"];
+  const taskMaxOutputTokens = Object.fromEntries(AI_TEXT_TASKS.flatMap((task) => {
+    const value = config.taskMaxOutputTokens?.[task];
+    return isValidOutputTokenLimit(value) ? [[task, value]] : [];
+  })) as AiConfig["taskMaxOutputTokens"];
   return {
     ...config,
     narrativeMode: "agent",
     reasoningEffort: REASONING_EFFORTS.has(config.reasoningEffort ?? "") ? config.reasoningEffort : undefined,
     taskReasoningEffort,
     taskModels,
+    taskMaxOutputTokens,
     memoryAutoManagement: config.memoryAutoManagement === true,
     aiEmbeddings: config.aiEmbeddings === true,
     aiSummaries: config.aiSummaries === true,
   };
+}
+
+/** 任务覆盖独立于通用上限；旧世界生成配置未覆盖时保留原有的 4000 下限。 */
+export function maxOutputTokensForTask(config: AiConfig, task: AiTextTask): number {
+  const override = config.taskMaxOutputTokens?.[task];
+  if (isValidOutputTokenLimit(override)) return override;
+  const general = isValidOutputTokenLimit(config.maxOutputTokens) ? config.maxOutputTokens : FALLBACK_OUTPUT_TOKENS;
+  return task === "worldGen" ? Math.max(general, LEGACY_WORLD_GENERATION_MIN_TOKENS) : general;
+}
+
+/** 综合生成一次处理旁白和对白，使用两项有效上限中的较大值。 */
+export function maxOutputTokensForCombined(config: AiConfig): number {
+  return Math.max(maxOutputTokensForTask(config, "narration"), maxOutputTokensForTask(config, "dialogue"));
 }
 
 export function reasoningEffortForTask(config: AiConfig, task?: AiTask): AiConfig["reasoningEffort"] {

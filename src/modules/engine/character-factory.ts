@@ -7,6 +7,18 @@ import type { CharacterState, WorldDefinition } from "@/types";
 import { computeDerivedStats, computeFinalAttributes } from "./attribute-calculator";
 import { grantInitialItems } from "./inventory-engine";
 
+function initialPlayerSkills(world: WorldDefinition): CharacterState["skills"] {
+  const seen = new Set<string>();
+  return (world.initialSkills ?? []).map((entry) => {
+    const definition = world.skills.find((skill) => skill.id === entry.skillId);
+    if (seen.has(entry.skillId) || !definition || !Number.isInteger(entry.level) || entry.level < 1 || entry.level > definition.maxLevel) {
+      throw new Error("作者初始技能配置非法或重复");
+    }
+    seen.add(entry.skillId);
+    return { skillId: entry.skillId, level: entry.level };
+  });
+}
+
 export interface PlayerOptions {
   name: string;
   classId?: string;
@@ -52,7 +64,8 @@ export function createPlayerCharacter(world: WorldDefinition, options: PlayerOpt
     maxMp: derived.maxMp,
     stamina: derived.maxStamina,
     maxStamina: derived.maxStamina,
-    skills: [],
+    skills: initialPlayerSkills(world),
+    actionCount: 0,
     equipment: {},
     inventory: [],
     statusEffects: [],
@@ -124,6 +137,7 @@ export function createNpcCharacter(world: WorldDefinition, timelineId: string, o
     stamina: derived.maxStamina,
     maxStamina: derived.maxStamina,
     skills: [],
+    actionCount: 0,
     equipment: {},
     inventory: [],
     statusEffects: [],

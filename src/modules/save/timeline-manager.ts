@@ -24,6 +24,7 @@ import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { countPlayerTurns } from "@/modules/engine/turn-count";
+import { remapEventReferences } from "./event-reference-remap";
 
 const STATE_STORES: StoreName[] = ["characters", "quests", "items", "locations", "gameStates"];
 
@@ -145,12 +146,8 @@ export async function createBranch(
   const sourceEvents = (await eventsRepository.byTimeline(sourceTimelineId)).sort((a, b) => a.seq - b.seq);
   const kept = sourceEvents.filter((e) => e.seq <= fromSeq);
 
-  const eventIdMap = new Map<string, string>();
-  const copiedEvents: GameEvent[] = kept.map((e) => {
-    const newId = uuid();
-    eventIdMap.set(e.id, newId);
-    return { ...deepClone(e), id: newId, timelineId: newTimelineId };
-  });
+  const eventIdMap = new Map<string, string>(kept.map((event) => [event.id, uuid()]));
+  const copiedEvents: GameEvent[] = kept.map((event) => remapEventReferences(event, worldId, newTimelineId, eventIdMap));
 
   const timeline: TimelineMeta = {
     id: newTimelineId,

@@ -202,7 +202,7 @@ export async function validateCurrentTurnWithAgent(input: {
       messages: [await runtimePrefix(state, "world-validation"), { role: "system", content: WORLD_VALIDATION_SKILLS.map(s => `${s.name}：${s.instructions}`).join("\n") }, { role: "user", content: JSON.stringify({
         currentTurnOnly: true, authorityStage: "引擎预演后的隔离草稿，尚未提交。已通过的后果可作为本轮呈现依据，待确认与被拒绝的后果不可以。不要再次执行 proposedEvents。", action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters },
         authority: supplied, generatedTurn: response, proposalOrigins: input.proposalOrigins,
-      }) }], tools, validateFinal: content => parseFindings(content, authority, response.proposedEvents.length), promptVersion: WORLD_VALIDATION_PROMPT_VERSION, maxTokens: Math.min(1800, config.maxOutputTokens),
+      }) }], tools, validateFinal: content => parseFindings(content, authority, response.proposedEvents.length), promptVersion: WORLD_VALIDATION_PROMPT_VERSION,
     });
     const findings = parseFindings(result.content, authority, response.proposedEvents.length).map(finding => {
       const path = finding.evidence.split(" = ")[0];

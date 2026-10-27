@@ -7,6 +7,8 @@ export interface CombatantState {
   side: "party" | "enemy";
   hp: number;
   actionPoints: number;
+  /** 防御持续到该角色下一次回合开始。 */
+  guarding?: boolean;
 }
 
 export interface CombatState {
@@ -17,7 +19,9 @@ export interface CombatState {
   turnOrder: string[];
   currentIndex: number;
   round: number;
-  status: "active" | "won" | "lost" | "fled" | "ended";
+  status: "active" | "won" | "lost" | "fled" | "surrendered" | "ended";
+  /** 已接受的指令序号，供多行动点回合的幂等与恢复使用。旧会话缺省为 0。 */
+  commandSequence: number;
   seed: number;
   startedAt: number;
 }

@@ -4,6 +4,7 @@ import { useRoute } from "vue-router";
 import { Backpack, Coins, Hand } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
+import LootPanel from "@/components/game/LootPanel.vue";
 
 const route = useRoute();
 const game = useGameStore();
@@ -46,6 +47,8 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
         <span v-for="c in currencies" :key="c.id"><Coins :size="14" /> {{ c.name }} {{ c.amount }}</span>
         <span v-if="currencies.length === 0" class="hint">无货币</span>
       </section>
+
+      <section v-if="game.pendingLoot.length" class="panel"><LootPanel /></section>
 
       <section class="panel">
         <h2>物品</h2>

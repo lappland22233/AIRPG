@@ -24,6 +24,7 @@ import type {
   TutorialCompletion,
   WorldDefinition,
 } from "@/types";
+import { formatQuestDeadline } from "./quest-deadline";
 
 /** 目标推导输入：只含推导所需的只读数据（与 store 的对应 getter 一一对应），便于单测直构内存对象 */
 export interface GoalGuidanceInput {
@@ -43,6 +44,8 @@ export interface GoalGuidanceInput {
   characters: CharacterState[];
   /** 地点运行时表（同 store 的 `locations` getter，供 UI 组装同一份输入快照） */
   locations: LocationRuntime[];
+  /** 当前计数玩家回合；旧调用方未提供时不显示时限。 */
+  turnCount?: number;
 }
 
 /** 任务类型排序权重：主线 > 周任务 > 支线 > 隐藏（数值小排前） */
@@ -198,6 +201,7 @@ export function deriveCurrentGoal(input: GoalGuidanceInput): GuidanceGoal {
         targetCharacterId: null,
         progress: 1,
         actionableHere: false,
+        deadlineLabel: input.turnCount === undefined ? undefined : formatQuestDeadline(quest, def, input.turnCount),
       };
     }
 
@@ -228,6 +232,7 @@ export function deriveCurrentGoal(input: GoalGuidanceInput): GuidanceGoal {
       targetCharacterId,
       progress,
       actionableHere,
+      deadlineLabel: input.turnCount === undefined ? undefined : formatQuestDeadline(quest, def, input.turnCount),
     };
   }
 

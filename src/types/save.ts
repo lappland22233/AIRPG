@@ -11,6 +11,8 @@ import type { EventPermissionTier } from "./ai";
 import type { MemoryRecord, SummaryRecord } from "./memory";
 import type { ContextCorrectionIssue } from "./memory";
 import type { QuestState } from "./quests";
+import type { LootDrop } from "./loot";
+import type { CombatState } from "./combat-session";
 import type { ItemDefinition, LocationConnection, LocationDefinition, WorldDefinition } from "./world";
 
 export interface TimelineMeta {
@@ -45,6 +47,11 @@ export interface SerializedGameState {
   addedItems?: ItemDefinition[];
   /** 队伍成员（角色 id；缺省 = 空队伍，旧存档兼容） */
   party?: string[];
+  /** 未领取战利品随时间线持久化；旧存档缺省为空。 */
+  pendingLoot?: LootDrop[];
+  /** 战斗检查点；旧快照可从事件流恢复。 */
+  combatSession?: CombatState;
+  combatRandomState?: number;
   worldTime: number;
   turnCount: number;
   lastEventSeq: number;

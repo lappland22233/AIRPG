@@ -4,6 +4,8 @@
  */
 
 import type { EventPermissionTier, GameEvent, Importance, JsonSchema } from "@/types";
+import { SKILL_EVENT_TYPES, SKILL_STATUS_EVENT_TYPES } from "./skill-events";
+import { LOOT_EVENT_TYPES } from "./loot-events";
 
 export interface EventTypeDefinition {
   type: string;
@@ -30,6 +32,9 @@ const idStr: JsonSchema = { type: "string", description: "实体 ID" };
 const idArray: JsonSchema = { type: "array", items: { type: "string" } };
 
 export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
+  ...SKILL_EVENT_TYPES,
+  ...SKILL_STATUS_EVENT_TYPES,
+  ...LOOT_EVENT_TYPES,
   {
     type: "PLAYER_INTENT_DECLARED",
     description: "玩家声明尝试的行动；仅记录意图，不代表行动成功，不可由 AI 代写",
@@ -89,7 +94,8 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
     type: "DAMAGE_APPLIED",
     description: "受到伤害",
-    payloadSchema: object({ targetId: idStr, amount: num, damageType: str, crit: { type: "boolean" }, hpAfter: num }, ["targetId", "amount"]),
+    payloadSchema: object({ targetId: idStr, amount: num, damageType: str, crit: { type: "boolean" }, hpAfter: num,
+      defeatMode: { type: "string", enum: ["death", "incapacitated"] } }, ["targetId", "amount"]),
     importance: "B",
     defaultTier: "auto",
   },
@@ -116,23 +122,21 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     irreversible: true,
   },
   {
-    type: "STATUS_EFFECT_ADDED",
-    description: "获得状态效果",
-    payloadSchema: object({ characterId: idStr, effectId: str, remainingTurns: num }, ["characterId", "effectId"]),
-    importance: "B",
-    defaultTier: "auto",
+    type: "CHARACTER_INCAPACITATED",
+    description: "角色被击倒，保持存活",
+    payloadSchema: object({ characterId: idStr, cause: str, locationId: idStr }, ["characterId", "cause"]),
+    importance: "A", defaultTier: "restricted",
   },
   {
-    type: "STATUS_EFFECT_REMOVED",
-    description: "状态效果结束",
-    payloadSchema: object({ characterId: idStr, effectId: str }, ["characterId", "effectId"]),
-    importance: "B",
-    defaultTier: "auto",
+    type: "CHARACTER_RECOVERED",
+    description: "战斗结束后被击倒角色恢复少量生命并可行动",
+    payloadSchema: object({ characterId: idStr, hp: { type: "integer", minimum: 1 } }, ["characterId", "hp"]),
+    importance: "B", defaultTier: "restricted",
   },
   {
     type: "QUEST_ACCEPTED",
     description: "接受任务",
-    payloadSchema: object({ questId: idStr }, ["questId"]),
+    payloadSchema: object({ questId: idStr, acceptedAtTurn: { type: "integer", minimum: 0 }, expiresAtTurn: { type: "integer", minimum: 0 }, restarted: bool }, ["questId"]),
     importance: "A",
     defaultTier: "conditional",
   },
@@ -246,7 +250,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
       ["round", "actorId", "action"],
     ),
     importance: "C",
-    defaultTier: "auto",
+    defaultTier: "restricted",
   },
   {
     type: "COMPANION_RECRUITED",

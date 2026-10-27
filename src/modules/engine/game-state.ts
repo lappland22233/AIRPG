@@ -31,6 +31,10 @@ import { clamp } from "./attribute-calculator";
 import { getPluginEventReducer } from "./plugin-reducer-registry";
 import { objectivesOf } from "./quest-engine";
 import { clampFavorability } from "@/modules/relations/favorability";
+import type { LootDrop } from "@/types/loot";
+import type { CombatState } from "@/types/combat-session";
+import { applySkillEvent } from "./skill-events";
+import { applyLootEvent, isLootDrop } from "./loot-events";
 
 export interface GameState {
   worldId: WorldId;
@@ -56,6 +60,9 @@ export interface GameState {
    * 加入与离队一律经 `COMPANION_RECRUITED` / `COMPANION_DISMISSED` 事件归约写入。
    */
   party: string[];
+  pendingLoot: Map<string, LootDrop>;
+  combatSession?: CombatState;
+  combatRandomState?: number;
   factionRelations: Record<string, number>;
   promises: PromiseRecord[];
   worldTime: number;
@@ -95,6 +102,7 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     dynamicConnections: [],
     dynamicItems: [],
     party: [],
+    pendingLoot: new Map(),
     factionRelations,
     promises: [],
     worldTime: world.ruleset.time.startWorldTime,
@@ -116,6 +124,9 @@ export function serializeState(state: GameState): SerializedGameState {
     addedConnections: state.dynamicConnections.map((c) => deepClone(c)),
     addedItems: state.dynamicItems.map((i) => deepClone(i)),
     party: [...state.party],
+    pendingLoot: [...state.pendingLoot.values()].map((drop) => deepClone(drop)),
+    combatSession: state.combatSession ? deepClone(state.combatSession) : undefined,
+    combatRandomState: state.combatRandomState,
     worldTime: state.worldTime,
     turnCount: state.turnCount,
     lastEventSeq: state.lastEventSeq,
@@ -130,9 +141,9 @@ export function serializeState(state: GameState): SerializedGameState {
 /** 反序列化 */
 export function deserializeState(serialized: SerializedGameState, world: WorldDefinition, timelineId: TimelineId): GameState {
   const state = createEmptyState(world, timelineId);
-  for (const c of serialized.characters) state.characters.set(c.id, c);
-  for (const q of serialized.quests) state.quests.set(q.id, q);
-  for (const i of serialized.items) state.itemInstances.set(i.id, i);
+  for (const c of serialized.characters) state.characters.set(c.id, deepClone(c));
+  for (const q of serialized.quests) state.quests.set(q.id, deepClone(q));
+  for (const i of serialized.items) state.itemInstances.set(i.id, deepClone(i));
   // 动态新增地点：叠加回世界（去重：世界文档若已含同 id 则只补叠加层，避免重复地点）
   const addedLocations = serialized.addedLocations ?? [];
   const addedConnections = serialized.addedConnections ?? [];
@@ -172,6 +183,14 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
     state.dynamicItems = addedItems;
   }
   state.party = [...(serialized.party ?? [])];
+  for (const drop of serialized.pendingLoot ?? []) {
+    if (!isLootDrop(drop) || state.pendingLoot.has(drop.id)) throw new Error("存档中的待领取战利品格式非法或标识重复");
+    state.pendingLoot.set(drop.id, deepClone(drop));
+  }
+  if (serialized.combatSession) {
+    state.combatSession = { ...deepClone(serialized.combatSession), worldId: world.id, timelineId };
+    state.combatRandomState = serialized.combatRandomState;
+  }
   state.factionRelations = { ...serialized.factionRelations };
   state.promises = serialized.promises.map((p) => ({ ...p }));
   state.worldTime = serialized.worldTime;
@@ -226,6 +245,9 @@ export function cloneGameState(state: GameState): GameState {
     dynamicConnections: deepClone(state.dynamicConnections),
     dynamicItems: deepClone(state.dynamicItems),
     party: [...state.party],
+    pendingLoot: new Map([...state.pendingLoot].map(([id, drop]) => [id, deepClone(drop)])),
+    combatSession: state.combatSession ? deepClone(state.combatSession) : undefined,
+    combatRandomState: state.combatRandomState,
     factionRelations: { ...state.factionRelations },
     promises: deepClone(state.promises),
     worldTime: state.worldTime,
@@ -248,6 +270,7 @@ function recalc(state: GameState, character: CharacterState): void {
  * 每个事件类型一个分支；未登记类型抛错（防止脏数据进入状态）。
  */
 export function applyEvent(state: GameState, event: GameEvent): void {
+  if (applySkillEvent(state, event) || applyLootEvent(state, event)) return;
   const p = event.payload;
   switch (event.type) {
     case "NPC_ADDED": {
@@ -511,15 +534,21 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const amount = Math.max(0, Math.floor(Number(p.amount)));
       c.hp = clamp(c.hp - amount, 0, c.maxHp);
       if (c.hp <= 0 && c.alive) {
-        c.alive = false;
-        c.actionState = "dead";
-        c.deathInfo = { cause: String(p.damageType ?? "伤害"), occurredAt: state.worldTime, eventId: event.id };
+        if (p.defeatMode === "incapacitated") {
+          c.actionState = "incapacitated";
+        } else {
+          // 历史事件无 defeatMode，继续保留当时的死亡事实。
+          c.alive = false;
+          c.actionState = "dead";
+          c.deathInfo = { cause: String(p.damageType ?? "伤害"), occurredAt: state.worldTime, eventId: event.id };
+        }
       }
       break;
     }
     case "CHARACTER_HEALED": {
       const c = requireCharacter(state, String(p.targetId));
       c.hp = clamp(c.hp + Math.max(0, Math.floor(Number(p.amount))), 0, c.maxHp);
+      if (c.alive && c.hp > 0 && c.actionState === "incapacitated") c.actionState = "idle";
       break;
     }
     case "RESOURCE_RESTORED": {
@@ -536,6 +565,22 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       c.actionState = "dead";
       c.hp = 0;
       c.deathInfo = { cause: String(p.cause), occurredAt: state.worldTime, eventId: event.id };
+      break;
+    }
+    case "CHARACTER_INCAPACITATED": {
+      const c = requireCharacter(state, String(p.characterId));
+      if (c.alive) {
+        c.hp = 0;
+        c.actionState = "incapacitated";
+      }
+      break;
+    }
+    case "CHARACTER_RECOVERED": {
+      const c = requireCharacter(state, String(p.characterId));
+      if (c.alive && c.actionState === "incapacitated") {
+        c.hp = Math.min(c.maxHp, Math.max(1, Math.floor(Number(p.hp ?? 1))));
+        c.actionState = "idle";
+      }
       break;
     }
     case "STATUS_EFFECT_ADDED": {
@@ -639,7 +684,19 @@ export function applyEvent(state: GameState, event: GameEvent): void {
         }
         // from 取真实前态（重复任务可从 completed 重新激活，不能一律写成 available）
         const from = quest.status;
+        if (from === "completed" && p.restarted === true) {
+          quest.stage = 0;
+          quest.objectives = quest.objectives.map((objective) => ({ ...objective, current: 0, completed: false }));
+          quest.completedAt = undefined;
+          quest.rewardsClaimed = false;
+          quest.repeatCount += 1;
+        } else if (from === "completed" && (p.acceptedAtTurn !== undefined || p.restarted !== undefined)) {
+          // 新事件由宿主冻结是否允许重复；旧事件继续按旧语义重放。
+          throw new Error("applyEvents: 任务不可重复接受");
+        }
         quest.status = "active";
+        quest.acceptedAtTurn = typeof p.acceptedAtTurn === "number" ? p.acceptedAtTurn : undefined;
+        quest.expiresAtTurn = typeof p.expiresAtTurn === "number" ? p.expiresAtTurn : undefined;
         quest.updatedAt = state.worldTime;
         quest.history.push({ from, to: "active", at: state.worldTime, eventId: event.id });
       }
@@ -824,7 +881,7 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       break;
     case "CHARACTER_SPAWNED": {
       // 角色进入世界：载荷携带完整角色状态快照（创建时机只有一次）
-      const spawned = p.character as unknown as CharacterState;
+      const spawned = deepClone(p.character) as unknown as CharacterState;
       if (spawned?.id) {
         spawned.timelineId = state.timelineId;
         state.characters.set(spawned.id, spawned);
@@ -832,11 +889,19 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       break;
     }
     case "COMBAT_STARTED":
-    case "COMBAT_ENDED":
     case "COMBAT_ACTION_TAKEN":
-    case "COMBAT_SESSION_UPDATED":
       // 战斗生命周期与行动记录（战斗会话状态由 runtime 维护，权威事实以事件为准）
       break;
+    case "COMBAT_SESSION_UPDATED": {
+      const session = p.session as CombatState | undefined;
+      if (session) state.combatSession = { ...deepClone(session), worldId: state.worldId, timelineId: state.timelineId };
+      state.combatRandomState = Number(p.randomState);
+      break;
+    }
+    case "COMBAT_ENDED": {
+      if (state.combatSession && state.combatSession.id === p.combatId) state.combatSession.status = p.outcome as CombatState["status"];
+      break;
+    }
     case "CHARACTER_REVIVED": {
       // 复活：仅规则允许时产生（事件为 restricted 级）
       const c = requireCharacter(state, String(p.characterId));

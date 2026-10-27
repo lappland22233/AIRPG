@@ -5,7 +5,7 @@ import { requestLogsRepository } from "@/db/repositories/request-logs-repository
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
 import { managedChat } from "@/modules/ai/request-manager";
 import { cacheParamsFor } from "@/modules/ai/cache-manager";
-import { modelNameForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { extractJsonPayload } from "@/modules/ai/output-schema";
 import { toAiError } from "@/modules/ai/error-classifier";
@@ -134,7 +134,7 @@ export async function manageMemoriesWithAi(options: {
         temperature: 0.2,
         topP: options.config.topP,
         reasoningEffort: reasoningEffortForTask(options.config, "memory"),
-        maxTokens: Math.min(Math.max(options.config.maxOutputTokens, 1000), 6000),
+        maxTokens: maxOutputTokensForTask(options.config, "memory"),
         jsonMode: true,
         stream: false,
         extraParams: options.config.extraParams,

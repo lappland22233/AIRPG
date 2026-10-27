@@ -13,6 +13,7 @@ import type { QuestDefinition, RuleCondition, WorldDefinition } from "@/types";
 import type { GameState } from "./game-state";
 import { hasCustomCondition, registerCustomCondition } from "./quest-engine";
 import { findPlayer } from "./state-utils";
+import { QUEST_TIMEOUT_REASON } from "./quest-deadline";
 
 type ConditionSlot = "successConditions" | "failureConditions";
 type Evaluator = (params: Record<string, unknown>, state: GameState) => boolean;
@@ -31,14 +32,17 @@ function questStateOf(state: GameState, def: QuestDefinition) {
 }
 
 /**
- * 失败条件：线索断绝 = 任务超过时限。
- * （引擎的定时超时另有一条近似判定，此处让世界声明的失败条件本身也可成立。）
+ * 时限只能由下一次探索行动前的运行时边界结算。
+ * 不凭当前计数提前失败，否则最后一次行动的 AI 后续结果来不及完成任务。
  */
 function questTimedOutEvaluator(conditionId: string): Evaluator {
   return (_params, state) => {
     const def = declaringQuest(state, conditionId, "failureConditions");
-    if (!def?.timeoutTurns) return false;
-    return state.turnCount >= def.timeoutTurns;
+    if (!def) return false;
+    const quest = questStateOf(state, def);
+    return quest?.status === "failed" && quest.history.some(
+      (entry) => entry.to === "failed" && entry.note === QUEST_TIMEOUT_REASON,
+    );
   };
 }
 

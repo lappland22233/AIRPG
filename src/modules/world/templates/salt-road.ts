@@ -71,9 +71,10 @@ export function buildSaltRoadWorld(): WorldDefinition {
     },
     ruleset: createDefaultRuleset(),
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
+    initialSkills: [{ skillId: skillShot, level: 1 }, { skillId: skillPatch, level: 1 }],
     skills: [
-      { id: skillShot, name: "短点射", description: "用少量弹药控制近距离威胁。", type: "active", maxLevel: 10, cost: { resource: "stamina", amount: 2 }, damageMultiplier: "1.4" },
-      { id: skillPatch, name: "现场包扎", description: "用干净布料和药膏处理伤势。", type: "active", maxLevel: 5, cost: { resource: "mp", amount: 3 }, effects: [{ kind: "heal", amount: "10 + 2 * level" }] },
+      { id: skillShot, name: "短点射", description: "用少量弹药控制近距离威胁。", type: "active", target: "enemy", cooldownTurns: 1, maxLevel: 10, cost: { resource: "stamina", amount: 2 }, damageMultiplier: "1.4" },
+      { id: skillPatch, name: "现场包扎", description: "用干净布料和药膏处理伤势。", type: "active", target: "ally", cooldownTurns: 2, maxLevel: 5, cost: { resource: "mp", amount: 3 }, effects: [{ kind: "heal", amount: "10 + 2 * level" }] },
     ],
     classes: [
       { id: clsScout, name: "公路斥候", description: "熟悉风向、轮胎痕迹和临时绕行路线。", primaryAttributes: ["perception", "agility"], growthCurve: { perception: 1.2, agility: 1.1 } },

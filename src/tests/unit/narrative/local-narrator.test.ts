@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { narrateLocally, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
 import { createEmptyState } from "@/modules/engine/game-state";
 import { createPlayerCharacter } from "@/modules/engine/character-factory";
+import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { testWorld } from "@/tests/helpers/engine-test-utils";
 import type { GameEvent } from "@/types";
 
@@ -58,5 +59,18 @@ describe("本地叙事生成器", () => {
     expect(entry.seq).toBe(5);
     expect(entry.eventIds).toEqual(["e5"]);
     expect(entry.narration).toContain("10");
+  });
+
+  it("待领取战利品从对手移出时不叙述为玩家花钱", () => {
+    const { world, state } = makeState();
+    const npc = createNpcCharacter(world, state.timelineId, { name: "对手", locationId: world.locations[0].id });
+    state.characters.set(npc.id, npc);
+    const narration = narrateLocally([
+      event("GOLD_CHANGED", { currencyId: world.currencies[0].id, delta: -5 }, 1, npc.id),
+      event("LOOT_DROPPED", {}, 2, npc.id),
+    ], state).narration;
+    expect(narration).toContain("对手失去了 5");
+    expect(narration).toContain("等待领取");
+    expect(narration).not.toContain("你花费");
   });
 });

@@ -3,6 +3,7 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { User, Heart, Sparkles, Zap, Shield, Activity } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import SkillPanel from "@/components/game/SkillPanel.vue";
 
 const route = useRoute();
 const game = useGameStore();
@@ -75,6 +76,8 @@ const equipment = computed(() =>
           <li v-if="game.player.statusEffects.length === 0" class="hint">无</li>
         </ul>
       </section>
+
+      <section class="panel"><SkillPanel /></section>
     </template>
   </div>
 </template>

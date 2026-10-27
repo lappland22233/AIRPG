@@ -25,7 +25,7 @@ import type {
   WorldStory,
 } from "@/types";
 import { DEFAULT_ATTRIBUTES } from "@/modules/world/world-schema";
-import { modelNameForTask, requireAiConfigForWorld } from "./ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
@@ -88,8 +88,6 @@ const MAX_QUEST_GOLD = 300;
 export const DEFAULT_QUEST_COUNT = 3;
 export const MAX_QUEST_COUNT = 6;
 
-/** 生成请求的输出上限（比叙事宽松一些：一次要给多个条目） */
-const GENERATION_MAX_TOKENS = 4000;
 /** 创作任务用固定温度：偏低以保证结构稳定，上限 1 */
 const GENERATION_TEMPERATURE = 0.8;
 
@@ -463,7 +461,7 @@ async function callGenerationModel(
         temperature: Math.min(GENERATION_TEMPERATURE, config.temperature ?? GENERATION_TEMPERATURE),
         topP: config.topP,
         reasoningEffort: config.reasoningEffort,
-        maxTokens: config.maxOutputTokens && config.maxOutputTokens > 0 ? Math.max(config.maxOutputTokens, GENERATION_MAX_TOKENS) : GENERATION_MAX_TOKENS,
+        maxTokens: maxOutputTokensForTask(config, "worldGen"),
         jsonMode: true,
         stream: false,
         extraParams: config.extraParams,

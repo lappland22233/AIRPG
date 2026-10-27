@@ -4,8 +4,9 @@ import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } fr
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
-import { AI_TASKS } from "@/modules/ai/ai-config-resolver";
-import type { AiConfig, AiTask } from "@/types";
+import { AI_TASKS, AI_TEXT_TASKS } from "@/modules/ai/ai-config-resolver";
+import { DEFAULT_AGENT_LIMITS, MAX_AGENT_DURATION_MS } from "@/modules/ai/agent-limits";
+import type { AgentLimits, AiConfig, AiTask, AiTextTask } from "@/types";
 
 const store = useAiConfigStore();
 const game = useGameStore();
@@ -24,6 +25,13 @@ const taskLabels: Record<AiTask, string> = {
   narration: "旁白", dialogue: "对话", interaction: "交谈行动", memory: "记忆管理",
   npcAgency: "NPC 自主行动", summary: "记忆摘要", embedding: "向量嵌入", worldGen: "世界生成", trade: "交易协商", "world-validation": "世界校验",
 };
+const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
+  { key: "maxRequests", label: "每回合模型请求数" },
+  { key: "maxStepsPerAgent", label: "每个 Agent 请求数" },
+  { key: "maxToolCalls", label: "每回合工具调用数" },
+  { key: "maxDurationMs", label: "每回合耗时（毫秒）" },
+  { key: "maxTotalTokens", label: "每回合输入及输出 Token 预算" },
+];
 
 onMounted(() => {
   void store.loadConfigs();
@@ -73,6 +81,24 @@ function setTaskModel(task: AiTask, event: Event): void {
   if (value) next[task] = value.slice(0, 120);
   else delete next[task];
   editing.value.taskModels = next;
+}
+
+function setTaskMaxOutputTokens(task: AiTextTask, event: Event): void {
+  if (!editing.value) return;
+  const input = event.target as HTMLInputElement;
+  const next = { ...editing.value.taskMaxOutputTokens };
+  if (input.value === "" && !input.validity.badInput) delete next[task];
+  else next[task] = input.validity.badInput ? NaN : Number(input.value);
+  editing.value.taskMaxOutputTokens = next;
+}
+
+function setAgentLimit(key: keyof AgentLimits, event: Event): void {
+  if (!editing.value) return;
+  const input = event.target as HTMLInputElement;
+  const next = { ...editing.value.agentConfig };
+  if (input.value === "" && !input.validity.badInput) delete next[key];
+  else next[key] = input.validity.badInput ? NaN : Number(input.value);
+  editing.value.agentConfig = next;
 }
 
 async function save(): Promise<void> {
@@ -193,8 +219,8 @@ async function confirmDelete(): Promise<void> {
           <input id="cfg-timeout" v-model.number="editing.requestTimeoutMs" class="input" type="number" min="1000" step="1000" />
         </div>
         <div class="field">
-          <label class="label" for="cfg-maxout">最大输出 Token</label>
-          <input id="cfg-maxout" v-model.number="editing.maxOutputTokens" class="input" type="number" min="100" step="100" />
+          <label class="label" for="cfg-maxout">通用最大输出 Token</label>
+          <input id="cfg-maxout" v-model.number="editing.maxOutputTokens" class="input" type="number" min="1" step="1" />
         </div>
         <div class="field">
           <label class="label" for="cfg-temp">Temperature（{{ editing.temperature }}）</label>
@@ -225,6 +251,19 @@ async function confirmDelete(): Promise<void> {
           <p class="hint">对白、世界后果、NPC 决策与旁白按依赖分工，缺少信息时自主查询记忆与实例 ID，再继续请求。复杂回合受统一轮次、token 与耗时预算约束。</p>
         </div>
         <div class="field field-wide reasoning-settings">
+          <h3 class="field-wide">每回合共享 Agent 额度</h3>
+          <p class="hint field-wide">留空使用默认值，可按需调大或调小。各 Agent、工具调用及重试共享回合额度；Token 预算会按输入估算和输出上限预留。增大额度可能增加等待时间和费用。</p>
+          <div v-for="field in agentLimitFields" :key="field.key" class="field">
+            <label class="label" :for="`cfg-agent-${field.key}`">{{ field.label }}</label>
+            <input :id="`cfg-agent-${field.key}`" class="input" type="number" min="1" step="1" :max="field.key === 'maxDurationMs' ? MAX_AGENT_DURATION_MS : undefined" :value="editing.agentConfig?.[field.key] ?? ''" :placeholder="`默认 ${DEFAULT_AGENT_LIMITS[field.key]}`" @input="setAgentLimit(field.key, $event)" />
+          </div>
+          <h3 class="field-wide">各 Agent 输出额度</h3>
+          <p class="hint field-wide">各任务留空时跟随通用上限；世界生成留空时至少使用 4000。填写的额度可高于通用上限，是单次请求的输出上限，仍受服务商模型、上下文窗口及回合共享额度限制。旁白目标字数可在世界编辑器的「叙事 → 描述长度」中调整。</p>
+          <div v-for="task in AI_TEXT_TASKS" :key="`maxout-${task}`" class="field">
+            <label class="label" :for="`cfg-maxout-${task}`">{{ taskLabels[task] }}最大输出 Token</label>
+            <input :id="`cfg-maxout-${task}`" class="input" type="number" min="1" step="1" :value="editing.taskMaxOutputTokens?.[task] ?? ''" placeholder="跟随通用设置" @input="setTaskMaxOutputTokens(task, $event)" />
+          </div>
+          <h3 class="field-wide">各 Agent 模型与思考强度</h3>
           <div class="field">
             <label class="label" for="cfg-reasoning-default">通用思考强度</label>
             <select id="cfg-reasoning-default" class="select" :value="editing.reasoningEffort ?? ''" @change="setDefaultReasoningEffort">

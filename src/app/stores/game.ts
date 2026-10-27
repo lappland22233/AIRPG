@@ -46,6 +46,8 @@ import { useToast } from "@/app/composables/useToast";
 import { setActivePluginWorld } from "@/modules/plugin/plugin-storage";
 import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
 import type { AiProposalRecord } from "@/types/save";
+import type { LootDrop, ResolveLootInput } from "@/types/loot";
+import { previewSkill } from "@/modules/engine/skill-engine";
 
 export interface ActionResult {
   ok: boolean;
@@ -91,6 +93,8 @@ export const useGameStore = defineStore("game", () => {
   const combat = ref<CombatState | null>(null);
   /** 承诺（交易约定）：来自权威状态，任务页展示，可标记完成并领取约定报酬 */
   const promises = ref<PromiseRecord[]>([]);
+  /** 已产生但尚未领取的战利品，随权威状态保存。 */
+  const pendingLoot = ref<LootDrop[]>([]);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -161,6 +165,7 @@ export const useGameStore = defineStore("game", () => {
     partyIds.value = [...state.party];
     combat.value = runtime.getCombat() ? deepClone(runtime.getCombat()!) : null;
     promises.value = state.promises.map((p) => deepClone(p));
+    pendingLoot.value = [...state.pendingLoot.values()].map((drop) => deepClone(drop));
     revision.value += 1;
   }
 
@@ -186,9 +191,10 @@ export const useGameStore = defineStore("game", () => {
         side: participant?.side ?? "enemy",
         hp: character?.hp ?? 0,
         maxHp: character?.maxHp ?? 0,
-        dead: !character?.alive,
+        dead: !character?.alive || character.hp <= 0 || character.actionState === "incapacitated",
         current: session.turnOrder[session.currentIndex] === id,
         guarding: participant?.guarding === true,
+        actionPoints: participant?.actionPoints ?? 1,
       };
     });
   });
@@ -199,8 +205,38 @@ export const useGameStore = defineStore("game", () => {
     return session.participants
       .filter((p) => p.side === "enemy")
       .map((p) => characters.value.find((c) => c.id === p.characterId))
-      .filter((c): c is CharacterState => !!c && c.alive);
+      .filter((c): c is CharacterState => !!c && c.alive && c.hp > 0 && c.actionState !== "incapacitated");
   });
+
+  const currentLocationLoot = computed(() => pendingLoot.value.filter((drop) =>
+    drop.recipientId === player.value?.id && drop.locationId === player.value?.locationId,
+  ));
+
+  const playerSkills = computed(() => {
+    // runtime 本身不是响应式对象；revision 在每次权威快照更新后推进。
+    void revision.value;
+    if (!runtime || !player.value) return [];
+    return player.value.skills.flatMap((learned) => {
+      const definition = world.value?.skills.find((skill) => skill.id === learned.skillId);
+      if (!definition) return [];
+      return [{ definition, learned, ...previewSkill(runtime!.getState(), player.value!.id, learned.skillId, combat.value ?? undefined) }];
+    });
+  });
+
+  const learnableInitialSkills = computed(() => (world.value?.initialSkills ?? []).filter((entry) =>
+    !player.value?.skills.some((learned) => learned.skillId === entry.skillId),
+  ));
+
+  function skillTargets(target: "self" | "ally" | "enemy"): CharacterState[] {
+    if (!player.value) return [];
+    if (target === "self") return [player.value];
+    if (target === "enemy") return combatEnemies.value;
+    return characters.value.filter((character) =>
+      character.alive && character.hp > 0 && character.actionState !== "incapacitated"
+      && character.locationId === player.value!.locationId
+      && (character.id === player.value!.id || partyIds.value.includes(character.id)),
+    );
+  }
 
   /** 队伍成员（角色对象；按加入顺序） */
   const partyMembers = computed(() =>
@@ -480,14 +516,14 @@ export const useGameStore = defineStore("game", () => {
    * 引擎保证只有当前行动者能动手；UI 只在那时允许点击。
    */
   async function combatAct(
-    kind: "attack" | "defend" | "item" | "flee",
+    kind: "attack" | "defend" | "item" | "flee" | "skill" | "surrender",
     payload: { targetId?: string; skillId?: string; itemId?: string } = {},
   ): Promise<{ ok: boolean; error?: string; events?: string[] }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
     if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
     submitting.value = true;
     try {
-      const result = await runtime.combatAct({ actorId: player.value.id, kind, ...payload });
+      const result = await runtime.combatAct({ actorId: player.value.id, kind, ...payload, expectedSequence: combat.value?.commandSequence ?? 0 });
       applySnapshot();
       await generateNarration(result.events, result.events[0]?.turnId ?? "combat");
       return { ok: true, events: result.events.map((e) => e.type) };
@@ -495,6 +531,26 @@ export const useGameStore = defineStore("game", () => {
       const message = (e as Error).message;
       lastError.value = message;
       await correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
+      return { ok: false, error: message };
+    } finally {
+      submitting.value = false;
+    }
+  }
+
+  /** 领取和整理奖励只更新本地事实，不消耗回合或触发 AI 叙事。 */
+  async function resolveLoot(input: ResolveLootInput): Promise<ActionResult> {
+    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
+    if (submitting.value || generating.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    submitting.value = true;
+    lastError.value = null;
+    try {
+      const result = await runtime.resolveLoot(input);
+      applySnapshot();
+      useToast().show(input.kind === "claim" ? "战利品已领取" : "已放弃剩余战利品", "success");
+      return { ok: true, events: result.events.map((event) => event.type) };
+    } catch (error) {
+      const message = (error as Error).message;
+      lastError.value = message;
       return { ok: false, error: message };
     } finally {
       submitting.value = false;
@@ -740,10 +796,16 @@ export const useGameStore = defineStore("game", () => {
       runtime.onAfterCommit(async (events) => {
         const config = aiConfig;
         const gameState = runtime!.getState();
+        // 整理奖励和领取初始技能只做本地维护；可选向量化与 AI 维护也不能因此发起请求。
+        const localOnly = events.some((event) => ["SKILL_LEARNED", "LOOT_CLAIMED", "LOOT_DISCARDED"].includes(event.type));
         let committed: Awaited<ReturnType<typeof memoryService.onEventsCommitted>>;
         try {
           committed = await memoryService.onEventsCommitted(id, tl, events, runtime!.getStateReader());
         } catch (error) {
+          if (localOnly) {
+            console.warn("[worldloom] 本地记忆抽取失败：", (error as Error).message);
+            return;
+          }
           await handleRuntimeFailures({
             worldId: id,
             timelineId: tl,
@@ -755,6 +817,7 @@ export const useGameStore = defineStore("game", () => {
           });
           return;
         }
+        if (localOnly) return;
         if (config?.aiEmbeddings && committed.created.length > 0) {
           void memoryService.embedMemories(config, committed.created, events[0]?.turnId as TurnId | undefined)
             .catch((embeddingError) => console.warn("[worldloom] 新记忆向量生成失败：", (embeddingError as Error).message));
@@ -1158,15 +1221,20 @@ export const useGameStore = defineStore("game", () => {
     if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
     submitting.value = true;
     lastError.value = null;
-    lastAction.value = { type, parameters, targetIds };
+    const learningOnly = type === "learn_initial_skills";
     // 新玩家回合：turnId 单调递增（回合失效判定依赖字典序，见 nextTurnId）
     const turnId = nextTurnId();
     try {
       // P2-4 幂等键：同一 turnId + 同一行动内容 ⇒ 同一 actionId（网络/UI 重试不会产生第二个回合）
       const actionId = actionIdOf(turnId, type, parameters, targetIds);
       const result = await runtime.submit({ type, actorId: player.value.id, targetIds, parameters, turnId, actionId });
-      lastEvents = result.events;
       applySnapshot();
+      if (learningOnly) {
+        useToast().show("已获得作者配置的初始技能", "success");
+        return { ok: true, events: result.events.map((event) => event.type) };
+      }
+      lastAction.value = { type, parameters, targetIds };
+      lastEvents = result.events;
       // 教程自动推进：完整 GameEvent[] 是模块内私有的 lastEvents，只能在 store 内部挂钩；
       // 同一批事件可一次吞掉多步（含 objectiveCompleted 类步骤，quests 传最新快照）
       useTutorialStore().onCommitted(worldId.value!, lastEvents, quests.value, world.value?.intro?.tutorialSteps ?? []);
@@ -1177,10 +1245,12 @@ export const useGameStore = defineStore("game", () => {
       await generateNarration(result.events, result.events[0]?.turnId ?? turnId);
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
+      // 行动前的期限结算可能已成功，即使后续行动被拒绝也要显示最新任务状态。
+      applySnapshot();
       const message = e instanceof ActionRejectedError ? e.message : (e as Error).message;
       lastError.value = message;
       const errorType = toAiError(e, aiConfig ? resolveApiKey(aiConfig) || undefined : undefined).type;
-      if (errorType !== "aborted") {
+      if (!learningOnly && errorType !== "aborted") {
         await correctRuntimeFailures(turnId, [{ scope: "game", channel: "action-validation", summary: message }]);
       }
       return { ok: false, error: message };
@@ -1226,6 +1296,7 @@ export const useGameStore = defineStore("game", () => {
     entries.value = [];
     generationPreview.value = null;
     proposals.value = [];
+    pendingLoot.value = [];
     endingId.value = null;
     revision.value += 1;
   }
@@ -1264,6 +1335,12 @@ export const useGameStore = defineStore("game", () => {
     combatActor,
     combatOrder,
     combatEnemies,
+    pendingLoot,
+    currentLocationLoot,
+    resolveLoot,
+    playerSkills,
+    learnableInitialSkills,
+    skillTargets,
     startCombat: startCombatAction,
     combatAct,
     promises,

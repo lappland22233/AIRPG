@@ -119,6 +119,54 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
   if (currencyIds.size !== world.currencies.length) err("currencies", "货币 ID 重复");
   if (currencyIds.size === 0) warn("currencies", "没有定义货币");
 
+  // ---- 技能与初始技能（新增字段均为可选，兼容旧世界） ----
+  const skillIds = collectIds(world.skills);
+  if (skillIds.size !== world.skills.length) err("skills", "技能 ID 重复");
+  for (const skill of world.skills) {
+    const path = `skills.${skill.id}`;
+    if (!Number.isInteger(skill.maxLevel) || skill.maxLevel < 1) err(`${path}.maxLevel`, "技能等级上限必须为正整数");
+    if (skill.target !== undefined && !["self", "ally", "enemy"].includes(skill.target)) err(`${path}.target`, "技能目标只能为 self / ally / enemy");
+    if (skill.cooldownTurns !== undefined && (!Number.isInteger(skill.cooldownTurns) || skill.cooldownTurns < 0)) err(`${path}.cooldownTurns`, "冷却次数必须为非负整数");
+    if (skill.cost) {
+      if (!["mp", "stamina"].includes(skill.cost.resource)) err(`${path}.cost.resource`, "技能消耗资源只能为 mp / stamina");
+      const amount = skill.cost.amount;
+      if (typeof amount === "number") {
+        if (!Number.isFinite(amount) || amount < 0) err(`${path}.cost.amount`, "技能费用必须为非负有限数值");
+      } else if (typeof amount !== "string" || checkFormulaSyntax(amount)) err(`${path}.cost.amount`, "技能费用公式不合法");
+    }
+    if (skill.damageMultiplier !== undefined && (typeof skill.damageMultiplier !== "string" || checkFormulaSyntax(skill.damageMultiplier))) err(`${path}.damageMultiplier`, "技能伤害倍率公式不合法");
+    for (const [index, effect] of (skill.effects ?? []).entries()) {
+      if (effect.kind === "attributeBonus" && effect.temporary) {
+        if (!attrIds.has(effect.attribute)) err(`${path}.effects.${index}.attribute`, `效果属性不存在：${effect.attribute}`);
+        if (effect.durationTurns !== undefined && (!Number.isInteger(effect.durationTurns) || effect.durationTurns < 1)) err(`${path}.effects.${index}.durationTurns`, "临时属性效果持续次数必须为正整数");
+      }
+    }
+  }
+  if (world.initialSkills !== undefined) {
+    if (!Array.isArray(world.initialSkills)) err("initialSkills", "初始技能必须为数组");
+    else {
+      const learned = new Set<string>();
+      for (const [index, entry] of world.initialSkills.entries()) {
+        const path = `initialSkills.${index}`;
+        if (!entry || typeof entry !== "object") { err(path, "初始技能必须为对象"); continue; }
+        const skill = world.skills.find((candidate) => candidate.id === entry.skillId);
+        if (!skill) err(`${path}.skillId`, `初始技能不存在：${entry.skillId}`);
+        if (learned.has(entry.skillId)) err(`${path}.skillId`, "初始技能重复");
+        learned.add(entry.skillId);
+        if (!Number.isInteger(entry.level) || entry.level < 1 || (skill && entry.level > skill.maxLevel)) err(`${path}.level`, "初始技能等级须为技能等级上限内的正整数");
+      }
+    }
+  }
+
+  // ---- 战斗规则 ----
+  const combat = world.ruleset.combat;
+  if (!["speed", "initiative_roll", "alternating"].includes(combat.turnOrder)) err("ruleset.combat.turnOrder", "未知的战斗行动顺序");
+  if (!Number.isInteger(combat.actionPointsPerTurn) || combat.actionPointsPerTurn < 1 || combat.actionPointsPerTurn > 20) err("ruleset.combat.actionPointsPerTurn", "每回合行动点必须为 1~20 的整数");
+  if (!["auto", "manual", "prompt"].includes(combat.lootRules)) err("ruleset.combat.lootRules", "战利品模式只能为 auto / manual / prompt");
+  for (const key of ["allowRetreat", "allowSurrender", "deathEnabled"] as const) {
+    if (typeof combat[key] !== "boolean") err(`ruleset.combat.${key}`, "战斗开关必须为布尔值");
+  }
+
   // ---- 地点与连接 ----
   const locationIds = collectIds(world.locations);
   if (locationIds.size !== world.locations.length) err("locations", "地点 ID 重复");
@@ -145,6 +193,7 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
   const questIds = collectIds(world.quests);
   if (questIds.size !== world.quests.length) err("quests", "任务 ID 重复");
   for (const quest of world.quests) {
+    if (quest.timeoutTurns !== undefined && (!Number.isSafeInteger(quest.timeoutTurns) || quest.timeoutTurns < 1)) err(`quests.${quest.id}.timeoutTurns`, "任务时限必须为安全范围内的正整数");
     for (const pre of quest.prerequisites) {
       if (!questIds.has(pre)) err(`quests.${quest.id}`, `前置任务不存在：${pre}`);
     }

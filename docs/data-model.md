@@ -50,6 +50,7 @@ interface GameEvent {
   payload: Record<string, unknown>; // 受事件类型 Schema 约束
   occurredAt: number;        // 世界内时间戳（time-engine 的世界时钟）
   sourceActionId: ActionId;
+  countsAsPlayerTurn?: boolean; // 新事件明确标记探索回合；旧事件按行动来源推导
   rulesetVersion: number;
   causationIds?: EventId[];  // 因果关联
   importance: Importance;
@@ -104,15 +105,14 @@ AI 的 `proposedEvents` 经 `output-validator` 四级权限分级后按下列策
 
 | 权限级 | 策略 |
 | --- | --- |
-| `auto` | 落地前跑 light 复核（引用存在性），通过即落地 |
-| `conditional` | 落地前跑 full 复核（规则引擎复核），逐条剔除不通过者，其余落地 |
+| `auto` | 落地前执行完整规则复核，通过即落地 |
+| `conditional` | 落地前执行同一套完整规则复核，逐条剔除不通过者，其余落地 |
 | `confirm` | 写入 `aiProposals` 仓库，由玩家在 UI 上逐条确认后落地；下一玩家回合未确认者标 `stale` |
 | `restricted` | 直接拒绝（不可逆事件等） |
 
 落地机制：**独立的后续 `GameAction`（`source: "ai_proposal"`），与玩家回合同 `turnId`，但不推进 `turnCount`**
 （否则污染任务超时判定与周任务周期）。幂等键：自动批 `ai-prop-${turnId}`、确认单条 `ai-confirm-${proposalId}`。
-失败隔离硬约束：**已提交的玩家回合与叙事显示绝不回滚** —— schema/归约失败整批丢弃且不写事件日志，
-`deriveAll` 不收敛时提议路径整批拒绝。
+失败隔离硬约束：**已提交的玩家回合与叙事显示绝不回滚**。Schema 失败或派生不收敛时整批拒绝；归约失败逐条隔离，全部失败时不写入事件。
 
 ## 3. 世界定义（WorldDefinition）
 
@@ -132,6 +132,7 @@ interface WorldDefinition {
   ruleset: WorldRuleset;          // 规则集（含版本号）
   attributeDefinitions: AttributeDefinition[];
   skills: SkillDefinition[];
+  initialSkills?: Array<{ skillId: EntityId; level: number }>;
   classes: ClassDefinition[];
   races: RaceDefinition[];
   locations: LocationDefinition[];
@@ -252,11 +253,12 @@ interface RetrievalWeights {
 interface SkillDefinition {
   id: EntityId; name: string; description: string;
   type: "active" | "passive";
+  target?: "self" | "ally" | "enemy";
   maxLevel: number;
   cost?: { resource: "mp" | "stamina"; amount: number | string };
   cooldownTurns?: number;
   damageMultiplier?: string;      // 参与伤害公式
-  effects?: string[];             // 状态效果 ID
+  effects?: RuleEffect[];         // 伤害、治疗、资源、状态及临时属性效果
   requirements?: RuleCondition[];
 }
 interface ClassDefinition { id: EntityId; name: string; description: string; primaryAttributes: EntityId[]; growthCurve: Record<string, number> }
@@ -422,6 +424,7 @@ interface CharacterState {
   mp: number; maxMp: number;
   stamina: number; maxStamina: number;
   skills: CharacterSkill[];
+  actionCount?: number;                         // 本人已完成行动数，技能冷却使用
   equipment: Record<string, ItemInstanceId | null>; // 按 equipSlot
   inventory: InventorySlot[];
   statusEffects: StatusEffectInstance[];
@@ -437,10 +440,10 @@ interface CharacterState {
   updatedAt: number;
 }
 
-interface CharacterSkill { skillId: EntityId; level: number; cooldownUntilTurn?: number }
+interface CharacterSkill { skillId: EntityId; level: number; cooldownUntilTurn?: number; cooldownUntilAction?: number }
 interface InventorySlot { itemId: EntityId; instanceId?: ItemInstanceId; quantity: number; durability?: number }
 type ItemInstanceId = string;
-interface StatusEffectInstance { effectId: string; sourceEventId: EventId; remainingTurns?: number; magnitude?: number }
+interface StatusEffectInstance { effectId: string; sourceEventId: EventId; remainingTurns?: number; magnitude?: number; attributeBonuses?: Array<{ attribute: string; amount: number }>; skipNextActionTick?: boolean }
 interface RelationshipState {
   dimensions: { trust: number; hostility: number; respect: number; affection: number };
   favorability?: number;         // 好感度 -100..100，独立于 dimensions；缺省（旧存档）视为 0
@@ -483,6 +486,8 @@ interface QuestState {
   relatedLocations: EntityId[];
   repeatCount: number;
   rewardsClaimed: boolean;
+  acceptedAtTurn?: number;       // 普通任务接受后的探索行动数
+  expiresAtTurn?: number;        // 用满额度后，下一次探索行动前结算
   weekIndex?: number;            // 周任务：所属周序号（0 起）；非周任务无此字段
   expiresAtWorldTime?: number;   // 周任务：到期世界时间（分钟）；到点即作废（不惩罚）
   weeklyDefinition?: QuestDefinition;  // 周任务：动态定义快照（不在 world.quests，随事件载荷固化）
@@ -734,6 +739,8 @@ interface SerializedGameState {
   items: ItemInstance[]; locations: LocationRuntime[];
   worldTime: number; turnCount: number; lastEventSeq: number; rulesetVersion: number;
   factionRelations: Record<EntityId, number>; promises: PromiseRecord[];
+  pendingLoot?: LootDrop[];       // 确认/手动拾取的剩余奖励
+  combatSession?: CombatState; combatRandomState?: number;
   currentEndingId?: EntityId;     // 已触发结局（ENDING_TRIGGERED 归约结果）
   weeklyWeekIndex?: number;       // 最近一次刷新周任务的周序号（幂等标记；缺省 = 尚未刷新）
 }
@@ -751,7 +758,7 @@ interface SaveSlot {
 
 ```ts
 interface SaveFile {
-  formatVersion: number;         // 当前 2
+  formatVersion: number;         // 当前 3；可迁移 v1/v2
   exportedAt: number;
   meta: { engineVersion: string; slotName?: string; turnCount: number };
   world: WorldDefinition;

@@ -18,9 +18,11 @@ import { buildTimeAdvanceEvents } from "./time-engine";
 import { resolveAttack, type CombatRollRecord } from "./combat-engine";
 import type { CombatState } from "./combat-engine";
 import { canTransition } from "./quest-transitions";
+import { questDefinitionOf } from "./quest-engine";
 import { SeedableRandom } from "./random-source";
 import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "@/modules/relations/favorability";
 import { freeformAttemptAction, requirePresentNpcTargets } from "./freeform-action";
+import { buildInitialSkillLearningEvents, buildSkillEvents } from "./skill-engine";
 
 /** 招募队友带来的信任提升（与对话同源：关系只能由事件推进；上限共用 DIALOGUE_TRUST_CEILING） */
 const RECRUIT_TRUST_GAIN = 2;
@@ -74,6 +76,22 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
 
   return [
     freeformAttemptAction,
+    {
+      type: "use_skill", label: "使用技能", description: "施放已学主动技能，结算消耗、冷却和效果",
+      parameterSchema: { type: "object", properties: { skillId: { type: "string", minLength: 1 } }, required: ["skillId"], additionalProperties: false },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state, random, rolls } = ctxOf(baseCtx);
+        if (input.targetIds.length > 1) throw new Error("主动技能只能选择一个目标");
+        return buildSkillEvents(state, input.actorId, requireParam(input.parameters, "skillId"), input.targetIds[0], random, rolls, baseCtx.combat);
+      },
+    },
+    {
+      type: "learn_initial_skills", label: "领取初始技能", description: "旧角色领取作者显式配置的初始技能，不推进回合",
+      parameterSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+      execute(input, baseCtx): ProposedEvent[] {
+        return buildInitialSkillLearningEvents(stateOf(baseCtx), input.actorId);
+      },
+    },
     {
       type: "move",
       label: "移动",
@@ -262,6 +280,9 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         if (!canTransition(quest.status, "active")) {
           throw new Error(`任务当前状态为 ${quest.status}，无法接受`);
         }
+        if (quest.status === "completed" && !questDefinitionOf(state, quest)?.repeatable) {
+          throw new Error("该任务不可重复接受");
+        }
         return [{ type: "QUEST_ACCEPTED", payload: { questId: quest.id }, reason: "玩家接受任务", importance: "A" }];
       },
     },
@@ -306,16 +327,11 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         const targetId = input.targetIds[0];
         if (!targetId) throw new Error("缺少攻击目标");
         const skillId = input.parameters.skillId as string | undefined;
-        const skill = skillId ? state.world.skills.find((s) => s.id === skillId) : undefined;
-        if (skillId && !skill) throw new Error(`技能不存在：${skillId}`);
-        const actor = state.characters.get(input.actorId);
-        if (skill?.cost && actor) {
-          const resource = skill.cost.resource;
-          const current = resource === "mp" ? actor.mp : actor.stamina;
-          const cost = typeof skill.cost.amount === "number" ? skill.cost.amount : 0;
-          if (current < cost) throw new Error(`${resource === "mp" ? "魔力" : "体力"}不足`);
+        if (skillId) {
+          if (input.targetIds.length > 1) throw new Error("主动技能只能选择一个目标");
+          return buildSkillEvents(state, input.actorId, skillId, targetId, random, rolls, baseCtx.combat);
         }
-        return resolveAttack(state, input.actorId, targetId, skill, random, rolls);
+        return resolveAttack(state, input.actorId, targetId, undefined, random, rolls);
       },
     },
     {

@@ -3,14 +3,17 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { useToast } from "@/app/composables/useToast";
 import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
 import { questStageObjectives, questDefinitionOf, sortQuestsForDisplay } from "@/modules/guidance/goal-guidance";
+import { formatQuestDeadline } from "@/modules/guidance/quest-deadline";
 import type { ObjectiveProgress, QuestState } from "@/types/quests";
 import type { QuestStageDefinition } from "@/types/world";
 
 const route = useRoute();
 const game = useGameStore();
+const { showError } = useToast();
 
 // ===== 交易约定（承诺）：完成后领取约定报酬 =====
 const activePromises = computed(() => game.promises.filter((promise) => promise.status === "pending"));
@@ -76,6 +79,11 @@ const grouped = computed(() => {
 /** 任务定义：周任务不在 world.quests 中，questDefinitionOf 会回退到 q.weeklyDefinition */
 function defOf(quest: QuestState) {
   return game.world ? questDefinitionOf(game.world, quest) : undefined;
+}
+
+async function acceptAgain(quest: QuestState): Promise<void> {
+  const result = await game.submitAction("accept_quest", { questId: quest.id });
+  if (!result.ok) showError(result.error ?? "无法重新接受任务");
 }
 
 /** 完整阶段列表（来自定义，可能为空 → 阶段 chip 只显示当前阶段号） */
@@ -165,6 +173,11 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
             <span v-if="stagesOf(quest).length > 0" class="chip">阶段 {{ quest.stage + 1 }}/{{ stagesOf(quest).length }}</span>
             <span v-else class="chip">阶段 {{ quest.stage + 1 }}</span>
           </div>
+
+          <p v-if="formatQuestDeadline(quest, defOf(quest), game.turnCount)" class="hint quest-deadline" role="status">
+            {{ formatQuestDeadline(quest, defOf(quest), game.turnCount) }}
+          </p>
+          <button v-if="quest.status === 'completed' && defOf(quest)?.repeatable" class="btn btn-sm" :disabled="game.submitting || game.generating || game.inCombat" @click="acceptAgain(quest)">再次接受</button>
 
           <!-- 进度条：当前阶段 objectives 完成比例 -->
           <div v-if="currentObjectives(quest).length > 0" class="quest-progress">

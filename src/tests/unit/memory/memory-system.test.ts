@@ -170,6 +170,7 @@ describe("上下文预算与降级", () => {
 
   function fakeState(): GameState {
     return {
+      pendingLoot: new Map(),
       dynamicLocations: [],
       dynamicConnections: [],
       dynamicItems: [],

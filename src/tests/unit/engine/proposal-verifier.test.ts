@@ -105,6 +105,27 @@ describe("proposal-verifier 引用与前置复核", () => {
     expect(verifyProposalEvent(ghostTalk, state()).ok).toBe(false);
   });
 
+  it("技能、行动时钟、战斗检查点和战利品内部事件不能由 AI 提议", () => {
+    const payloads: Array<[string, Record<string, unknown>]> = [
+      ["SKILL_LEARNED", { characterId: playerId, skillId: "any", level: 1 }],
+      ["SKILL_USED", { characterId: playerId, skillId: "any", cooldownUntilAction: 1 }],
+      ["RESOURCE_CONSUMED", { characterId: playerId, resource: "mp", amount: 1 }],
+      ["CHARACTER_ACTION_COMPLETED", { characterId: playerId }],
+      ["CHARACTER_RECOVERED", { characterId: playerId, hp: 1 }],
+      ["COMBAT_ACTION_TAKEN", { actorId: playerId, round: 1, action: "attack" }],
+      ["COMBAT_SESSION_UPDATED", { session: {}, randomState: 1 }],
+      ["LOOT_DROPPED", { drop: {} }],
+      ["LOOT_CLAIMED", { dropId: "drop", itemIds: [], currencyIds: [] }],
+      ["LOOT_DISCARDED", { dropId: "drop" }],
+    ];
+    for (const [type, payload] of payloads) {
+      expect(verifyProposalEvent({ type, actorId: playerId, payload, reason: "伪造系统事件", importance: "B" }, state()).ok, type).toBe(false);
+    }
+    expect(verifyProposalEvent({ type: "STATUS_EFFECT_ADDED", actorId: playerId,
+      payload: { characterId: playerId, effectId: "buff", remainingTurns: 2, attributeBonuses: [{ attribute: "strength", amount: 1000 }] },
+      reason: "伪造属性", importance: "B" }, state()).ok).toBe(false);
+  });
+
   it("GOLD_CHANGED：|delta| 超限与 balanceAfter 不符剔除，正常小额通过", () => {
     const over: ProposedEvent = {
       type: "GOLD_CHANGED",

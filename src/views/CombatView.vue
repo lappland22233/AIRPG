@@ -4,14 +4,16 @@ import { useRoute, useRouter } from 'vue-router';
 import { Swords, Shield, Heart, Backpack, Flag, ArrowLeft } from '@lucide/vue';
 import { useGameStore } from '@/app/stores/game';
 import { useToast } from '@/app/composables/useToast';
+import SkillPanel from '@/components/game/SkillPanel.vue';
+import LootPanel from '@/components/game/LootPanel.vue';
 const game = useGameStore();
 const route = useRoute();
 const router = useRouter();
 const { showError } = useToast();
 const selectedTarget = ref('');
-const tab = ref<'attack' | 'items'>('attack');
+const tab = ref<'attack' | 'skills' | 'items'>('attack');
 const busy = computed(() => game.submitting || game.generating);
-const canAct = computed(() => !busy.value && game.inCombat && game.combatActor?.id === game.player?.id);
+const canAct = computed(() => !busy.value && game.inCombat && remainingAp.value > 0 && game.player?.alive && game.player.hp > 0 && game.player.actionState !== 'incapacitated' && game.combatActor?.id === game.player?.id);
 const foes = computed(() => game.combatOrder.filter(p => p.side === 'enemy'));
 const allies = computed(() => game.combatOrder.filter(p => p.side === 'party'));
 const items = computed(() => (game.player?.inventory ?? []).flatMap(slot => {
@@ -19,13 +21,23 @@ const items = computed(() => (game.player?.inventory ?? []).flatMap(slot => {
   return def?.consumable && slot.quantity > 0 ? [{ slot, def }] : [];
 }));
 const battleEntries = computed(() => game.entries.filter(e => e.eventTypes?.some(t => ['COMBAT_STARTED', 'COMBAT_ENDED', 'COMBAT_ACTION_TAKEN', 'DAMAGE_APPLIED'].includes(t))).slice(-8));
-const outcome = computed(() => ({ won: '战斗胜利', lost: '你已倒下', fled: '已撤离战场', ended: '战斗结束', active: '战斗进行中' })[game.combat?.status ?? 'ended']);
+const outcome = computed(() => ({ won: '战斗胜利', lost: '战斗失利', fled: '已撤离战场', surrendered: '已投降', ended: '战斗结束', active: '战斗进行中' })[game.combat?.status ?? 'ended']);
+const remainingAp = computed(() => game.combat?.participants.find(p => p.characterId === game.player?.id)?.actionPoints ?? 0);
 watch(() => game.combatEnemies.map(e => e.id), ids => { if (!ids.includes(selectedTarget.value)) selectedTarget.value = ids[0] ?? ''; }, { immediate: true });
 onMounted(() => game.ensureGame(String(route.params.worldId)));
-async function act(kind: 'attack' | 'defend' | 'item' | 'flee', payload: { targetId?: string; itemId?: string } = {}) {
+async function act(kind: 'attack' | 'defend' | 'item' | 'flee' | 'surrender', payload: { targetId?: string; itemId?: string } = {}) {
   if (!canAct.value) return;
   const result = await game.combatAct(kind, payload);
   if (!result.ok) showError(result.error ?? '行动失败');
+}
+function onTabKey(event: KeyboardEvent) {
+  const tabs = ['attack', 'skills', 'items'] as const;
+  const current = tabs.indexOf(tab.value);
+  const next = event.key === 'ArrowRight' ? (current + 1) % tabs.length : event.key === 'ArrowLeft' ? (current + tabs.length - 1) % tabs.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
+  if (next < 0) return;
+  event.preventDefault();
+  tab.value = tabs[next];
+  (event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
 }
 function leave() { router.push({ name: 'game', params: { worldId: route.params.worldId } }); }
 function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, hp / Math.max(1, max) * 100)); }
@@ -62,19 +74,24 @@ function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, h
         <aside class="battle-command panel" aria-label="战斗指令">
           <template v-if="game.inCombat">
             <span class="eyebrow">YOUR MOVE</span><h2>{{ busy ? '正在结算…' : '由你下令' }}</h2>
-            <p class="hint">每次行动消耗一个战斗回合。探索、交易与换装将在战斗结束后恢复。</p>
+            <p class="hint">攻击、技能与物品各消耗 1 AP；防御会用完剩余 AP。探索、交易与换装将在战斗结束后恢复。</p>
+            <p class="action-points" role="status">剩余行动点 {{ remainingAp }} / {{ game.world?.ruleset.combat.actionPointsPerTurn ?? 1 }} AP</p>
             <div class="player-resources" v-if="game.player"><span><Heart :size="14" />{{ game.player.hp }}/{{ game.player.maxHp }}</span><span>MP {{ game.player.mp }}</span><span>体力 {{ game.player.stamina }}</span></div>
-            <div class="command-tabs" role="tablist" aria-label="指令分类"><button role="tab" :aria-selected="tab === 'attack'" @click="tab = 'attack'">战术行动</button><button role="tab" :aria-selected="tab === 'items'" @click="tab = 'items'"><Backpack :size="15" />物品 {{ items.length }}</button></div>
+            <div class="command-tabs" role="tablist" aria-label="指令分类" @keydown="onTabKey"><button id="combat-tab-attack" role="tab" aria-controls="combat-commands" :tabindex="tab === 'attack' ? 0 : -1" :aria-selected="tab === 'attack'" @click="tab = 'attack'">战术行动</button><button id="combat-tab-skills" role="tab" aria-controls="combat-commands" :tabindex="tab === 'skills' ? 0 : -1" :aria-selected="tab === 'skills'" @click="tab = 'skills'">技能 {{ game.playerSkills.length }}</button><button id="combat-tab-items" role="tab" aria-controls="combat-commands" :tabindex="tab === 'items' ? 0 : -1" :aria-selected="tab === 'items'" @click="tab = 'items'"><Backpack :size="15" />物品 {{ items.length }}</button></div>
+            <div id="combat-commands" role="tabpanel" :aria-labelledby="`combat-tab-${tab}`">
             <div v-if="tab === 'attack'" class="commands">
-              <button class="btn btn-primary attack-button" :disabled="!canAct || !selectedTarget" @click="act('attack', { targetId: selectedTarget })"><Swords :size="18" />攻击 {{ game.combatEnemies.find(e => e.id === selectedTarget)?.name ?? '目标' }}</button>
-              <button class="btn" :disabled="!canAct" @click="act('defend')"><Shield :size="17" />防御 <small>本轮受到伤害减半</small></button>
+              <button class="btn btn-primary attack-button" :disabled="!canAct || !selectedTarget" @click="act('attack', { targetId: selectedTarget })"><Swords :size="18" />攻击 {{ game.combatEnemies.find(e => e.id === selectedTarget)?.name ?? '目标' }} <small>1 AP</small></button>
+              <button class="btn" :disabled="!canAct" @click="act('defend')"><Shield :size="17" />防御 <small>至本人下回合前伤害减半</small></button>
               <button v-if="game.world?.ruleset.combat.allowRetreat" class="btn btn-ghost" :disabled="!canAct" @click="act('flee')"><Flag :size="17" />撤离战斗</button>
               <p v-else class="hint">当前世界规则禁止撤退。</p>
+              <button v-if="game.world?.ruleset.combat.allowSurrender" class="btn btn-ghost" :disabled="!canAct" @click="act('surrender')"><Flag :size="17" />投降 <small>无胜利奖励</small></button>
             </div>
-            <div v-else class="commands"><button v-for="item in items" :key="item.slot.itemId" class="btn item-command" :disabled="!canAct" @click="act('item', { itemId: item.slot.itemId })"><span>{{ item.def.name }} ×{{ item.slot.quantity }}</span><small>使用并消耗一回合</small></button><p v-if="!items.length" class="hint">没有可使用的消耗品。</p></div>
+            <SkillPanel v-else-if="tab === 'skills'" combat />
+            <div v-else class="commands"><button v-for="item in items" :key="item.slot.itemId" class="btn item-command" :disabled="!canAct" @click="act('item', { itemId: item.slot.itemId })"><span>{{ item.def.name }} ×{{ item.slot.quantity }}</span><small>使用并消耗 1 AP</small></button><p v-if="!items.length" class="hint">没有可使用的消耗品。</p></div>
+            </div>
             <p v-if="game.lastError" class="battle-error" role="alert">{{ game.lastError }}</p>
           </template>
-          <template v-else><span class="eyebrow">ENCOUNTER RESOLVED</span><h2>{{ outcome }}</h2><p class="hint">战斗结果已写入存档。你可以回到冒险查看状态与后续发展。</p><button class="btn btn-primary" :disabled="busy" @click="leave"><ArrowLeft :size="17" />返回冒险</button></template>
+          <template v-else><span class="eyebrow">ENCOUNTER RESOLVED</span><h2>{{ outcome }}</h2><p class="hint">战斗结果已写入存档。你可以回到冒险查看状态与后续发展。</p><p v-if="!game.world?.ruleset.combat.deathEnabled" class="hint">本场被击倒的角色已恢复到 1 HP，可以继续行动。</p><LootPanel /><button class="btn btn-primary" :disabled="busy" @click="leave"><ArrowLeft :size="17" />返回冒险</button></template>
         </aside>
       </div>
       <section class="battle-log panel" aria-label="战斗记录"><h2>战况记录</h2><p v-if="!battleEntries.length" class="hint">交锋即将开始。</p><article v-for="entry in battleEntries" :key="entry.id"><span>回合 {{ entry.turnId }}</span><p>{{ entry.narration }}</p></article></section>

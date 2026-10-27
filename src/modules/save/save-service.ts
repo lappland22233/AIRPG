@@ -5,6 +5,7 @@
 
 import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
+import { checksumOf } from "@/db/checksum";
 import type { GameEvent } from "@/types/events";
 import type {
   BranchOptions,
@@ -38,6 +39,7 @@ import { ENGINE_VERSION, SAVE_FORMAT_VERSION } from "./save-format";
 import { createSnapshot } from "./snapshot-manager";
 import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from "./timeline-manager";
 import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
+import { remapEventReferences, remapSnapshotState } from "./event-reference-remap";
 
 /** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded·redacted 丢弃） */
 async function collectPluginData(worldId: WorldId): Promise<Record<string, unknown>> {
@@ -255,12 +257,8 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
   const mapTimeline = (id: string): string => timelineIdMap.get(id) ?? `${newWorldId}:main`;
 
   // 事件 ID 重映射（避免重复导入时主键冲突）
-  const eventIdMap = new Map<string, string>();
-  const events: GameEvent[] = save.events.map((e) => {
-    const id = uuid();
-    eventIdMap.set(e.id, id);
-    return { ...deepClone(e), id, timelineId: mapTimeline(e.timelineId) };
-  });
+  const eventIdMap = new Map<string, string>(save.events.map((event) => [event.id, uuid()]));
+  const events: GameEvent[] = save.events.map((event) => remapEventReferences(event, newWorldId, mapTimeline(event.timelineId), eventIdMap));
   const remapEventIds = (ids: string[] | undefined): string[] =>
     (ids ?? []).map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
 
@@ -283,11 +281,15 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     timelineId: mapTimeline(s.timelineId),
     sourceEventIds: remapEventIds(s.sourceEventIds),
   }));
-  const snapshots = save.snapshots.map((s) => ({
-    ...deepClone(s),
-    id: `snap_${uuid()}`,
-    worldId: newWorldId,
-    timelineId: mapTimeline(s.timelineId),
+  const snapshots = await Promise.all(save.snapshots.map(async (snapshot) => {
+    const timelineId = mapTimeline(snapshot.timelineId);
+    const valid = await checksumOf(snapshot.state) === snapshot.checksum;
+    const state = remapSnapshotState(snapshot.state, newWorldId, timelineId, eventIdMap);
+    return {
+      ...deepClone(snapshot), id: `snap_${uuid()}`, worldId: newWorldId, timelineId, state,
+      // 保持损坏快照无效；新的副本在 ID 变换后重新校验。
+      checksum: valid ? await checksumOf(state) : snapshot.checksum,
+    };
   }));
   const narrativeHistory = save.narrativeHistory.map((n) => ({
     ...deepClone(n),

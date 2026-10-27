@@ -75,6 +75,7 @@ const targetCharacterName = computed(() => {
     </template>
 
     <p class="detail">{{ goal?.detail }}</p>
+    <p v-if="goal?.deadlineLabel" class="detail" role="status">{{ goal.deadlineLabel }}</p>
 
     <p v-if="targetLocationName || targetCharacterName" class="targets">
       <RouterLink v-if="targetLocationName" :to="`/game/${worldId}/map`" class="target-link">

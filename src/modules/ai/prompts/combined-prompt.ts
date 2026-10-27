@@ -12,6 +12,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { AI_STORY_RESPONSE_SCHEMA } from "../output-schema";
 import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
+import { maxOutputTokensForCombined } from "../ai-config-resolver";
 import {
   buildStateSceneText,
   narrationLengthTarget,
@@ -86,7 +87,7 @@ export function buildCombinedOutputConstraintText(state: GameState, maxOutputTok
 export function buildCombinedPrompt(state: GameState, action: GameAction, config: AiConfig): BuiltPrompt {
   const messages: PromptMessage[] = [
     buildCombinedStablePrefixMessage(state),
-    { role: "system", content: buildCombinedOutputConstraintText(state, config.maxOutputTokens) },
+    { role: "system", content: buildCombinedOutputConstraintText(state, maxOutputTokensForCombined(config)) },
     { role: "user", content: buildStateSceneText(state) },
     { role: "user", content: buildPlayerActionText(action) },
   ];

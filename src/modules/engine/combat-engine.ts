@@ -11,34 +11,16 @@ import { computeDerivedStats } from "./attribute-calculator";
 import { EngineRuleError } from "./inventory-engine";
 import { buildLootEvents } from "./loot-engine";
 import { formulaEvaluator } from "./formula/formula-evaluator";
+import { SeedableRandom } from "./random-source";
+import { buildCombatRecoveryEvents, buildDamageEvents, canFight } from "./combat-events";
+import type { CombatantState, CombatState } from "@/types/combat-session";
+
+export type { CombatantState, CombatState } from "@/types/combat-session";
 
 export type CombatSide = "party" | "enemy";
 
-export interface CombatantState {
-  characterId: string;
-  side: CombatSide;
-  hp: number;
-  actionPoints: number;
-  /** 本回合是否处于防御姿态（受到的伤害减半，直到自己下次行动前） */
-  guarding?: boolean;
-}
-
 /** 防御姿态的伤害倍率（回合制常见设定：防御后本回合受到的伤害减半） */
 export const GUARD_DAMAGE_MULTIPLIER = 0.5;
-
-export interface CombatState {
-  id: string;
-  worldId: string;
-  timelineId: string;
-  participants: CombatantState[];
-  /** 行动顺序（角色 ID，速度降序） */
-  turnOrder: string[];
-  currentIndex: number;
-  round: number;
-  status: "active" | "won" | "lost" | "fled" | "ended";
-  seed: number;
-  startedAt: number;
-}
 
 export interface CombatRollRecord {
   purpose: string;
@@ -46,20 +28,39 @@ export interface CombatRollRecord {
   stateBefore: number;
 }
 
-/** 开始战斗：按速度决定行动顺序 */
+export function actionPointsPerTurn(state: GameState): number {
+  const configured = state.world.ruleset.combat.actionPointsPerTurn;
+  if (!Number.isInteger(configured) || configured < 1) throw new EngineRuleError("每回合行动点必须为正整数");
+  return configured;
+}
+
+/** 开始战斗：行动顺序整场固定，随机先攻与后续攻击共用随机状态。 */
 export function startCombat(state: GameState, partyIds: string[], enemyIds: string[], seed: number): {
   combat: CombatState;
   events: ProposedEvent[];
+  randomState: number;
 } {
   const participants: CombatantState[] = [];
+  const ap = actionPointsPerTurn(state);
   for (const id of [...partyIds, ...enemyIds]) {
     const c = state.characters.get(id);
     if (!c) throw new EngineRuleError(`战斗参与者不存在：${id}`);
-    if (!c.alive) throw new EngineRuleError(`${c.name} 已死亡，无法参战`);
-    participants.push({ characterId: id, side: partyIds.includes(id) ? "party" : "enemy", hp: c.hp, actionPoints: 1 });
+    if (!canFight(c)) throw new EngineRuleError(`${c.name} 已倒下，无法参战`);
+    participants.push({ characterId: id, side: partyIds.includes(id) ? "party" : "enemy", hp: c.hp, actionPoints: ap });
   }
   const speedOf = (id: string): number => state.characters.get(id)?.finalAttributes.agility ?? 0;
-  const turnOrder = participants.map((p) => p.characterId).sort((a, b) => speedOf(b) - speedOf(a));
+  const random = new SeedableRandom(seed);
+  let turnOrder = participants.map((p) => p.characterId);
+  if (state.world.ruleset.combat.turnOrder === "alternating") {
+    turnOrder = [];
+    for (let index = 0; index < Math.max(partyIds.length, enemyIds.length); index += 1) {
+      if (partyIds[index]) turnOrder.push(partyIds[index]);
+      if (enemyIds[index]) turnOrder.push(enemyIds[index]);
+    }
+  } else {
+    const initiative = new Map(turnOrder.map((id) => [id, speedOf(id) + (state.world.ruleset.combat.turnOrder === "initiative_roll" ? random.int(1, 20) : 0)]));
+    turnOrder.sort((a, b) => initiative.get(b)! - initiative.get(a)!);
+  }
   const combat: CombatState = {
     id: uuid(),
     worldId: state.worldId,
@@ -69,6 +70,7 @@ export function startCombat(state: GameState, partyIds: string[], enemyIds: stri
     currentIndex: 0,
     round: 1,
     status: "active",
+    commandSequence: 0,
     seed,
     startedAt: state.worldTime,
   };
@@ -80,7 +82,7 @@ export function startCombat(state: GameState, partyIds: string[], enemyIds: stri
       importance: "A",
     },
   ];
-  return { combat, events };
+  return { combat, events, randomState: random.snapshot() };
 }
 
 /** 攻击结算：命中 → 暴击 → 伤害（公式见世界规则集） */
@@ -96,13 +98,15 @@ export function resolveAttack(
   const attacker = state.characters.get(attackerId);
   const defender = state.characters.get(defenderId);
   if (!attacker || !defender) throw new EngineRuleError("攻击者或防御者不存在");
-  if (!attacker.alive) throw new EngineRuleError(`${attacker.name} 已死亡，无法攻击`);
-  if (!defender.alive) throw new EngineRuleError(`${defender.name} 已死亡`);
+  if (!canFight(attacker)) throw new EngineRuleError(`${attacker.name} 已倒下，无法攻击`);
+  if (!canFight(defender)) throw new EngineRuleError(`${defender.name} 已倒下`);
 
   const ruleset = state.world.ruleset;
   const attackerStats = computeDerivedStats(attacker.finalAttributes, ruleset, { attack: 0, defense: 0 });
   const defenderStats = computeDerivedStats(defender.finalAttributes, ruleset, { attack: 0, defense: 0 });
-  const skillMultiplier = skill?.damageMultiplier ? formulaEvaluator.evaluate(skill.damageMultiplier, { level: 1 }) : 1;
+  const skillMultiplier = skill?.damageMultiplier ? formulaEvaluator.evaluate(skill.damageMultiplier, {
+    ...attacker.finalAttributes, level: attacker.level, skillLevel: attacker.skills.find((learned) => learned.skillId === skill.id)?.level ?? 1,
+  }) : 1;
 
   const hitChance = Math.min(
     98,
@@ -114,16 +118,7 @@ export function resolveAttack(
   const hitRoll = random.next();
   rolls.push({ purpose: "hitChance", value: hitRoll, stateBefore: random.snapshot() });
   if (hitRoll * 100 > hitChance) {
-    return [
-      {
-        type: "DAMAGE_APPLIED",
-        actorId: attackerId,
-        targetIds: [defenderId],
-        payload: { targetId: defenderId, amount: 0, damageType: "miss", crit: false, hpAfter: defender.hp },
-        reason: "未命中",
-        importance: "B",
-      },
-    ];
+    return buildDamageEvents(state, attackerId, defenderId, 0, { damageType: "miss", reason: "未命中" });
   }
 
   const critRoll = random.next();
@@ -136,16 +131,9 @@ export function resolveAttack(
   });
   const multiplier = options.damageMultiplier ?? 1;
   const damage = Math.max(1, Math.floor(baseDamage * multiplier));
-  return [
-    {
-      type: "DAMAGE_APPLIED",
-      actorId: attackerId,
-      targetIds: [defenderId],
-      payload: { targetId: defenderId, amount: damage, damageType: skill?.name ?? "普通攻击", crit, hpAfter: Math.max(0, defender.hp - damage) },
-      reason: crit ? `暴击命中（${damage}）` : `命中（${damage}）`,
-      importance: "B",
-    },
-  ];
+  return buildDamageEvents(state, attackerId, defenderId, damage, {
+    damageType: skill?.name ?? "普通攻击", crit, reason: crit ? `暴击命中（${damage}）` : `命中（${damage}）`,
+  });
 }
 
 export interface CombatEndResult {
@@ -167,8 +155,8 @@ export function checkCombatEnd(state: GameState, combat: CombatState): CombatEnd
   const enemies = combat.participants.filter((p) => p.side === "enemy");
   // 玩家倒下后没有可下达指令的控制者，立即进入败北结算，避免队友回合无限等待。
   const player = party.map((p) => state.characters.get(p.characterId)).find((c) => c?.kind === "player");
-  const partyAlive = (player?.alive ?? true) && party.some((p) => state.characters.get(p.characterId)?.alive);
-  const enemiesAlive = enemies.some((p) => state.characters.get(p.characterId)?.alive);
+  const partyAlive = (!player || canFight(player)) && party.some((p) => canFight(state.characters.get(p.characterId)));
+  const enemiesAlive = enemies.some((p) => canFight(state.characters.get(p.characterId)));
   let outcome: CombatState["status"] | null = null;
   if (!partyAlive) outcome = "lost";
   else if (!enemiesAlive) outcome = "won";
@@ -182,16 +170,17 @@ export function checkCombatEnd(state: GameState, combat: CombatState): CombatEnd
     });
     // 胜利掉落：胜者 = 我方存活成员（本引擎队伍即玩家），逐个被击败的敌方成员结算战利品
     if (outcome === "won") {
-      const victorId = party.find((p) => state.characters.get(p.characterId)?.alive)?.characterId;
+      const victorId = party.find((p) => canFight(state.characters.get(p.characterId)))?.characterId;
       if (victorId) {
         for (const p of enemies) {
-          if (!state.characters.get(p.characterId)?.alive) {
-            events.push(...buildLootEvents(state, p.characterId, victorId));
+          if (!canFight(state.characters.get(p.characterId))) {
+            events.push(...buildLootEvents(state, p.characterId, victorId, combat.id));
           }
         }
       }
     }
   }
+  events.push(...buildCombatRecoveryEvents(state, combat));
   return { outcome, events };
 }
 
@@ -200,7 +189,12 @@ export function advanceTurn(state: GameState, combat: CombatState): void {
   for (let i = 0; i < combat.turnOrder.length; i++) {
     combat.currentIndex = (combat.currentIndex + 1) % combat.turnOrder.length;
     const id = combat.turnOrder[combat.currentIndex];
-    if (state.characters.get(id)?.alive) return;
+    if (canFight(state.characters.get(id))) {
+      const participant = combat.participants.find((p) => p.characterId === id)!;
+      participant.actionPoints = actionPointsPerTurn(state);
+      participant.guarding = false;
+      return;
+    }
   }
 }
 
@@ -211,5 +205,5 @@ export function currentActor(combat: CombatState): string {
 export function aliveParticipants(state: GameState, combat: CombatState): CharacterState[] {
   return combat.participants
     .map((p) => state.characters.get(p.characterId))
-    .filter((c): c is CharacterState => Boolean(c?.alive));
+    .filter((character): character is CharacterState => canFight(character));
 }

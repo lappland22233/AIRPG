@@ -26,7 +26,7 @@ import {
 } from "./shared";
 
 /** 单次模式版本：任何稳定前缀变化都必须递增（缓存失效依据） */
-export const COMBINED_PROMPT_VERSION = "combined-v4";
+export const COMBINED_PROMPT_VERSION = "combined-v5";
 
 /** 向后兼容别名（旧代码/测试按 PROMPT_VERSION 引用） */
 export const PROMPT_VERSION = COMBINED_PROMPT_VERSION;

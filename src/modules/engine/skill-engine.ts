@@ -1,6 +1,7 @@
 /** 主动技能：共享的只读校验与事件规划，世界行动与战斗采用同一入口。 */
-import type { CharacterState, ProposedEvent, RandomSource, RuleCondition, SkillDefinition } from "@/types";
+import type { CharacterState, GameEvent, ProposedEvent, RandomSource, RuleCondition, SkillDefinition } from "@/types";
 import type { GameState } from "./game-state";
+import { applyEvent, cloneGameState } from "./game-state";
 import { resolveAttack, type CombatRollRecord, type CombatState } from "./combat-engine";
 import { buildDamageEvents } from "./combat-events";
 import { formulaEvaluator } from "./formula/formula-evaluator";
@@ -125,26 +126,32 @@ export function buildSkillEvents(state: GameState, actorId: string, skillId: str
   for (const condition of skill.requirements ?? []) {
     if (!evaluateCondition(bindCondition(condition, actorId, target.id), state, actorId)) throw new Error("技能前置条件未满足");
   }
-  const events: ProposedEvent[] = [
-    { type: "SKILL_USED", actorId, targetIds: [target.id], payload: { characterId: actorId, skillId, cooldownUntilAction: (actor.actionCount ?? 0) + cooldown + 1 }, reason: `施放 ${skill.name}`, importance: "B" },
-  ];
-  if (cost > 0) events.push({ type: "RESOURCE_CONSUMED", actorId, payload: { characterId: actorId, resource: skill.cost!.resource, amount: cost }, reason: `${skill.name} 消耗资源`, importance: "B" });
-  const localTarget = { ...target };
-  const localState = { ...state, characters: new Map(state.characters).set(target.id, localTarget) };
+  const events: ProposedEvent[] = [];
+  const localState = cloneGameState(state);
+  const localTarget = localState.characters.get(target.id)!;
+  const append = (next: ProposedEvent[]): void => {
+    for (const event of next) {
+      const preview: GameEvent = { ...event, id: `skill-preview-${events.length}`, timelineId: state.timelineId,
+        turnId: "skill-preview", seq: 0, targetIds: event.targetIds ?? [], occurredAt: localState.worldTime,
+        sourceActionId: "skill-preview", rulesetVersion: localState.rulesetVersion };
+      applyEvent(localState, preview);
+      events.push(event);
+    }
+  };
+  append([{ type: "SKILL_USED", actorId, targetIds: [target.id], payload: { characterId: actorId, skillId, cooldownUntilAction: (actor.actionCount ?? 0) + cooldown + 1 }, reason: `施放 ${skill.name}`, importance: "B" }]);
+  if (cost > 0) append([{ type: "RESOURCE_CONSUMED", actorId, payload: { characterId: actorId, resource: skill.cost!.resource, amount: cost }, reason: `${skill.name} 消耗资源`, importance: "B" }]);
   const appendDamage = (amount: number, damageType: string): void => {
     if (localTarget.hp <= 0) return;
     const guarding = combat?.participants.find((participant) => participant.characterId === target.id)?.guarding;
     const damage = guarding && amount > 0 ? Math.max(1, Math.floor(amount * 0.5)) : amount;
-    events.push(...buildDamageEvents(localState, actorId, target.id, damage, { damageType, reason: `技能 ${skill.name}` }));
-    localTarget.hp = Math.max(0, localTarget.hp - damage);
+    append(buildDamageEvents(localState, actorId, target.id, damage, { damageType, reason: `技能 ${skill.name}` }));
   };
   if (skill.damageMultiplier !== undefined) {
     const scope = { ...actor.finalAttributes, level: actor.level, skillLevel: learned.level };
     const multiplier = formulaEvaluator.evaluate(skill.damageMultiplier, scope);
     const guarded = combat?.participants.find((participant) => participant.characterId === target.id)?.guarding;
-    const attackEvents = resolveAttack(state, actorId, target.id, { ...skill, damageMultiplier: String(multiplier) }, random, rolls, { damageMultiplier: guarded ? 0.5 : 1 });
-    events.push(...attackEvents);
-    for (const event of attackEvents) if (event.type === "DAMAGE_APPLIED") localTarget.hp = Math.max(0, localTarget.hp - Number(event.payload.amount));
+    const attackEvents = resolveAttack(localState, actorId, target.id, { ...skill, damageMultiplier: String(multiplier) }, random, rolls, { damageMultiplier: guarded ? 0.5 : 1 });
+    append(attackEvents);
     if (attackEvents.some((event) => event.type === "DAMAGE_APPLIED" && event.payload.damageType === "miss")) return events;
   }
   for (const [index, effect] of (skill.effects ?? []).entries()) {
@@ -153,17 +160,16 @@ export function buildSkillEvents(state: GameState, actorId: string, skillId: str
     else if (effect.kind === "heal") {
       if (localTarget.hp > 0) {
         const amount = evaluateSkillAmount(effect.amount, actor, learned.level);
-        events.push({ ...common, type: "CHARACTER_HEALED", payload: { targetId: target.id, amount } });
-        localTarget.hp = Math.min(localTarget.maxHp, localTarget.hp + amount);
+        append([{ ...common, type: "CHARACTER_HEALED", payload: { targetId: target.id, amount } }]);
       }
-    } else if (effect.kind === "restoreMp" || effect.kind === "restoreStamina") events.push({ ...common, type: "RESOURCE_RESTORED", payload: { targetId: target.id, resource: effect.kind === "restoreMp" ? "mp" : "stamina", amount: evaluateSkillAmount(effect.amount, actor, learned.level) } });
-    else if (effect.kind === "removeStatus") events.push({ ...common, type: "STATUS_EFFECT_REMOVED", payload: { characterId: target.id, effectId: effect.effectId } });
+    } else if (effect.kind === "restoreMp" || effect.kind === "restoreStamina") append([{ ...common, type: "RESOURCE_RESTORED", payload: { targetId: target.id, resource: effect.kind === "restoreMp" ? "mp" : "stamina", amount: evaluateSkillAmount(effect.amount, actor, learned.level) } }]);
+    else if (effect.kind === "removeStatus") append([{ ...common, type: "STATUS_EFFECT_REMOVED", payload: { characterId: target.id, effectId: effect.effectId } }]);
     else if (effect.kind === "addStatus" || effect.kind === "attributeBonus") {
       const payload: Record<string, unknown> = { characterId: target.id, effectId: effect.kind === "addStatus" ? effect.effectId : `skill:${skill.id}:${index}` };
       if (effect.durationTurns !== undefined) payload.remainingTurns = effect.durationTurns;
       if (target.id === actorId) payload.skipNextActionTick = true;
       if (effect.kind === "attributeBonus") payload.attributeBonuses = [{ attribute: effect.attribute, amount: Math.trunc(effect.amount) }];
-      events.push({ ...common, type: "STATUS_EFFECT_ADDED", payload });
+      append([{ ...common, type: "STATUS_EFFECT_ADDED", payload }]);
     }
   }
   return events;

@@ -81,6 +81,49 @@ describe("战利品三模式与领取", () => {
     expect(state.pendingLoot.size).toBe(0);
   });
 
+  it.each(["manual", "prompt"] as const)("%s 模式可领取超过堆叠上限的旧行与货币", mode => {
+    state.world.items.find(item => item.id === potionId)!.maxStack = 10;
+    npc.inventory = [{ itemId: potionId, quantity: 10 }];
+    npc.relationships[player.id] = { dimensions: { trust: 0, hostility: 0, respect: 0, affection: 0 }, favorability: 100, updatedAt: 0, sourceEventIds: [] };
+    const pending = drop(mode);
+    expect(pending.items[0].quantity).toBe(14);
+    const restored = deserializeState(structuredClone(serializeState(state)), structuredClone(state.world), state.timelineId);
+    const planned = buildResolveLootEvents(restored, player.id, { dropId: pending.id, kind: "claim", all: true });
+    expect(planned.filter(event => event.type === "ITEM_ACQUIRED").map(event => event.payload.quantity)).toEqual([10, 4]);
+    apply(planned);
+    expect(player.inventory.filter(slot => slot.itemId === potionId).map(slot => slot.quantity)).toEqual([10, 4]);
+    expect(player.currencies[goldId]).toBe(27);
+    expect(state.pendingLoot.size).toBe(0);
+  });
+
+  it("拆分奖励时先填满已有堆，单格上限为 1 的物品各占一格", () => {
+    state.world.items.find(item => item.id === potionId)!.maxStack = 10;
+    state.world.items.find(item => item.id === secondItemId)!.maxStack = 1;
+    state.world.items.find(item => item.id === secondItemId)!.unique = false;
+    player.inventory.push({ itemId: potionId, quantity: 8 });
+    npc.inventory = [{ itemId: potionId, quantity: 14 }, { itemId: secondItemId, quantity: 3 }];
+    const pending = drop("manual");
+    const planned = buildResolveLootEvents(state, player.id, { dropId: pending.id, kind: "claim", all: true });
+    expect(planned.filter(event => event.type === "ITEM_ACQUIRED" && event.payload.itemId === potionId).map(event => event.payload.quantity)).toEqual([2, 10, 2]);
+    expect(planned.filter(event => event.type === "ITEM_ACQUIRED" && event.payload.itemId === secondItemId).map(event => event.payload.quantity)).toEqual([1, 1, 1]);
+    apply(planned);
+    expect(player.inventory.filter(slot => slot.itemId === potionId).map(slot => slot.quantity)).toEqual([10, 10, 2]);
+    expect(player.inventory.filter(slot => slot.itemId === secondItemId).map(slot => slot.quantity)).toEqual([1, 1, 1]);
+    expect(state.pendingLoot.size).toBe(0);
+  });
+
+  it("旧清单中多个同物品行在同一批领取时共享新堆的剩余容量", () => {
+    state.world.items.find(item => item.id === potionId)!.maxStack = 10;
+    player.inventory.push({ itemId: potionId, quantity: 8 });
+    const pending = drop("manual");
+    pending.items = [{ id: "old-row-a", itemId: potionId, quantity: 3 }, { id: "old-row-b", itemId: potionId, quantity: 12 }];
+    const planned = buildResolveLootEvents(state, player.id, { dropId: pending.id, kind: "claim", itemIds: ["old-row-a", "old-row-b"] });
+    expect(planned.filter(event => event.type === "ITEM_ACQUIRED").map(event => event.payload.quantity)).toEqual([2, 1, 9, 3]);
+    apply(planned);
+    expect(player.inventory.filter(slot => slot.itemId === potionId).map(slot => slot.quantity)).toEqual([10, 10, 3]);
+    expect(state.pendingLoot.get(pending.id)?.items).toEqual([]);
+  });
+
   it("manual 可领取选中的整行与币种，其他内容留存直到全领", () => {
     const pending = drop();
     const item = pending.items.find((row) => row.itemId === potionId)!;

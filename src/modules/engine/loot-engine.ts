@@ -137,8 +137,36 @@ export function buildResolveLootEvents(
   }
   const reason = "领取战利品";
   const events: ProposedEvent[] = [];
-  // buildAcquireEvents 执行当前背包约束；所有行都成功后才返回事件供事务执行。
-  for (const item of items) events.push(...buildAcquireEvents(state, actorId, item.itemId, item.quantity, reason));
+  // 旧存档可能已有超过单堆上限的整行。按当前和本批预计背包拆成可领取的事件，
+  // 填满已有堆后再开新堆；所有行均完成校验后才返回整批事件。
+  const stackSpace = new Map<string, { free: number[]; next: number }>();
+  for (const item of items) {
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) throw new EngineRuleError("战利品数量不合法");
+    const definition = state.world.items.find((entry) => entry.id === item.itemId);
+    if (!definition || definition.unique || !Number.isSafeInteger(definition.maxStack) || definition.maxStack < 1) {
+      events.push(...buildAcquireEvents(state, actorId, item.itemId, item.quantity, reason));
+      continue;
+    }
+    let space = stackSpace.get(item.itemId);
+    if (!space) {
+      space = { free: definition.maxStack > 1 ? actor.inventory
+        .filter((slot) => slot.itemId === item.itemId && !slot.instanceId && slot.quantity < definition.maxStack)
+        .map((slot) => definition.maxStack - slot.quantity) : [], next: 0 };
+      stackSpace.set(item.itemId, space);
+    }
+    let remaining = item.quantity;
+    while (remaining > 0) {
+      const hasOpenStack = space.next < space.free.length;
+      const capacity = hasOpenStack ? space.free[space.next] : definition.maxStack;
+      const quantity = Math.min(remaining, capacity);
+      events.push(...buildAcquireEvents(state, actorId, item.itemId, quantity, reason));
+      if (hasOpenStack) {
+        space.free[space.next] -= quantity;
+        if (space.free[space.next] === 0) space.next += 1;
+      } else if (quantity < definition.maxStack) space.free.push(definition.maxStack - quantity);
+      remaining -= quantity;
+    }
+  }
   for (const currencyId of currencyIds) {
     const delta = drop.currencies[currencyId];
     events.push({

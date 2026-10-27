@@ -147,6 +147,22 @@ describe("主动技能统一结算", () => {
     expect(f.player.temporaryBonuses.strength).toBe(2);
   });
 
+  it("同一技能先提升生命上限并治疗后再受伤时，按更新后的生命值判定", () => {
+    const f = fixture({ target: "self", cooldownTurns: 0, cost: undefined, effects: [
+      { kind: "attributeBonus", attribute: "constitution", amount: 10, temporary: true, durationTurns: 2 },
+      { kind: "heal", amount: 100 }, { kind: "damage", amount: 150 },
+    ] });
+    f.world.ruleset.formulas.maxHp = "10 * constitution";
+    f.player.maxHp = 100; f.player.hp = 100;
+    const before = serializeState(f.state);
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, undefined, f.random, [], f.combat);
+    expect(events.find(event => event.type === "DAMAGE_APPLIED")?.payload.hpAfter).toBe(50);
+    expect(events.some(event => event.type === "CHARACTER_DIED")).toBe(false);
+    expect(serializeState(f.state)).toEqual(before);
+    f.apply(events);
+    expect(f.player).toMatchObject({ maxHp: 200, hp: 50, alive: true });
+  });
+
   it("状态增删可恢复；旧0和缺省持续时间的记录不被重新解释为到期", () => {
     const f = fixture({ effects: [{ kind: "addStatus", effectId: "focus", durationTurns: 1 }] });
     f.apply([...buildSkillEvents(f.state, f.player.id, f.skill.id, undefined, f.random, []), characterActionCompletedEvent(f.player.id)]);

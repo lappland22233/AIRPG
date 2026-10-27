@@ -161,7 +161,7 @@ export class AiService {
     // NPC outcomes remain provisional until the whole turn is ready.
     if (npcAuto.length) current = previewAgentEvents({ narration: "", proposedEvents: npcAuto.map(e => ({ ...e, importance: 0.5 })) }, base).state;
     const sceneMessages = (data: unknown): ChatMessage[] => [{ role: "user", content: JSON.stringify(data) }];
-    const task = async <T>(role: RuntimeAgentRole, state: GameState, data: unknown, parse: (raw: string) => T, maxTokens?: number, stream = false, agentCharacterId?: string): Promise<T> => {
+    const task = async <T>(role: RuntimeAgentRole, state: GameState, data: unknown, parse: (raw: string) => T, maxTokens?: number, stream = false, agentCharacterId?: string, reserveRequests?: number): Promise<T> => {
       let messages: ChatMessage[] = [await runtimePrefix(state, role), ...sceneMessages({ scene: compactScene(state), data, corrections, repairFeedback: repair?.roles.includes(role) ? repair.feedback : undefined })];
       // Keep action as data even if presentation text changes in the future.
       const scene = compactScene(state);
@@ -176,7 +176,7 @@ export class AiService {
         } : undefined });
       for (let attempt = 0; ; attempt++) {
         const result = await runAgent({ adapter, config, task: role, scope, messages, tools, budget,
-          signal: request.signal, promptVersion: `${AGENT_PROMPT_VERSION}/${role}`, maxTokens, agentKey: agentCharacterId,
+          signal: request.signal, promptVersion: `${AGENT_PROMPT_VERSION}/${role}`, maxTokens, agentKey: agentCharacterId, reserveRequests,
           onDelta: stream && attempt === 0 ? request.onDelta : undefined });
         const log = result.logs.at(-1);
         try {
@@ -212,9 +212,17 @@ export class AiService {
             : Math.min(limits.maxSpeakers, density <= 0.2 ? 1 : density >= 0.6 ? limits.maxSpeakers : 2);
           const selected = (targets.length ? targets : present).slice(0, count);
           const result: DialogueResponse = repair?.dialogue ?? { lines: [], favorDelta: [], suggestedChoices: [] };
+          // Always reserve narration; reserve planning when needed, and validation
+          // when the configured budget can accommodate all those stages.
+          const dialogueReserve = needsPlanning ? Math.min(3, Math.max(2, budget.limits.maxRequests - 1)) : Math.min(2, Math.max(1, budget.limits.maxRequests - 1));
           if (!repair?.dialogue) for (const character of selected) {
             // A larger speaker limit must not consume the requests needed to finish the turn.
-            if (budget.requests >= budget.limits.maxRequests - Math.min(3, budget.limits.maxRequests)) break;
+            if (budget.requests >= budget.limits.maxRequests - dialogueReserve) {
+              dialogueErrorType = "agent_budget";
+              dialogueFallback = result.lines.length === 0;
+              if (dialogueFallback) { result.favorDelta = []; result.suggestedChoices = []; }
+              break;
+            }
             let part: DialogueResponse;
             try { part = await task("dialogue", current, {
               voices: [{ id: character.id, name: character.name, description: character.description, personality: character.personality,
@@ -230,9 +238,9 @@ export class AiService {
               if (checked.rejected.length) throw new AiServiceError("schema_violation", buildDialogueFeedback(checked.rejected));
               if (checked.accepted.some(line => line.characterId !== character.id)) throw new AiServiceError("schema_violation", "只能生成当前角色的台词");
               return { ...parsed, lines: checked.accepted, favorDelta: parsed.favorDelta?.filter(f => f.characterId === character.id) };
-            }, undefined, false, character.id); } catch (error) {
+            }, undefined, false, character.id, dialogueReserve); } catch (error) {
               const aiError = toAiError(error);
-              if (aiError.type !== "agent_budget") throw error;
+              if (request.signal?.aborted || aiError.type === "aborted") throw error;
               budget.check(request.signal);
               dialogueFallback = result.lines.length === 0; dialogueErrorType = aiError.type;
               if (dialogueFallback) { result.favorDelta = []; result.suggestedChoices = []; }
@@ -256,7 +264,7 @@ export class AiService {
       let proposed: AIStoryResponse["proposedEvents"] = [];
       if (needsPlanning) {
         const planned = await task("interaction", current, { dialogue, committedEvents: request.events ?? [],
-          recentHistory: history.slice(-preset.recentTurns).map(h => ({ turnId: h.turnId, narration: h.narration.slice(0, 450), dialogue: h.dialogue })) }, parseInteractionResponse);
+          recentHistory: history.slice(-preset.recentTurns).map(h => ({ turnId: h.turnId, narration: h.narration.slice(0, 450), dialogue: h.dialogue })) }, parseInteractionResponse, undefined, false, undefined, budget.limits.maxRequests <= 3 ? 1 : 2);
         proposed = planned.proposedEvents;
         choices = sanitizeActionChoices([...choices, ...(planned.suggestedChoices ?? [])], current);
       }

@@ -51,15 +51,21 @@ function stripWrappingQuotes(text: string): string {
 
 /** 按句末截断（不硬切半个词） */
 function clampLine(text: string, maxLength: number): string {
-  if (text.length <= maxLength) return text;
-  const window = text.slice(0, maxLength);
+  // Count Unicode code points, and never split a surrogate pair in stored text.
+  const characters = Array.from(text);
+  if (characters.length <= maxLength) return text;
+  const window = characters.slice(0, maxLength).join("");
   const lastStop = Math.max(
     window.lastIndexOf("。"),
     window.lastIndexOf("！"),
     window.lastIndexOf("？"),
     window.lastIndexOf("…"),
   );
-  return (lastStop >= Math.min(20, maxLength - 1) ? window.slice(0, lastStop + 1) : `${window.slice(0, Math.max(0, maxLength - 1))}…`).trim();
+  if (lastStop >= Math.min(20, maxLength - 1)) return window.slice(0, lastStop + 1).trim();
+  // For very short limits, use the available space for speech, not an ellipsis.
+  if (maxLength <= 2) return window.trim();
+  const prefix = characters.slice(0, maxLength - 1).join("");
+  return (normalizeText(prefix) ? `${prefix}…` : window).trim();
 }
 
 /** 清洗单条台词；返回空串表示整条丢弃 */

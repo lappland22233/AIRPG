@@ -5,11 +5,12 @@
  * AI 在协商交易时设定 trigger（reach/talk/kill/collect），引擎在每次提交的派生阶段检查：
  * 满足即派生 PROMISE_FULFILLED + 报酬事件（同一事务落地）；未满足则什么都不做。
  *
- * 纯函数（P1-5）：只读 state / 只产事件。
+ * 只读状态并产生待提交的事件；奖励实例 ID 随事件持久化，重放时不会重新生成。
  */
 
 import type { GameEvent, ProposedEvent } from "@/types";
 import type { GameState } from "./game-state";
+import { uuid } from "@/utils/uuid";
 
 /** 背包里某物品的总数 */
 function countItem(state: GameState, characterId: string, itemId: string): number {
@@ -44,7 +45,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
         break;
       case "talk":
         satisfied = events.some(
-          (event) => event.type === "CHARACTER_TALKED" && String(event.payload.characterId) === trigger.targetId,
+          (event) => event.type === "CHARACTER_TALKED" && event.actorId === player.id && String(event.payload.characterId) === trigger.targetId,
         );
         break;
       case "kill":
@@ -73,7 +74,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
         type: "ITEM_ACQUIRED",
         actorId: player.id,
         targetIds: [],
-        payload: { itemId: reward.itemId, quantity: reward.quantity },
+        payload: { itemId: reward.itemId, quantity: reward.quantity, instanceId: uuid() },
         reason: "履行约定的报酬",
         importance: "B",
       });

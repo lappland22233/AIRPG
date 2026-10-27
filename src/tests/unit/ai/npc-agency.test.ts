@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { decideNpcActions, gateNpcAgencyProposals } from "@/modules/ai/npc-agency";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
-import type { ProposedEvent, WorldDefinition } from "@/types";
+import type { GameEvent, ProposedEvent, WorldDefinition } from "@/types";
 import type { AiConfig } from "@/types";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 
@@ -48,6 +48,32 @@ function proposal(type: string, actorId: string, payload: Record<string, unknown
 }
 
 describe("NPC 自主行动权限", () => {
+  it("传入亲眼目睹的玩家到来、交谈和伤害，隐藏未目睹的内容", async () => {
+    const { state, player, npc } = await gameState();
+    state.world.narrativeConfig.npcProactivity = 1;
+    state.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 1 };
+    const other = [...state.characters.values()].find(c => c.kind === "npc" && c.id !== npc.id)!;
+    other.locationId = player.locationId;
+    const event = (id: string, type: string, payload: Record<string, unknown>, targetIds: string[] = []): GameEvent => ({
+      id, type, timelineId: state.timelineId, turnId: "turn-1", seq: 1, actorId: player.id, targetIds, payload,
+      occurredAt: state.worldTime, sourceActionId: "act", rulesetVersion: state.rulesetVersion, importance: "C",
+    });
+    const events = [
+      event("arrive", "PLAYER_MOVED", { fromLocationId: "secret-origin", toLocationId: npc.locationId, travelMinutes: 9 }),
+      event("talk", "CHARACTER_TALKED", { characterId: other.id, topic: "天气", message: "要下雨了。" }, [other.id]),
+      event("damage", "DAMAGE_APPLIED", { targetId: other.id, amount: 1, damageType: "hit" }, [other.id]),
+      event("private", "PLAYER_INTENT_DECLARED", { intent: "我有秘密计划" }),
+    ];
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ narration: "", proposedEvents: [] }) } }] }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    await decideNpcActions({ state, config, turnId: "turn-1", events });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const context = JSON.parse(body.messages.find((m: { role: string }) => m.role === "user").content);
+    expect(context.playerActionEvents.map((e: GameEvent) => e.id)).toEqual(["arrive", "talk", "damage"]);
+    expect(context.playerActionEvents[0].payload).toEqual({ toLocationId: npc.locationId });
+    expect(JSON.stringify(context)).not.toContain("secret-origin");
+    expect(JSON.stringify(context)).not.toContain("我有秘密计划");
+  });
   it("解析 narration 为空但包含合法事件的自主行动响应", async () => {
     const { state, npc } = await gameState();
     state.world.narrativeConfig.npcProactivity = 1;

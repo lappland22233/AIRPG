@@ -36,10 +36,10 @@ export class AgentBudget {
     if (this.tokens > this.limits.maxTotalTokens || Date.now() - this.startedAt >= this.limits.maxDurationMs) this.fail();
   }
   fail(): never { throw new AiServiceError("agent_budget", "本回合 Agent 预算已耗尽，未完成的提议不会提交"); }
-  claim(role: AiTask, input: number, output: number, signal?: AbortSignal, agentKey?: string): number {
+  claim(role: AiTask, input: number, output: number, signal?: AbortSignal, agentKey?: string, reserveRequests?: number): number {
     this.check(signal);
     // NPC calls are optional; keep room for interaction, narration and validation.
-    const wantedReserve = role === "narration" || role === "world-validation" ? 0 : role === "dialogue" || role === "npcAgency" ? 3 : 2;
+    const wantedReserve = reserveRequests ?? (role === "narration" || role === "world-validation" ? 0 : role === "dialogue" || role === "npcAgency" ? 3 : 2);
     const reserve = Math.min(wantedReserve, Math.max(0, this.limits.maxRequests - 1));
     const key = agentKey ? `${role}:${agentKey}` : role;
     const step = (this.steps.get(key) ?? 0) + 1;
@@ -101,7 +101,7 @@ export async function runAgent(input: {
   scope: { worldId: string; timelineId: string; turnId: string };
   messages: ChatMessage[]; tools: AgentToolset; budget: AgentBudget; signal?: AbortSignal;
   validateFinal?: (content: string) => unknown;
-  promptVersion: string; maxTokens?: number; onDelta?: (delta: string) => void; agentKey?: string;
+  promptVersion: string; maxTokens?: number; onDelta?: (delta: string) => void; agentKey?: string; reserveRequests?: number;
 }): Promise<{ content: string; logs: RequestLog[]; messages: ChatMessage[] }> {
   const { config, task, budget, tools } = input;
   const model = modelNameForTask(config, task);
@@ -128,7 +128,7 @@ export async function runAgent(input: {
     const inputTokens = estimateTokens(stableStringify({ messages, tools: native ? tools.definitions : [] }));
     const contextWindow = config.modelProfile.contextWindow ?? 32000;
     if (inputTokens + maxTokens > contextWindow) throw new AiServiceError("context_overflow", "Agent 上下文超限，请减少查询范围或缩短世界核心设定");
-    const step = budget.claim(task, inputTokens, maxTokens, input.signal, input.agentKey);
+    const step = budget.claim(task, inputTokens, maxTokens, input.signal, input.agentKey, input.reserveRequests);
     const request: AdapterChatRequest = {
       model, messages: structuredClone(messages), tools: native ? tools.definitions : undefined,
       temperature: config.temperature, topP: config.topP, reasoningEffort: reasoningEffortForTask(config, task),

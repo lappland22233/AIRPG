@@ -5,6 +5,7 @@ import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { countInInventory } from "@/modules/engine/inventory-engine";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import type { WorldDefinition } from "@/types";
 import { buildTradePrompt, normalizeTradeDeal } from "@/modules/ai/trade-service";
 
@@ -43,6 +44,54 @@ describe("协商交易的原子结算", () => {
     await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
     expect(countInInventory(runtime.getPlayer()!, "trade-reward")).toBe(2);
     expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(97);
+  });
+
+  it("承诺奖励的装备实例重放后与装备引用保持一致", async () => {
+    const reward = world.items.find((item) => item.maxStack === 1 && item.equipSlot)!;
+    await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: {
+      terms: {}, promise: { description: "去码头", trigger: { kind: "reach", targetId: world.locations[1].id }, rewardItems: [{ itemId: reward.id, quantity: 1 }] },
+    } });
+    const result = await runtime.submit({ type: "move", actorId: playerId, parameters: { toLocationId: world.locations[1].id } });
+    const acquired = result.events.find((event) => event.type === "ITEM_ACQUIRED" && event.payload.itemId === reward.id)!;
+    expect(typeof acquired.payload.instanceId).toBe("string");
+    const instanceId = String(acquired.payload.instanceId);
+    await runtime.submit({ type: "equip", actorId: playerId, parameters: { itemId: reward.id } });
+    expect(runtime.getPlayer()!.equipment[reward.equipSlot!]).toBe(instanceId);
+
+    // Force a complete event replay, rather than trusting a snapshot taken after acquisition.
+    const snapshots = await snapshotsRepository.byTimeline(runtime.timelineId);
+    await snapshotsRepository.deleteMany(snapshots.map((snapshot) => snapshot.id));
+    const loaded = (await GameRuntime.load(world.id, runtime.timelineId))!;
+    expect(loaded.getPlayer()!.equipment[reward.equipSlot!]).toBe(instanceId);
+    expect(loaded.getState().itemInstances.get(instanceId)).toEqual(runtime.getState().itemInstances.get(instanceId));
+    await loaded.submit({ type: "unequip", actorId: playerId, parameters: { slot: reward.equipSlot } });
+    expect(loaded.getPlayer()!.inventory.some((slot) => slot.instanceId === instanceId)).toBe(true);
+  });
+
+  it("只有玩家与目标交谈才兑现交谈承诺", async () => {
+    const other = createNpcCharacter(world, runtime.timelineId, { name: "旁人", locationId: world.locations[0].id });
+    await runtime.spawnCharacter(other);
+    await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: {
+      terms: {}, promise: { description: "与商人交谈", trigger: { kind: "talk", targetId: npcId }, rewardGold: 5 },
+    } });
+    const proposal = await runtime.submitProposals({ actionId: "npc-talk", turnId: "npc-talk-turn", events: [{
+      type: "CHARACTER_TALKED", actorId: other.id, targetIds: [npcId], payload: { characterId: npcId, topic: "天气" }, reason: "NPC 交谈", importance: "C",
+    }] });
+    expect(proposal.committed).toBe(true);
+    expect(runtime.getState().promises[0].status).toBe("pending");
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(100);
+    await runtime.submit({ type: "talk", actorId: playerId, targetIds: [npcId], parameters: { topic: "约定" } });
+    expect(runtime.getState().promises[0].status).toBe("fulfilled");
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(105);
+  });
+
+  it("双向金币交易的事件余额反映前面已支付的金额", async () => {
+    const result = await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: {
+      terms: { giveGold: 10, receiveGold: 5 },
+    } });
+    const goldEvents = result.events.filter((event) => event.type === "GOLD_CHANGED");
+    expect(goldEvents.map((event) => [event.payload.delta, event.payload.balanceAfter])).toEqual([[-10, 90], [5, 95]]);
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(95);
   });
 
   it("后续条款校验失败时不会留下货币变动、草拟定义或承诺", async () => {

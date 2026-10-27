@@ -10,6 +10,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { checksumOf } from "@/db/checksum";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
@@ -25,7 +26,7 @@ import {
   saveService,
   validateSaveFile,
 } from "@/modules/save";
-import type { WorldDefinition } from "@/types";
+import type { SummaryRecord, WorldDefinition } from "@/types";
 import type { AiConfig } from "@/types/ai";
 
 let world: WorldDefinition;
@@ -218,6 +219,40 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     expect(branchEvents2.some((e) => e.seq === branchSeq + 1)).toBe(true);
     const parentFinal = await eventsRepository.byTimeline(timelineId);
     expect(parentFinal.length).toBe(parentBefore.length);
+  });
+
+  it("分支只复制完整落在事件范围内的摘要，并重映射保留的来源", async () => {
+    await setup(3);
+    const events = (await eventsRepository.byTimeline(timelineId)).sort((a, b) => a.seq - b.seq);
+    const first = events[0];
+    const branchSeq = events[Math.floor(events.length / 2)].seq;
+    const lastSeq = events.at(-1)!.seq;
+    expect(branchSeq).toBeLessThan(lastSeq);
+    const makeSummary = (id: string, fromSeq: number, toSeq: number, sourceEventIds: string[]): SummaryRecord => ({
+      id, worldId, timelineId, fromSeq, toSeq, sourceEventIds,
+      turnRange: [first.turnId, events.at(-1)!.turnId], content: id, keyFacts: [], createdAt: 1,
+    });
+    const summaries = [
+      makeSummary("past", first.seq, branchSeq, [first.id]),
+      makeSummary("cross-no-source", branchSeq, lastSeq, []),
+      makeSummary("cross-old-source", branchSeq, lastSeq, [first.id]),
+      makeSummary("future-no-source", branchSeq + 1, lastSeq, []),
+      makeSummary("past-head", lastSeq, lastSeq + 5, []),
+    ];
+    await summariesRepository.putMany(summaries);
+
+    const branch = await createBranch(worldId, timelineId, branchSeq);
+    const copies = await summariesRepository.byTimeline(branch.id);
+    expect(copies.map((summary) => summary.content)).toEqual(["past"]);
+    const branchEvents = await eventsRepository.byTimeline(branch.id);
+    expect(copies[0].sourceEventIds).toEqual([branchEvents.find((event) => event.seq === first.seq)!.id]);
+    expect(copies[0].sourceEventIds).not.toContain(first.id);
+    expect((await summariesRepository.byTimeline(timelineId)).map((summary) => summary.id).sort()).toEqual(summaries.map((summary) => summary.id).sort());
+
+    // An out-of-range branch request must not copy a summary past the actual event head either.
+    const wholeBranch = await createBranch(worldId, timelineId, lastSeq + 10);
+    const wholeCopies = await summariesRepository.byTimeline(wholeBranch.id);
+    expect(wholeCopies.map((summary) => summary.content).sort()).toEqual(["cross-no-source", "cross-old-source", "future-no-source", "past"].sort());
   });
 
   it("导出不含 API 密钥；八步校验；篡改被拒；导入为新副本且状态一致", async () => {

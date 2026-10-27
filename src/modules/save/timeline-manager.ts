@@ -148,6 +148,7 @@ export async function createBranch(
 
   const eventIdMap = new Map<string, string>(kept.map((event) => [event.id, uuid()]));
   const copiedEvents: GameEvent[] = kept.map((event) => remapEventReferences(event, worldId, newTimelineId, eventIdMap));
+  const lastSeq = copiedEvents.reduce((max, event) => Math.max(max, event.seq), 0);
 
   const timeline: TimelineMeta = {
     id: newTimelineId,
@@ -177,10 +178,11 @@ export async function createBranch(
   }
   if (memoryCopies.length > 0) await memoriesRepository.putMany(memoryCopies);
 
-  // 摘要：同上
+  // 摘要的正文覆盖整个区间，不能仅靠关键事件来源判断是否跨过分支点。
   const summaries = await summariesRepository.byTimeline(sourceTimelineId);
   const summaryCopies = [];
   for (const s of summaries) {
+    if (s.toSeq > lastSeq) continue;
     const mapped = s.sourceEventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
     if (s.sourceEventIds.length > 0 && mapped.length !== s.sourceEventIds.length) continue;
     summaryCopies.push({ ...deepClone(s), id: uuid(), worldId, timelineId: newTimelineId, sourceEventIds: mapped });
@@ -189,7 +191,6 @@ export async function createBranch(
 
   // 状态头（turnCount 由事件推导），随后事件回放重建并落库
   const world = await worldsRepository.get(worldId);
-  const lastSeq = copiedEvents.reduce((max, e) => Math.max(max, e.seq), 0);
   await gameStatesRepository.putHead({
     id: GameStatesRepository.headId(worldId, newTimelineId),
     worldId,

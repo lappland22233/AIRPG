@@ -26,7 +26,7 @@ export const WORLD_TOOLS = [
   tool("read_events", "按精确来源事件 ID 查证，不能读其他时间线或未来事件。", { ids: strings }, ["ids"]),
   tool("search_entities", "查询角色、地点、物品定义、物品实例、任务、阵营、货币；重名返回候选。", { query: str, kind: { type: "string", enum: ["character", "location", "item", "instance", "quest", "faction", "currency"] }, ownerId: str, locationId: str, ...page }),
   tool("read_entity", "按类型和 ID 读取实体。item 是定义，instance 是实例。大对象可用 path（相对JSON Pointer，如 /alive）按字段读取。", { path: str, kind: { type: "string", enum: ["character", "location", "item", "instance", "quest", "faction", "currency"] }, id: str }, ["kind", "id"]),
-  tool("read_world", "读取世界规则、剧情基线、路线或 settings（geography 地理、socialStructure 社会结构、attributeDefinitions 属性定义）。大对象可用 path（相对JSON Pointer，如 /formulas/maxHp）按字段读取。", { path: str, section: { type: "string", enum: ["rules", "lore", "story", "routes", "settings"] }, locationId: str }, ["section"]),
+  tool("read_world", "读取世界规则、剧情基线、路线或 settings（geography 地理、socialStructure 社会结构、attributeDefinitions 属性定义）。大对象可用 path（相对JSON Pointer，如 /formulas/maxHp）按字段读取；路线支持分页。", { path: str, section: { type: "string", enum: ["rules", "lore", "story", "routes", "settings"] }, locationId: str, ...page }, ["section"]),
   tool("event_schema", "查看可提议事件类型；指定 type 时返回完整载荷 Schema 和权限。", { type: str, ...page }),
   tool("reserve_id", "为新建角色、地点、物品定义或物品实例分配本地 ID；不创建世界实体。相同 key 始终返回相同 ID。", { kind: { type: "string", enum: ["character", "location", "item", "instance"] }, key: str }, ["kind", "key"]),
   tool("preview_events", "只读顺序校验与预演候选事件。允许后续引用已通过的新增实体，拒绝项不会变成事实。", { events: { type: "array", maxItems: 20, items: { type: "object" } } }, ["events"]),
@@ -83,13 +83,26 @@ export function createWorldTools(input: {
   const visibleMemory = (m: MemoryRecord) => m.worldId === state.worldId && m.timelineId === state.timelineId
     && m.status === "active" && (!restricted || knownFactIds.has(m.id) || m.sourceEventIds.some(id => knownEventIds.has(id)));
   const visibleCharacter = (id: string) => !restricted || actors.some(actor => actor.id === id || (actor.locationId === state.characters.get(id)?.locationId));
+  // The player's discovered map is not evidence of what another character knows.
+  // A knowledge record can name an entity directly, or point to an active,
+  // same-timeline memory whose structured entity references name it.
+  const actorKnowsEntity = (id: string) => actors.some(actor => actor.knowledge.some(knowledge => {
+    // A rumor or speculation cannot authorize a read of the authoritative map.
+    if (knowledge.knowledgeKind !== "certain") return false;
+    if (knowledge.factId === id) return true;
+    const memory = memoryService.index.get(knowledge.factId);
+    return !!memory && memory.worldId === state.worldId && memory.timelineId === state.timelineId && memory.status === "active"
+      && memory.factKind === "certain"
+      && (memory.subjectIds.includes(id) || memory.relatedEntityIds.includes(id));
+  }));
+  const visibleLocation = (id: string) => !restricted || actors.some(actor => actor.locationId === id) || actorKnowsEntity(id);
   const entityList = (kind: string): Array<{ id: string; name: string; data: unknown; path: string }> => {
     switch (kind) {
       case "character": return [...state.characters.values()].filter(c => visibleCharacter(c.id)).map(c => ({ id: c.id, name: c.name,
         data: restricted ? { id: c.id, name: c.name, description: c.description, alive: c.alive, locationId: c.locationId,
           ...(actors.some(a => a.id === c.id) ? { personality: c.personality, knowledge: c.knowledge, inventory: c.inventory, relationships: c.relationships } : {}) } : c,
         path: `/entities/character/${escapePointer(c.id)}` }));
-      case "location": return state.world.locations.filter(l => !restricted || actors.some(a => a.locationId === l.id) || state.locationRuntime.get(l.id)?.discovered).map(l => ({ id: l.id, name: l.name, data: l, path: `/entities/location/${escapePointer(l.id)}` }));
+      case "location": return state.world.locations.filter(l => visibleLocation(l.id)).map(l => ({ id: l.id, name: l.name, data: l, path: `/entities/location/${escapePointer(l.id)}` }));
       case "item": return state.world.items.map(i => ({ id: i.id, name: i.name, data: i, path: `/entities/item/${escapePointer(i.id)}` }));
       case "instance": return [...state.itemInstances.values()].filter(i => !restricted || actors.some(a => a.id === i.ownerId) || (i.locationId && actors.some(a => a.locationId === i.locationId))).map(i => ({ id: i.id, name: state.world.items.find(d => d.id === i.itemId)?.name ?? i.itemId, data: i, path: `/entities/instance/${escapePointer(i.id)}` }));
       case "quest": return restricted ? [] : [...state.quests.values()].map(q => ({ id: q.id, name: q.title, data: q, path: `/entities/quest/${escapePointer(q.id)}` }));
@@ -152,8 +165,11 @@ export function createWorldTools(input: {
         case "read_world": {
           const section = String(args.section);
           if (section === "routes") {
-            const visible = (id: string) => !restricted || selected.some(actor => actor.locationId === id) || state.locationRuntime.get(id)?.discovered === true;
-            return paged(state.world.connections.filter(c => visible(c.fromId) && visible(c.toId) && (!args.locationId || c.fromId === args.locationId || c.toId === args.locationId)));
+            // Knowing both endpoints alone does not establish knowledge of a secret route.
+            return paged(state.world.connections.map((connection, index) => ({ connection, index }))
+              .filter(({ connection: c }) => (!restricted || (actorKnowsEntity(c.id) && visibleLocation(c.fromId) && visibleLocation(c.toId)))
+                && (!args.locationId || c.fromId === args.locationId || c.toId === args.locationId))
+              .map(({ connection, index }) => ({ ...connection, evidencePath: `/world/connections/${index}` })));
           }
           if (section === "settings") {
             const settings = { geography: state.world.geography, socialStructure: state.world.socialStructure, attributeDefinitions: state.world.attributeDefinitions };

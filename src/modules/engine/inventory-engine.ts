@@ -326,7 +326,7 @@ export function buildTradeEvents(
     events.push({
       type: "GOLD_CHANGED",
       actorId: characterId,
-      payload: { currencyId, delta: receiveGold, reason: tradeReason, balanceAfter: (c.currencies[currencyId] ?? 0) + receiveGold },
+      payload: { currencyId, delta: receiveGold, reason: tradeReason, balanceAfter: (c.currencies[currencyId] ?? 0) - giveGold + receiveGold },
       reason: tradeReason,
       importance: "B",
     });

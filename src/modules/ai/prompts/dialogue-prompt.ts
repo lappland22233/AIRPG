@@ -27,7 +27,7 @@ import {
   type PromptMessage,
 } from "./shared";
 
-export const DIALOGUE_PROMPT_VERSION = "dialogue-v3";
+export const DIALOGUE_PROMPT_VERSION = "dialogue-v4";
 
 /** 单回合最多几条台词（超过后由本地守卫截断） */
 export const MAX_DIALOGUE_LINES = 3;

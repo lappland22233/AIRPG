@@ -47,7 +47,7 @@ export function dialogueStyleDirectives(config: NarrativeConfig): string {
     ratio <= 0.2
       ? "对白克制：本轮最多 1 人开口。"
       : ratio >= 0.6
-        ? "对白密集：可以有 2~3 人开口，但仍要一人一句。"
+        ? "对白密集：可以有 2~3 人开口，但每人仍只返回一条台词。"
         : "对白适中：1~2 人开口即可。";
   const lines = [`【对白密度】${density}`];
   if (config.npcProactivity >= 0.7) lines.push("NPC 主动：可以搭话、试探、催促或提出条件；决定仍留给玩家。");

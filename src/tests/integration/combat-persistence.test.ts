@@ -10,7 +10,7 @@ import { resetDatabase, startTemplateWorld, testWorld } from "@/tests/helpers/en
 
 const enemyId = "combat-persistence-enemy";
 const questId = "combat-kill-quest";
-async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; killQuest?: boolean; allowExit?: boolean; statusPotion?: number; vitalitySkill?: boolean; allySkill?: boolean } = {}) {
+async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; killQuest?: boolean; allowExit?: boolean; statusPotion?: number; vitalitySkill?: boolean; vitalitySelfDamage?: boolean; allySkill?: boolean } = {}) {
   const world = testWorld();
   world.npcs = [];
   world.quests = options.killQuest ? [{
@@ -37,7 +37,8 @@ async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: num
     world.ruleset.formulas.damage = "150";
     world.ruleset.formulas.hitChance = "100";
     world.skills.push({ id: "vitality-skill", name: "坚韧治疗", description: "", type: "active", target: "self", maxLevel: 1,
-      effects: [{ kind: "attributeBonus", attribute: "constitution", amount: 10, temporary: true, durationTurns: 2 }, { kind: "heal", amount: 100 }] });
+      effects: [{ kind: "attributeBonus", attribute: "constitution", amount: 10, temporary: true, durationTurns: 2 }, { kind: "heal", amount: 100 },
+        ...(options.vitalitySelfDamage ? [{ kind: "damage" as const, amount: 150 }] : [])] });
     world.initialSkills = [...(world.initialSkills ?? []), { skillId: "vitality-skill", level: 1 }];
   }
   if (options.allySkill) {
@@ -95,6 +96,17 @@ describe("战斗真实提交、恢复与事务", () => {
     expect(result.events.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === playerId)).toBe(false);
     expect(runtime.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
     expect(runtime.getCombat()?.status).toBe("active");
+    const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(loaded.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
+  });
+
+  it("同一战斗技能按顺序增益、治疗和伤害，提交及刷新后仍存活", async () => {
+    const { runtime, playerId } = await setup({ ap: 2, vitalitySkill: true, vitalitySelfDamage: true });
+    await runtime.startCombat([enemyId]);
+    const result = await runtime.combatAct({ actorId: playerId, kind: "skill", skillId: "vitality-skill" });
+    expect(result.events.find(event => event.type === "DAMAGE_APPLIED" && event.payload.targetId === playerId)?.payload.hpAfter).toBe(50);
+    expect(result.events.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === playerId)).toBe(false);
+    expect(runtime.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
     const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
     expect(loaded.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
   });

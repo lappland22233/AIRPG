@@ -30,6 +30,26 @@ function mockChannels(payloads: Record<string, unknown[]>) {
 beforeEach(async () => { await resetDatabase(); resetAiSessionStateForTests(); vi.mocked(validateCurrentTurnWithAgent).mockReset().mockResolvedValue({ findings: [] }); });
 afterEach(() => vi.unstubAllGlobals());
 describe("runtime role orchestration", () => {
+  it("对话请求携带口语指导、角色个性与最近交谈，并保留独立角色边界", async () => {
+    const input = fixture();
+    input.npc.personality = "寡言的船匠，对熟人说话直接";
+    input.action.parameters.message = "这东西还能修吗？";
+    input.state.world.narrativeConfig.dialogueRatio = 0.8;
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "能，我先瞧瞧。" }] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate({ ...input, narrativeHistory: [{ turnId: "old", narration: "", eventTypes: [], targetCharacterIds: [input.npc.id], playerMessage: "你会修船吗？", dialogue: [{ characterId: input.npc.id, text: "会一点。" }] }] });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const system = body.messages.filter((message: { role: string }) => message.role === "system").map((message: { content: string }) => message.content).join("\n");
+    const context = body.messages.find((message: { role: string }) => message.role === "user").content;
+    expect(system).toContain("像这个人当面说话");
+    expect(system).toContain("方言、粗口、现代网络词");
+    expect(system).toContain("不能替玩家决定");
+    expect(system).toContain("每人仍只返回一条台词");
+    expect(context).toContain("寡言的船匠，对熟人说话直接");
+    expect(context).toContain("你会修船吗？");
+    expect(context).toContain("这东西还能修吗？");
+    expect(result.response.dialogue?.[0].text).toBe("能，我先瞧瞧。");
+    expect(result.logs[0].promptVersion).toBe("runtime-agent-v3/dialogue");
+  });
   it("sends each role's configured output limit through the Agent runtime", async () => {
     const input = fixture();
     input.config.taskMaxOutputTokens = { dialogue: 5000, interaction: 12000, narration: 9000 };

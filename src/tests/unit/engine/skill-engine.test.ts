@@ -124,6 +124,17 @@ describe("主动技能统一结算", () => {
     expect(() => buildSkillEvents(f.state, f.player.id, f.skill.id, undefined, f.random, [])).toThrow(/前置/);
   });
 
+  it("结束的战斗不覆盖当前队伍阵营，进行中的战斗仍使用战斗阵营", () => {
+    const f = fixture();
+    f.state.party.push(f.enemy.id);
+    expect(() => buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat)).toThrow(/阵营/);
+    f.combat.status = "won";
+    expect(buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat)
+      .some(event => event.type === "CHARACTER_HEALED" && event.payload.targetId === f.enemy.id)).toBe(true);
+    f.state.party = [f.player.id];
+    expect(() => buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat)).toThrow(/阵营/);
+  });
+
   it("临时加成按来源撤销，刷新不叠层，施法本次不扣持续时间", () => {
     const f = fixture({ cooldownTurns: 0, effects: [{ kind: "attributeBonus", attribute: "strength", amount: 3, temporary: true, durationTurns: 2 }] });
     f.player.temporaryBonuses.strength = 2;

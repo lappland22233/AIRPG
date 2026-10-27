@@ -1,8 +1,8 @@
 /** 战斗伤害与击败事实。新事件固定结算方式，重放不读取后来修改的世界规则。 */
-import type { CharacterState, ProposedEvent } from "@/types";
+import type { CharacterState, GameEvent, ProposedEvent } from "@/types";
 import type { CombatState } from "@/types/combat-session";
 import type { GameState } from "./game-state";
-import { createNpcCharacter } from "./character-factory";
+import { applyEvent, cloneGameState } from "./game-state";
 
 export function canFight(character: CharacterState | undefined): boolean {
   return !!character && character.alive && character.hp > 0 && character.actionState !== "incapacitated" && character.actionState !== "dead";
@@ -39,8 +39,18 @@ export function buildDamageEvents(
 
 /** 仅用于新提交；为 AI/插件及旧攻击入口补齐权威伤害模式与击败事实。 */
 export function normalizeDamageEvents(state: GameState, proposed: ProposedEvent[]): ProposedEvent[] {
-  const shadow = { ...state, characters: new Map([...state.characters].map(([id, c]) => [id, { ...c }])) };
+  if (!proposed.some((event) => event.type === "DAMAGE_APPLIED")) return proposed;
+  let shadow = cloneGameState(state);
   const result: ProposedEvent[] = [];
+  // These core reducers can change HP, derived maximum HP, or the characters and
+  // equipment used to calculate them. Run them in order, without touching the
+  // authoritative draft or invoking plugin reducers during this preview.
+  const shadowTypes = new Set([
+    "CHARACTER_SPAWNED", "NPC_ADDED", "ITEM_ADDED", "ITEM_ACQUIRED", "ITEM_REMOVED", "ITEM_CONSUMED",
+    "ITEM_EQUIPPED", "ITEM_UNEQUIPPED", "LEVEL_UP", "STATUS_EFFECT_ADDED", "STATUS_EFFECT_REMOVED",
+    "CHARACTER_ACTION_COMPLETED", "CHARACTER_HEALED", "CHARACTER_DIED", "CHARACTER_INCAPACITATED",
+    "CHARACTER_RECOVERED", "CHARACTER_REVIVED",
+  ]);
   for (let index = 0; index < proposed.length; index += 1) {
     const event = proposed[index];
     if (event.type === "DAMAGE_APPLIED") {
@@ -64,33 +74,17 @@ export function normalizeDamageEvents(state: GameState, proposed: ProposedEvent[
       }
     } else {
       result.push(event);
-      if (event.type === "CHARACTER_SPAWNED") {
-        const character = event.payload.character as CharacterState | undefined;
-        if (character?.id) shadow.characters.set(character.id, { ...character });
-      } else if (event.type === "NPC_ADDED") {
-        const id = String(event.payload.newNpcId ?? "");
-        if (id && !shadow.characters.has(id)) {
-          const rawLevel = Number(event.payload.level);
-          const npc = createNpcCharacter(state.world, state.timelineId, {
-            id, name: String(event.payload.name ?? ""), locationId: String(event.payload.locationId ?? ""),
-            description: String(event.payload.description ?? ""),
-            level: Number.isFinite(rawLevel) ? Math.min(state.world.ruleset.formulas.levelCap, Math.max(1, Math.floor(rawLevel))) : 1,
-          });
-          shadow.characters.set(id, npc);
-        }
-      }
-      const targetId = String(event.payload.characterId ?? event.payload.targetId ?? "");
-      const target = shadow.characters.get(targetId);
-      if (!target) continue;
-      if (event.type === "CHARACTER_DIED") {
-        target.hp = 0; target.alive = false; target.actionState = "dead";
-      } else if (event.type === "CHARACTER_INCAPACITATED" && target.alive) {
-        target.hp = 0; target.actionState = "incapacitated";
-      } else if (event.type === "CHARACTER_HEALED") {
-        target.hp = Math.min(target.maxHp, target.hp + Math.max(0, Number(event.payload.amount)));
-        if (target.alive && target.hp > 0 && target.actionState === "incapacitated") target.actionState = "idle";
-      } else if (event.type === "CHARACTER_RECOVERED" && target.alive && target.actionState === "incapacitated") {
-        target.hp = Math.min(target.maxHp, Math.max(1, Math.floor(Number(event.payload.hp ?? 1)))); target.actionState = "idle";
+      if (!shadowTypes.has(event.type)) continue;
+      // A failed proposal must not affect normalization of subsequent proposals.
+      const candidate = cloneGameState(shadow);
+      const preview: GameEvent = { ...event, id: `damage-preview-${index}`, timelineId: state.timelineId,
+        turnId: "damage-preview", seq: 0, targetIds: event.targetIds ?? [], occurredAt: candidate.worldTime,
+        sourceActionId: "damage-preview", rulesetVersion: candidate.rulesetVersion };
+      try {
+        applyEvent(candidate, preview);
+        shadow = candidate;
+      } catch {
+        // The normal transaction path will reject or drop this proposal.
       }
     }
   }

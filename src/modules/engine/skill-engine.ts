@@ -116,8 +116,8 @@ export function buildSkillEvents(state: GameState, actorId: string, skillId: str
   const target = state.characters.get(targetId ?? (mode !== "enemy" ? actorId : ""));
   if (!target?.alive || target.hp <= 0 || target.actionState === "incapacitated") throw new Error("技能目标不存在或无法接受技能");
   if (actor.locationId !== target.locationId) throw new Error("技能目标不在同一地点");
-  const self = combat?.participants.find((participant) => participant.characterId === actorId);
-  const opponent = combat?.participants.find((participant) => participant.characterId === target.id);
+  const self = combat?.status === "active" ? combat.participants.find((participant) => participant.characterId === actorId) : undefined;
+  const opponent = combat?.status === "active" ? combat.participants.find((participant) => participant.characterId === target.id) : undefined;
   if (combat?.status === "active" && (!self || !opponent)) throw new Error("技能目标必须是本场战斗参与者");
   const allies = new Set([actorId, ...state.party, ...[...state.characters.values()].filter((character) => character.kind === "player").map((character) => character.id)]);
   const sameSide = self && opponent ? self.side === opponent.side : allies.has(actorId) && allies.has(target.id);

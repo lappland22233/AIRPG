@@ -10,7 +10,7 @@ import { resetDatabase, startTemplateWorld, testWorld } from "@/tests/helpers/en
 
 const enemyId = "combat-persistence-enemy";
 const questId = "combat-kill-quest";
-async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; killQuest?: boolean; allowExit?: boolean } = {}) {
+async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; killQuest?: boolean; allowExit?: boolean; statusPotion?: number; vitalitySkill?: boolean; allySkill?: boolean } = {}) {
   const world = testWorld();
   world.npcs = [];
   world.quests = options.killQuest ? [{
@@ -27,6 +27,24 @@ async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: num
   world.ruleset.formulas.damage = "4";
   world.ruleset.formulas.hitChance = "98";
   world.ruleset.formulas.critChance = 0;
+  if (options.statusPotion) {
+    world.items.push({ id: "status-potion", name: "状态药水", category: "消耗品", description: "", rarity: "common", weight: 1,
+      maxStack: 10, currencyId: world.currencies[0].id, unique: false, tradeable: true, droppable: true, consumable: true,
+      useEffects: [{ kind: "addStatus", effectId: "potion-status", durationTurns: options.statusPotion }] });
+  }
+  if (options.vitalitySkill) {
+    world.ruleset.formulas.maxHp = "10 * constitution";
+    world.ruleset.formulas.damage = "150";
+    world.ruleset.formulas.hitChance = "100";
+    world.skills.push({ id: "vitality-skill", name: "坚韧治疗", description: "", type: "active", target: "self", maxLevel: 1,
+      effects: [{ kind: "attributeBonus", attribute: "constitution", amount: 10, temporary: true, durationTurns: 2 }, { kind: "heal", amount: 100 }] });
+    world.initialSkills = [...(world.initialSkills ?? []), { skillId: "vitality-skill", level: 1 }];
+  }
+  if (options.allySkill) {
+    world.skills.push({ id: "ally-heal", name: "治疗盟友", description: "", type: "active", target: "ally", maxLevel: 1,
+      effects: [{ kind: "heal", amount: 20 }] });
+    world.initialSkills = [...(world.initialSkills ?? []), { skillId: "ally-heal", level: 1 }];
+  }
   const runtime = await startTemplateWorld(world);
   const playerId = runtime.getPlayer()!.id;
   const enemy = createNpcCharacter(world, runtime.timelineId, {
@@ -45,6 +63,57 @@ function combatEffects(events: Array<{ type: string; payload: Record<string, unk
 describe("战斗真实提交、恢复与事务", () => {
   beforeEach(async () => { await resetDatabase(); vi.spyOn(Date, "now").mockReturnValue(1); });
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([1, 2])("消耗品状态持续 %s 次后续本人行动：探索和战斗均可刷新恢复", async duration => {
+    for (const inCombat of [false, true]) {
+      const { runtime, playerId } = await setup({ ap: 1, statusPotion: duration });
+      await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId: "status-potion", quantity: 1 } });
+      if (inCombat) {
+        await runtime.startCombat([enemyId]);
+        await runtime.combatAct({ actorId: playerId, kind: "item", itemId: "status-potion" });
+      } else {
+        await runtime.submit({ type: "use_item", actorId: playerId, parameters: { itemId: "status-potion" } });
+      }
+      expect(runtime.getPlayer()!.statusEffects.find(effect => effect.effectId === "potion-status")?.remainingTurns).toBe(duration);
+      const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+      expect(loaded.getPlayer()!.statusEffects.find(effect => effect.effectId === "potion-status")?.remainingTurns).toBe(duration);
+      if (inCombat) await loaded.combatAct({ actorId: playerId, kind: "attack", targetId: enemyId });
+      else await loaded.submit({ type: "attempt", actorId: playerId, parameters: { intent: "观察" } });
+      const effect = loaded.getPlayer()!.statusEffects.find(entry => entry.effectId === "potion-status");
+      expect(effect?.remainingTurns).toBe(duration === 1 ? undefined : 1);
+    }
+  });
+
+  it("生命上限增益与治疗先于敌方伤害结算，不会误判死亡", async () => {
+    const { runtime, playerId } = await setup({ ap: 1, vitalitySkill: true });
+    expect(runtime.getPlayer()).toMatchObject({ hp: 100, maxHp: 100 });
+    await runtime.startCombat([enemyId]);
+    const planned = planCombatTurn(runtime.getState(), runtime.getCombat()!, { actorId: playerId, kind: "skill", skillId: "vitality-skill" },
+      new SeedableRandom(runtime.serialize().combatRandomState!), [], () => undefined);
+    expect(planned.events.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === playerId)).toBe(false);
+    const result = await runtime.combatAct({ actorId: playerId, kind: "skill", skillId: "vitality-skill" });
+    expect(result.events.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === playerId)).toBe(false);
+    expect(runtime.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
+    expect(runtime.getCombat()?.status).toBe("active");
+    const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(loaded.getPlayer()).toMatchObject({ hp: 50, maxHp: 200, alive: true });
+  });
+
+  it("战斗结束后招募原对手，可按当前队伍阵营治疗", async () => {
+    const { runtime, playerId } = await setup({ deathEnabled: false, enemyHp: 1, allySkill: true });
+    await runtime.startCombat([enemyId]);
+    for (let action = 0; action < 3 && runtime.getCombat()?.status === "active"; action++) {
+      await runtime.combatAct({ actorId: playerId, kind: "attack", targetId: enemyId });
+    }
+    expect(runtime.getCombat()?.status).toBe("won");
+    await runtime.submit({ type: "recruit_companion", actorId: playerId, parameters: { characterId: enemyId } });
+    expect(runtime.getState().party).toContain(enemyId);
+    const result = await runtime.submit({ type: "use_skill", actorId: playerId, targetIds: [enemyId], parameters: { skillId: "ally-heal" } });
+    expect(result.events.some(event => event.type === "CHARACTER_HEALED" && event.payload.targetId === enemyId)).toBe(true);
+    expect(runtime.getState().characters.get(enemyId)?.hp).toBe(21);
+    const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(loaded.getState().characters.get(enemyId)?.hp).toBe(21);
+  });
 
   it("中途快照刷新保留AP、行动者、防御与随机状态，后续结算使用同一随机序列", async () => {
     const { runtime, playerId } = await setup();

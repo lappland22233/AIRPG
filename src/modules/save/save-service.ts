@@ -14,6 +14,7 @@ import type {
   SaveDiagnostics,
   SaveFile,
   SaveImportResult,
+  Snapshot,
   SerializedGameState,
   TimelineMeta,
   WorldId,
@@ -31,7 +32,7 @@ import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
 import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
 import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
 import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
-import { createEmptyState, serializeState } from "@/modules/engine/game-state";
+import { createEmptyState, deserializeState, serializeState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { computeSaveChecksum, validateSaveFile } from "./save-validator";
@@ -281,16 +282,21 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     timelineId: mapTimeline(s.timelineId),
     sourceEventIds: remapEventIds(s.sourceEventIds),
   }));
-  const snapshots = await Promise.all(save.snapshots.map(async (snapshot) => {
-    const timelineId = mapTimeline(snapshot.timelineId);
-    const valid = await checksumOf(snapshot.state) === snapshot.checksum;
-    const state = remapSnapshotState(snapshot.state, newWorldId, timelineId, eventIdMap);
-    return {
-      ...deepClone(snapshot), id: `snap_${uuid()}`, worldId: newWorldId, timelineId, state,
-      // 保持损坏快照无效；新的副本在 ID 变换后重新校验。
-      checksum: valid ? await checksumOf(state) : snapshot.checksum,
-    };
+  const remappedSnapshots = await Promise.all(save.snapshots.map(async (snapshot): Promise<Snapshot | undefined> => {
+    try {
+      if (await checksumOf(snapshot.state) !== snapshot.checksum) return undefined;
+      const timelineId = mapTimeline(snapshot.timelineId);
+      const state = remapSnapshotState(snapshot.state, newWorldId, timelineId, eventIdMap);
+      // 与运行时加载使用同一结构检查，不能把摘要正确但无法恢复的快照重新签名。
+      deserializeState(state, world, timelineId);
+      return { ...deepClone(snapshot), id: `snap_${uuid()}`, worldId: newWorldId, timelineId, state, checksum: await checksumOf(state) };
+    } catch {
+      return undefined;
+    }
   }));
+  const snapshots = remappedSnapshots.filter((snapshot): snapshot is Snapshot => snapshot !== undefined);
+  const skippedSnapshots = remappedSnapshots.length - snapshots.length;
+  if (skippedSnapshots > 0) warnings.push(`已跳过 ${skippedSnapshots} 个损坏的历史快照，将从有效快照或事件日志恢复`);
   const narrativeHistory = save.narrativeHistory.map((n) => ({
     ...deepClone(n),
     id: uuid(),

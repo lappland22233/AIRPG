@@ -4,7 +4,7 @@ import { startCombat } from "@/modules/engine/combat-engine";
 import { planCombatTurn } from "@/modules/engine/combat-turn";
 import { buildDamageEvents, normalizeDamageEvents } from "@/modules/engine/combat-events";
 import { createNpcCharacter, createPlayerCharacter } from "@/modules/engine/character-factory";
-import { applyEvents, createEmptyState, type GameState } from "@/modules/engine/game-state";
+import { applyEvents, createEmptyState, serializeState, type GameState } from "@/modules/engine/game-state";
 import { SeedableRandom } from "@/modules/engine/random-source";
 import { testWorld } from "@/tests/helpers/engine-test-utils";
 
@@ -135,6 +135,36 @@ describe("死亡与击倒事实", () => {
     ]);
     expect(normalized[1].payload.defeatMode).toBe("incapacitated");
     expect(normalized.some((event) => event.type === "CHARACTER_INCAPACITATED")).toBe(true);
+  });
+  it("先归约增益和治疗，再判定伤害；预演不修改原始状态", () => {
+    state.world.ruleset.formulas.maxHp = "10 * constitution";
+    const player = state.characters.get(playerId)!;
+    player.hp = 100; player.maxHp = 100;
+    const before = serializeState(state);
+    const normalized = normalizeDamageEvents(state, [
+      { type: "STATUS_EFFECT_ADDED", payload: { characterId: playerId, effectId: "vitality", remainingTurns: 2, attributeBonuses: [{ attribute: "constitution", amount: 10 }] }, reason: "增益", importance: "B" },
+      { type: "CHARACTER_HEALED", payload: { targetId: playerId, amount: 100 }, reason: "治疗", importance: "B" },
+      { type: "DAMAGE_APPLIED", payload: { targetId: playerId, amount: 150 }, reason: "伤害", importance: "B" },
+    ]);
+    expect(normalized.find(event => event.type === "DAMAGE_APPLIED")?.payload.hpAfter).toBe(50);
+    expect(normalized.some(event => event.type === "CHARACTER_DIED")).toBe(false);
+    expect(serializeState(state)).toEqual(before);
+  });
+  it("本人行动使生命上限增益到期后，后续伤害按降低后的生命值判定", () => {
+    state.world.ruleset.formulas.maxHp = "10 * constitution";
+    const player = state.characters.get(playerId)!;
+    player.hp = 100; player.maxHp = 100;
+    apply([
+      { type: "STATUS_EFFECT_ADDED", payload: { characterId: playerId, effectId: "vitality", remainingTurns: 1, attributeBonuses: [{ attribute: "constitution", amount: 10 }] }, reason: "增益", importance: "B" },
+      { type: "CHARACTER_HEALED", payload: { targetId: playerId, amount: 100 }, reason: "治疗", importance: "B" },
+    ]);
+    const before = serializeState(state);
+    const normalized = normalizeDamageEvents(state, [
+      { type: "CHARACTER_ACTION_COMPLETED", payload: { characterId: playerId }, reason: "行动", importance: "C" },
+      { type: "DAMAGE_APPLIED", payload: { targetId: playerId, amount: 150 }, reason: "伤害", importance: "B" },
+    ]);
+    expect(normalized.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === playerId)).toBe(true);
+    expect(serializeState(state)).toEqual(before);
   });
   it("归一化对已死亡角色不重复补死亡，未知目标也不接受伪造模式", () => {
     state.characters.get(enemyId)!.alive = false;

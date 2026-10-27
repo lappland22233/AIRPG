@@ -115,6 +115,14 @@ describe("独立世界事实校验 Agent", () => {
     expect(logs[0]).toMatchObject({ channel: "world-validation", status: "success" });
   });
 
+  it("does not accept a guessed field omitted from the supplied player snapshot", async () => {
+    const { state, playerId } = fixture();
+    const player = state.characters.get(playerId)!;
+    player.inventory.push({ itemId: "secret-item", quantity: 1 });
+    stubFinding({ severity: "hard", target: "narration", kind: "inventory", detail: "背包内容", evidencePath: "/current/player/inventory/0/itemId", evidenceValue: "secret-item" });
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [] }, config });
+    expect(result.findings[0]).toMatchObject({ severity: "uncertain", evidence: "" });
+  });
   it("can ground a historical hard conflict in a source event fetched through tools", async () => {
     const { state, playerId } = fixture(); state.lastEventSeq = 1;
     await eventsRepository.put({ id: "past", timelineId: state.timelineId, seq: 1, turnId: "prior", type: "CHARACTER_TALKED", actorId: playerId, targetIds: [], payload: { message: "明确拒绝" }, occurredAt: 0, sourceActionId: "prior", rulesetVersion: 1, importance: "B" });

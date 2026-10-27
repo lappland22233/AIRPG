@@ -277,7 +277,7 @@ export const useGameStore = defineStore("game", () => {
   }
 
   /**
-   * 接受协商结果：条款走 `trade` 行动（原子校验），承诺走 `PROMISE_MADE`，然后生成叙事。
+   * 接受协商结果：所有条款经同一次行动原子提交，然后生成叙事。
    * 因此 AI 只提供「建议」，真正的物权转移仍由引擎校验。
    */
   async function acceptTradeDeal(npcId: string, deal: TradeDeal): Promise<{ ok: boolean; error?: string; events?: string[] }> {
@@ -288,151 +288,24 @@ export const useGameStore = defineStore("game", () => {
     const turnId = nextTurnId();
     submitting.value = true;
     try {
-      const terms = deal.terms;
-      const hasGoods = !!(
-        terms.giveGold ||
-        terms.receiveGold ||
-        (terms.giveItems ?? []).length ||
-        (terms.receiveItems ?? []).length
-      );
-      // 现场定义的角色：先落地（NPC_ADDED），否则后续入队事件会引用不存在的角色
-      if (deal.characterDraft) {
-        await runtime.submitProposals({
-          actionId: `trade-npc-${turnId}` as GameAction["id"],
-          turnId,
-          events: [
-            {
-              type: "NPC_ADDED",
-              actorId: player.value.id,
-              targetIds: [],
-              payload: {
-                newNpcId: deal.characterDraft.newNpcId,
-                name: deal.characterDraft.name,
-                description: deal.characterDraft.description,
-                personality: deal.characterDraft.personality,
-                locationId: player.value.locationId,
-                level: deal.characterDraft.level,
-                reason: "交易中换来的人",
-              },
-              reason: "交易角色定义",
-              importance: "A",
-            },
-          ],
-        });
-      }
-      if (hasGoods) {
-        // 自定义物品：先把定义落地（ITEM_ADDED），否则 trade 会因为「物品不存在」被原子校验拒绝
-        if (deal.itemDraft) {
-          await runtime.submitProposals({
-            actionId: `trade-item-${turnId}` as GameAction["id"],
-            turnId,
-            events: [
-              {
-                type: "ITEM_ADDED",
-                actorId: player.value.id,
-                payload: {
-                  itemId: deal.itemDraft.itemId,
-                  name: deal.itemDraft.name,
-                  description: deal.itemDraft.description,
-                  category: deal.itemDraft.category,
-                  rarity: deal.itemDraft.rarity,
-                  consumable: deal.itemDraft.consumable,
-                  reason: "交易中现场定义的物品",
-                },
-                reason: "交易物品定义",
-                importance: "A",
-              },
-            ],
-          });
-        }
-        const result = await runtime.submit({
-          type: "trade",
-          actorId: player.value.id,
-          targetIds: [npcId],
-          // 只传有值的条款：显式 undefined 会被 schema 判成类型不符（双重保险）
-          parameters: Object.fromEntries(
-            Object.entries({
-              giveGold: terms.giveGold,
-              receiveGold: terms.receiveGold,
-              giveItems: (terms.giveItems ?? []).length > 0 ? terms.giveItems : undefined,
-              receiveItems: (terms.receiveItems ?? []).length > 0 ? terms.receiveItems : undefined,
-            }).filter(([, value]) => value !== undefined),
-          ),
-          turnId,
-          actionId: actionIdOf(turnId, "trade", terms as Record<string, unknown>, [npcId]),
-        });
-        if (deal.promise) {
-          await runtime.submitProposals({
-            actionId: `trade-promise-${turnId}` as GameAction["id"],
-            turnId,
-            events: [
-              {
-                type: "PROMISE_MADE",
-                actorId: player.value.id,
-                targetIds: [npcId],
-                payload: { promiseId: `promise-${uuid().slice(0, 8)}`, npcId, description: deal.promise.description },
-                reason: "交易的一部分：以行动换取物品",
-                importance: "B",
-              },
-            ],
-          });
-        }
-        applySnapshot();
+      const parameters = {
+        terms: deal.terms,
+        ...(deal.promise ? { promise: deal.promise } : {}),
+        ...(deal.itemDraft ? { itemDraft: deal.itemDraft } : {}),
+        ...(deal.characterDraft ? { characterDraft: deal.characterDraft } : {}),
+      };
+      const result = await runtime.submit({
+        type: "negotiated_trade", actorId: player.value.id, targetIds: [npcId], parameters, turnId,
+        actionId: actionIdOf(turnId, "negotiated_trade", parameters, [npcId]),
+      });
+      applySnapshot();
+      try {
         await generateNarration(result.events, turnId);
-        return { ok: true, events: result.events.map((e) => e.type) };
+      } catch (error) {
+        // 交易已提交，叙事失败不能向调用方报告成交失败并诱发重复交易。
+        lastError.value = `交易已成交，但叙事生成失败：${(error as Error).message}`;
       }
-      // 角色转移 + 承诺（非物权的部分）：换来的人入队、交出去的人离队
-      const extraEvents: ProposedEvent[] = [];
-      for (const id of deal.terms.receiveCharacters ?? []) {
-        extraEvents.push({
-          type: "COMPANION_RECRUITED",
-          actorId: player.value.id,
-          targetIds: [id],
-          payload: { characterId: id, role: "交易得来", reason: "交易的一部分" },
-          reason: "交易换来的人",
-          importance: "A",
-        });
-      }
-      for (const id of deal.terms.giveCharacters ?? []) {
-        extraEvents.push({
-          type: "COMPANION_DISMISSED",
-          actorId: player.value.id,
-          targetIds: [id],
-          payload: { characterId: id, reason: "交易中交出的同伴" },
-          reason: "交出同伴",
-          importance: "A",
-        });
-      }
-      if (deal.promise) {
-        extraEvents.push({
-          type: "PROMISE_MADE",
-          actorId: player.value.id,
-          targetIds: [npcId],
-          payload: {
-            promiseId: `promise-${uuid().slice(0, 8)}`,
-            npcId,
-            description: deal.promise.description,
-            triggerKind: deal.promise.trigger?.kind,
-            triggerTargetId: deal.promise.trigger?.targetId,
-            triggerRequired: deal.promise.trigger?.required,
-            rewardGold: deal.promise.rewardGold,
-            rewardItems: deal.promise.rewardItems,
-          },
-          reason: "答应替对方做事（报酬事成后交付）",
-          importance: "B",
-        });
-      }
-      if (extraEvents.length > 0) {
-        const extra = await runtime.submitProposals({
-          actionId: `trade-extra-${turnId}` as GameAction["id"],
-          turnId,
-          events: extraEvents,
-        });
-        applySnapshot();
-        await generateNarration(extra.events, turnId);
-        return { ok: true, events: extra.events.map((e) => e.type) };
-      }
-      return { ok: false, error: "条款为空" };
+      return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
       lastError.value = message;
@@ -445,50 +318,10 @@ export const useGameStore = defineStore("game", () => {
 
   /** 完成承诺（交易约定）：写 PROMISE_FULFILLED，并发放约定的报酬 */
   async function completePromise(promiseId: string): Promise<{ ok: boolean; error?: string; events?: string[] }> {
-    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
-    if (inCombat.value) return { ok: false, error: "请先结束战斗" };
-    const promise = runtime.getState().promises.find((p) => p.id === promiseId);
+    const promise = runtime?.getState().promises.find((p) => p.id === promiseId);
     if (!promise) return { ok: false, error: "承诺不存在" };
     if (promise.status !== "pending") return { ok: false, error: "该承诺已结束" };
-    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
-    const turnId = nextTurnId();
-    submitting.value = true;
-    try {
-      const events: ProposedEvent[] = [
-        { type: "PROMISE_FULFILLED", actorId: player.value.id, targetIds: [promise.npcId], payload: { promiseId }, reason: "完成交易约定", importance: "B" },
-      ];
-      for (const item of promise.rewardItems ?? []) {
-        events.push({
-          type: "ITEM_ACQUIRED",
-          actorId: player.value.id,
-          targetIds: [],
-          payload: { itemId: item.itemId, quantity: item.quantity },
-          reason: "履行承诺的报酬",
-          importance: "B",
-        });
-      }
-      if (promise.rewardGold && promise.rewardGold > 0) {
-        events.push({
-          type: "GOLD_CHANGED",
-          actorId: player.value.id,
-          targetIds: [],
-          payload: { delta: promise.rewardGold, reason: "履行承诺的报酬" },
-          reason: "报酬",
-          importance: "B",
-        });
-      }
-      const result = await runtime.submitProposals({ actionId: `promise-${promiseId}-${turnId}` as GameAction["id"], turnId, events });
-      applySnapshot();
-      await generateNarration(result.events, turnId);
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      const message = (e as Error).message;
-      lastError.value = message;
-      await correctRuntimeFailures(turnId, [{ scope: "game", channel: "event-landing", summary: message }]);
-      return { ok: false, error: message };
-    } finally {
-      submitting.value = false;
-    }
+    return { ok: false, error: "承诺需要达成约定条件后自动完成" };
   }
 
   /** 进入回合制战斗（同地点的存活队友自动参战）；开战本身也走一次叙事 */

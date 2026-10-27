@@ -48,7 +48,7 @@ describe("runtime role orchestration", () => {
     expect(context).toContain("你会修船吗？");
     expect(context).toContain("这东西还能修吗？");
     expect(result.response.dialogue?.[0].text).toBe("能，我先瞧瞧。");
-    expect(result.logs[0].promptVersion).toBe("runtime-agent-v3/dialogue");
+    expect(result.logs[0].promptVersion).toBe("runtime-agent-v4/dialogue");
   });
   it("sends each role's configured output limit through the Agent runtime", async () => {
     const input = fixture();
@@ -171,7 +171,11 @@ describe("runtime role orchestration", () => {
     const ownerCalls = bodies.filter(body => channelOf(body.messages) === owner);
     expect(ownerCalls).toHaveLength(2);
     const repairInput = JSON.parse(ownerCalls[1].messages.find((m: { role: string }) => m.role === "user").content);
-    expect(repairInput.repairFeedback).toContain(`请修正 ${owner} 后果`);
+    if (owner === "interaction") expect(repairInput.repairFeedback).toContain(`请修正 ${owner} 后果`);
+    else {
+      expect(repairInput.repairFeedback).toContain("当前角色可见证据");
+      expect(repairInput.repairFeedback).not.toContain(`请修正 ${owner} 后果`);
+    }
     expect(bodies.filter(body => channelOf(body.messages) === "npcAgency")).toHaveLength(owner === "npcAgency" ? 2 : 1);
     expect(bodies.filter(body => channelOf(body.messages) === "dialogue")).toHaveLength(owner === "interaction" ? 1 : 2);
     expect(vi.mocked(validateCurrentTurnWithAgent).mock.calls[0][0].proposalOrigins).toEqual(origins);

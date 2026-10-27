@@ -55,6 +55,9 @@ export interface AiConfig {
   taskModels?: Partial<Record<AiTask, string>>;
   /** 各文本任务的单次输出上限；未设置时沿用通用上限。 */
   taskMaxOutputTokens?: Partial<Record<AiTextTask, number>>;
+  /** 对白输出人数及每条长度；旧配置未设置时使用默认值。 */
+  dialogueMaxSpeakers?: number;
+  dialogueMaxCharacters?: number;
   /** 通道覆盖；provider-default 可显式忽略通用强度 */
   taskReasoningEffort?: Partial<Record<AiTask, TaskReasoningEffort>>;
   /** Master switch for per-world scheduled memory maintenance. Failure correction is independent. */

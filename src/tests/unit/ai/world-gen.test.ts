@@ -7,6 +7,9 @@
 
 import { beforeEach, describe, expect, it, afterEach, vi } from "vitest";
 import {
+  buildCompanionPrompt,
+  buildLocationPrompt,
+  buildNpcPrompt,
   generateCompanions,
   generateLocations,
   generateWorldFromBrief,
@@ -59,6 +62,74 @@ afterEach(() => {
 });
 
 describe("地点生成结果的本地校验", () => {
+  it("允许前向引用和多层依赖，按原始顺序输出地点与连接", () => {
+    const result = normalizeGeneratedLocations({ locations: [
+      { id: "loc-c", name: "丙", type: "town", connectFromId: "loc-a" },
+      { id: "loc-a", name: "甲", type: "town", connectFromId: "loc-b" },
+      { id: "loc-b", name: "乙", type: "town", connectFromId: homeId(), travelMinutes: 30 },
+    ] }, world, 3);
+    expect(result.locations.map(location => location.id)).toEqual(["loc-c", "loc-a", "loc-b"]);
+    expect(result.connections.map(connection => [connection.fromId, connection.toId])).toEqual([
+      ["loc-a", "loc-c"], ["loc-b", "loc-a"], [homeId(), "loc-b"],
+    ]);
+    expect(result.dropped).toEqual([]);
+    expect(buildLocationPrompt(world, 3).user).toContain("本次生成的其它地点 id");
+  });
+
+  it("丢弃无法到达已有地点的循环、断链和其依赖，保留独立可达地点", () => {
+    const result = normalizeGeneratedLocations({ locations: [
+      { id: "loc-cycle-a", name: "环甲", type: "town", connectFromId: "loc-cycle-b" },
+      { id: "loc-cycle-b", name: "环乙", type: "town", connectFromId: "loc-cycle-a" },
+      { id: "loc-child", name: "断链下游", type: "town", connectFromId: "loc-bad" },
+      { id: "loc-bad", name: "无效地点", type: "spaceship", connectFromId: homeId() },
+      { id: "loc-good", name: "有效地点", type: "town", connectFromId: homeId() },
+    ] }, world, 5);
+    expect(result.locations.map(location => location.id)).toEqual(["loc-good"]);
+    expect(result.dropped).toHaveLength(4);
+    expect(result.connections).toHaveLength(1);
+    expect(result.connections[0]).toMatchObject({ fromId: homeId(), toId: "loc-good" });
+  });
+
+  it("空世界保留开局根地点并允许其余地点前向引用", () => {
+    const blank = createEmptyWorld("空世界");
+    const prompt = buildLocationPrompt(blank, 3);
+    const example = JSON.parse(prompt.user.split("\n").at(-1)!) as { locations: Array<Record<string, unknown>> };
+    expect(example.locations[0]).not.toHaveProperty("connectFromId");
+    expect(example.locations[0].discoveredByDefault).toBe(true);
+    expect(prompt.system).toContain("不要解释、寒暄或 Markdown 代码块");
+    const result = normalizeGeneratedLocations({ locations: [
+      { id: "loc-root", name: "起点", type: "town", discoveredByDefault: true },
+      { id: "loc-leaf", name: "终点", type: "dungeon", connectFromId: "loc-middle" },
+      { id: "loc-middle", name: "中途", type: "wilderness", connectFromId: "loc-root" },
+    ] }, blank, 3);
+    expect(result.locations.map(location => location.id)).toEqual(["loc-root", "loc-leaf", "loc-middle"]);
+    expect(result.connections.map(connection => [connection.fromId, connection.toId])).toEqual([["loc-middle", "loc-leaf"], ["loc-root", "loc-middle"]]);
+    expect(result.dropped).toEqual([]);
+  });
+
+  it("空世界根地点排在后面也可解析，并默认发现根而不是依赖它的地点", () => {
+    const blank = createEmptyWorld("空世界");
+    const result = normalizeGeneratedLocations({ locations: [
+      { id: "loc-leaf", name: "终点", type: "dungeon", connectFromId: "loc-root" },
+      { id: "loc-root", name: "起点", type: "town" },
+    ] }, blank, 2);
+    expect(result.locations.map(location => location.id)).toEqual(["loc-leaf", "loc-root"]);
+    expect(result.locations.find(location => location.id === "loc-root")?.discoveredByDefault).toBe(true);
+    expect(result.locations.find(location => location.id === "loc-leaf")?.discoveredByDefault).toBe(false);
+    expect(result.connections[0]).toMatchObject({ fromId: "loc-root", toId: "loc-leaf" });
+  });
+
+  it("空世界中没有根的循环和断链不会被当成开局地点", () => {
+    const blank = createEmptyWorld("空世界");
+    const result = normalizeGeneratedLocations({ locations: [
+      { id: "loc-a", name: "甲", type: "town", connectFromId: "loc-b" },
+      { id: "loc-b", name: "乙", type: "town", connectFromId: "loc-a" },
+      { id: "loc-c", name: "丙", type: "town", connectFromId: "loc-missing" },
+    ] }, blank, 3);
+    expect(result.locations).toEqual([]);
+    expect(result.connections).toEqual([]);
+    expect(result.dropped).toHaveLength(3);
+  });
   it("合法条目被采用：连接指向已有地点，未标起点时自动把第一个设为默认发现", () => {
     const result = normalizeGeneratedLocations(
       {
@@ -162,6 +233,12 @@ describe("地点生成结果的本地校验", () => {
 });
 
 describe("NPC 生成结果的本地校验", () => {
+  it("队友专用提示要求全部是队友，普通 NPC 提示仍保留 1–2 名队友", () => {
+    const companion = buildCompanionPrompt(world, 4).user;
+    expect(companion).toContain("每个角色都必须设为开局队友（isCompanion: true）");
+    expect(companion).not.toContain("其中 **1-2 个设为开局队友**");
+    expect(buildNpcPrompt(world, 4).user).toContain("其中 **1-2 个设为开局队友**");
+  });
   it("合法条目被采用；阵营不存在则忽略该字段并记录说明", () => {
     const result = normalizeGeneratedNpcs(
       {
@@ -248,6 +325,22 @@ describe("NPC 生成结果的本地校验", () => {
     const result = await generateCompanions({ world, config: config(), count: 2 });
     expect(result.npcs).toHaveLength(1);
     expect(result.npcs[0].isCompanion).toBe(true);
+  });
+
+  it("队友请求实际发送一致的全部入队要求，并接受四名队友", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify({ npcs: Array.from({ length: 4 }, (_, i) => ({
+        id: `npc-companion-${i}`, name: `队友${i}`, description: "愿意同行", locationId: homeId(), level: 1, isCompanion: true,
+      })) }) } }],
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await generateCompanions({ world, config: config(), count: 4 });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body)) as { messages: Array<{ role: string; content: string }> };
+    const prompt = body.messages.find((message) => message.role === "user")!.content;
+    expect(prompt).toContain("每个角色都必须设为开局队友（isCompanion: true）");
+    expect(prompt).not.toContain("其中 **1-2 个设为开局队友**");
+    expect(result.npcs).toHaveLength(4);
+    expect(result.npcs.every(npc => npc.isCompanion)).toBe(true);
   });
 
   it("世界里没有地点时全部拒绝并给出可执行提示", () => {
@@ -505,7 +598,7 @@ describe("端到端（Mock API）", () => {
     // 四次调用各留一条用量记录
     const logs = await requestLogsRepository.recent(base.id, 10);
     expect(logs).toHaveLength(4);
-    expect(logs.every((l) => l.status === "success" && l.promptVersion === "world-gen-v2")).toBe(true);
+    expect(logs.every((l) => l.status === "success" && l.promptVersion === "world-gen-v3")).toBe(true);
     expect(logs.every((l) => l.diagnostics?.prompt.length === 2 && l.diagnostics.responseText.length > 0)).toBe(true);
     expect(logs.find((log) => log.diagnostics?.localParse.includes("世界骨架规范化"))?.diagnostics?.localParse).toContain("玩家属性");
   });
@@ -564,8 +657,8 @@ describe("端到端（Mock API）", () => {
     // 首次生成的第一个地点没有连接起点（世界已有地点时会被丢弃）——这里两个都有/是根，故不检查
 
     const logs = await requestLogsRepository.recent(world.id, 10);
-    expect(logs.map((l) => `${l.status}/${l.promptVersion}/${l.turnId ?? "-"}`)).toEqual(["success/world-gen-v2/world-gen"]);
-    expect(logs[0].promptVersion).toBe("world-gen-v2");
+    expect(logs.map((l) => `${l.status}/${l.promptVersion}/${l.turnId ?? "-"}`)).toEqual(["success/world-gen-v3/world-gen"]);
+    expect(logs[0].promptVersion).toBe("world-gen-v3");
   });
 
   it("AI 返回非 JSON → 报可重试的错误，并落一条失败日志", async () => {

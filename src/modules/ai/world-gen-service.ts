@@ -36,7 +36,7 @@ import { enforceRequestLogStorageLimit, writeRequestLog } from "./request-log";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 
 /** 生成调用的日志标记（用量面板里可按 promptVersion 区分世界生成与叙事生成） */
-export const WORLD_GEN_PROMPT_VERSION = "world-gen-v2";
+export const WORLD_GEN_PROMPT_VERSION = "world-gen-v3";
 export const WORLD_GEN_TURN_ID = "world-gen";
 
 const LOCATION_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
@@ -151,7 +151,7 @@ function locationBrief(world: WorldDefinition): string {
 export function buildLocationPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
   const rootRequired = world.locations.length === 0;
   return {
-    system: "你是资深 TRPG 世界设定师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    system: "你是资深 TRPG 世界设定师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
     user: [
       "【世界设定】",
       worldBrief(world),
@@ -171,7 +171,9 @@ export function buildLocationPrompt(world: WorldDefinition, count: number): { sy
       "7. 严格贴合世界设定（时代、地理、社会结构、科技水平、生物变异等）；设定明确不存在的元素（例如「魔法不存在」）绝不能出现。",
       "",
       "【输出格式】只输出：",
-      '{"locations":[{"id":"loc-xxx","name":"…","description":"…","type":"town","dangerLevel":3,"discoveredByDefault":false,"connectFromId":"loc-yyy","travelMinutes":20}]}',
+      rootRequired
+        ? '{"locations":[{"id":"loc-root","name":"…","description":"…","type":"town","dangerLevel":3,"discoveredByDefault":true}]}'
+        : '{"locations":[{"id":"loc-xxx","name":"…","description":"…","type":"town","dangerLevel":3,"discoveredByDefault":false,"connectFromId":"loc-yyy","travelMinutes":20}]}',
     ].join("\n"),
   };
 }
@@ -182,7 +184,7 @@ export function buildNpcPrompt(world: WorldDefinition, count: number): { system:
     : "（无阵营，factionId 一律省略）";
   const existingNpcs = (world.npcs ?? []).map((n) => n.name).filter(Boolean);
   return {
-    system: "你是资深 TRPG 角色设计师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    system: "你是资深 TRPG 角色设计师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
     user: [
       "【世界设定】",
       worldBrief(world),
@@ -224,7 +226,7 @@ function text(value: unknown): string {
 
 /**
  * 校验并规范化 AI 生成的地点（纯函数，便于测试）。
- * 丢弃项与原因逐条返回；连接一律指向「已有地点 ∪ 本次已接受地点」，杜绝孤立地点。
+ * 丢弃项与原因逐条返回；本次地点允许前向引用，但最终必须连通已有地点或开局起点。
  */
 export function normalizeGeneratedLocations(
   raw: unknown,
@@ -235,8 +237,12 @@ export function normalizeGeneratedLocations(
   const knownLocationIds = new Set(world.locations.map((l) => l.id));
   const knownConnectionPairs = new Set(world.connections.map((c) => `${c.fromId}->${c.toId}`));
   const entries = asArray(asRecord(raw).locations);
+  const seenIds = new Set(knownLocationIds);
+  const candidates: Array<{ index: number; location: LocationDefinition; fromId: string; minutes: number }> = [];
+  const dropped: Array<{ index: number; reason: string }> = [];
+  const reject = (index: number, reason: string): void => { dropped.push({ index, reason }); };
 
-  for (const entry of entries.slice(0, limit)) {
+  for (const [index, entry] of entries.slice(0, limit).entries()) {
     const item = asRecord(entry);
     const id = text(item.id);
     const name = text(item.name);
@@ -245,41 +251,28 @@ export function normalizeGeneratedLocations(
     const danger = Number(item.dangerLevel);
 
     if (!LOCATION_ID_RE.test(id)) {
-      result.dropped.push(`地点 id 非法：${id || "(空)"}`);
+      reject(index, `地点 id 非法：${id || "(空)"}`);
       continue;
     }
-    if (knownLocationIds.has(id)) {
-      result.dropped.push(`地点 id 与已有/本次生成重复：${id}`);
+    if (seenIds.has(id)) {
+      reject(index, `地点 id 与已有/本次生成重复：${id}`);
       continue;
     }
     if (!name) {
-      result.dropped.push(`地点「${id}」缺少名称`);
+      reject(index, `地点「${id}」缺少名称`);
       continue;
     }
     if (name.length > MAX_LOCATION_NAME_LENGTH) {
-      result.dropped.push(`地点「${name}」名称过长（>${MAX_LOCATION_NAME_LENGTH} 字）`);
+      reject(index, `地点「${name}」名称过长（>${MAX_LOCATION_NAME_LENGTH} 字）`);
       continue;
     }
     if (description.length > MAX_LOCATION_DESCRIPTION_LENGTH) {
-      result.dropped.push(`地点「${name}」描述过长（>${MAX_LOCATION_DESCRIPTION_LENGTH} 字）`);
+      reject(index, `地点「${name}」描述过长（>${MAX_LOCATION_DESCRIPTION_LENGTH} 字）`);
       continue;
     }
     if (!LOCATION_TYPES.has(type)) {
-      result.dropped.push(`地点「${name}」类型非法：${type || "(空)"}`);
+      reject(index, `地点「${name}」类型非法：${type || "(空)"}`);
       continue;
-    }
-
-    const fromId = text(item.connectFromId);
-    const needsConnection = knownLocationIds.size > 0;
-    if (needsConnection) {
-      if (!fromId) {
-        result.dropped.push(`地点「${name}」缺少连接起点（connectFromId），已丢弃以免成为孤立地点`);
-        continue;
-      }
-      if (fromId === id || !knownLocationIds.has(fromId)) {
-        result.dropped.push(`地点「${name}」的连接起点不存在或指向自身：${fromId}`);
-        continue;
-      }
     }
 
     const location: LocationDefinition = {
@@ -290,30 +283,51 @@ export function normalizeGeneratedLocations(
       dangerLevel: Number.isFinite(danger) ? Math.min(10, Math.max(0, Math.floor(danger))) : 1,
       discoveredByDefault: item.discoveredByDefault === true,
     };
-    result.locations.push(location);
-    knownLocationIds.add(id);
+    const minutesRaw = Number(item.travelMinutes);
+    const minutes = Number.isFinite(minutesRaw) ? Math.min(MAX_TRAVEL_MINUTES, Math.max(1, Math.floor(minutesRaw))) : 15;
+    seenIds.add(id);
+    candidates.push({ index, location, fromId: text(item.connectFromId), minutes });
+  }
 
-    if (needsConnection && fromId) {
-      const minutesRaw = Number(item.travelMinutes);
-      const minutes = Number.isFinite(minutesRaw) ? Math.min(MAX_TRAVEL_MINUTES, Math.max(1, Math.floor(minutesRaw))) : 15;
-      const pair = `${fromId}->${id}`;
-      if (!knownConnectionPairs.has(pair)) {
-        knownConnectionPairs.add(pair);
-        result.connections.push({
-          id: `conn-${fromId}-${id}`,
-          fromId,
-          toId: id,
-          travelMinutes: minutes,
-          bidirectional: true,
-        });
-      }
+  // 空世界选择第一个未指定连接起点的有效地点为根；其他地点必须能追溯到根或已有地点。
+  const accepted = new Set<string>();
+  const root = knownLocationIds.size === 0 ? candidates.find((candidate) => !candidate.fromId) : undefined;
+  if (root) { accepted.add(root.location.id); knownLocationIds.add(root.location.id); }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const candidate of candidates) {
+      const { location, fromId } = candidate;
+      if (accepted.has(location.id) || !fromId || fromId === location.id || !knownLocationIds.has(fromId)) continue;
+      accepted.add(location.id);
+      knownLocationIds.add(location.id);
+      changed = true;
     }
   }
+  // 按模型原始顺序展示地点和诊断，即使连接依赖在列表后面。
+  for (const candidate of candidates) {
+    const { index, location, fromId, minutes } = candidate;
+    if (!accepted.has(location.id)) {
+      reject(index, !fromId
+        ? `地点「${location.name}」缺少连接起点（connectFromId），已丢弃以免成为孤立地点`
+        : `地点「${location.name}」的连接起点不存在或指向自身，或无法连接到起点：${fromId}`);
+      continue;
+    }
+    result.locations.push(location);
+    if (candidate === root) continue;
+    const pair = `${fromId}->${location.id}`;
+    if (!knownConnectionPairs.has(pair)) {
+      knownConnectionPairs.add(pair);
+      result.connections.push({ id: `conn-${fromId}-${location.id}`, fromId, toId: location.id, travelMinutes: minutes, bidirectional: true });
+    }
+  }
+  result.dropped = dropped.sort((a, b) => a.index - b.index).map((item) => item.reason);
 
   // 开局起点兜底：作者/AI 都没标 discoveredByDefault 时，把第一个地点设为起点（否则无法开局）
   if (result.locations.length > 0 && !result.locations.some((l) => l.discoveredByDefault)) {
-    result.locations[0].discoveredByDefault = true;
-    result.notes.push(`已把「${result.locations[0].name}」设为默认发现（开局起点）`);
+    const first = root?.location ?? result.locations[0];
+    first.discoveredByDefault = true;
+    result.notes.push(`已把「${first.name}」设为默认发现（开局起点）`);
   }
   return result;
 }
@@ -550,6 +564,10 @@ export function buildCompanionPrompt(world: WorldDefinition, count: number): { s
     user: base.user
       .replace("【任务】请生成", "【任务】请生成可作为**开局队友**的角色（all isCompanion: true）：共")
       .replace(
+        "8. 其中 **1-2 个设为开局队友**（isCompanion: true），并说明他们为什么愿意跟着玩家（同行理由写进 description）；",
+        "8. 每个角色都必须设为开局队友（isCompanion: true），并在 description 里说明愿意同行的理由；",
+      )
+      .replace(
         "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
         [
           "9. 每个角色都必须写清「为什么愿意跟着玩家」（救命之恩、共同目标、交易、被驯养、契约、无处可去等），并体现在 description 里；",
@@ -647,7 +665,7 @@ export function buildWorldPrompt(brief: string): { system: string; user: string 
     story: { premise: "…", centralConflict: "…", canon: ["…"], milestones: [{ id: "beat-1", title: "…", situation: "…" }], divergencePolicy: "尊重玩家的拒绝与改变，以行动后果调整局势" },
   };
   return {
-    system: "你是资深 TRPG 世界设定师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    system: "你是资深 TRPG 世界设定师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
     user: [
       "【作者的一句话/一段设定】",
       brief.trim(),
@@ -820,7 +838,7 @@ export function buildQuestPrompt(world: WorldDefinition, count: number): { syste
     .join("\n");
   const itemLines = world.items.slice(0, 20).map((i) => `- ${i.id} | ${i.name}`).join("\n");
   return {
-    system: "你是资深 TRPG 任务设计师。你只输出 JSON 对象，不输出解释、寒暄或 Markdown 代码块以外的任何文字。",
+    system: "你是资深 TRPG 任务设计师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
     user: [
       "【世界设定】",
       worldBrief(world),

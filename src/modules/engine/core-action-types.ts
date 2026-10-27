@@ -4,6 +4,8 @@
  */
 
 import { uuid } from "@/db/uuid";
+import { buildNegotiatedTradeEvents } from "./negotiated-trade";
+import type { TradeDeal } from "@/modules/ai/trade-service";
 import type { ActionTypeDefinition, ProposedEvent } from "@/types";
 import type { GameState } from "./game-state";
 import {
@@ -284,6 +286,33 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
           throw new Error("该任务不可重复接受");
         }
         return [{ type: "QUEST_ACCEPTED", payload: { questId: quest.id }, reason: "玩家接受任务", importance: "A" }];
+      },
+    },
+    {
+      type: "negotiated_trade",
+      label: "协商交易",
+      description: "一次性结算协商交易的所有条款",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          terms: { type: "object", properties: {
+            giveGold: { type: "integer", minimum: 0 }, receiveGold: { type: "integer", minimum: 0 },
+            giveItems: { type: "array", items: { type: "object", properties: { itemId: { type: "string", minLength: 1 }, quantity: { type: "integer", minimum: 1 } }, required: ["itemId", "quantity"], additionalProperties: false } },
+            receiveItems: { type: "array", items: { type: "object", properties: { itemId: { type: "string", minLength: 1 }, quantity: { type: "integer", minimum: 1 } }, required: ["itemId", "quantity"], additionalProperties: false } },
+            giveCharacters: { type: "array", items: { type: "string", minLength: 1 } }, receiveCharacters: { type: "array", items: { type: "string", minLength: 1 } },
+          }, required: [], additionalProperties: false },
+          promise: { type: "object", properties: {
+            description: { type: "string", minLength: 1, maxLength: 120 }, rewardGold: { type: "integer", minimum: 0 },
+            rewardItems: { type: "array", items: { type: "object", properties: { itemId: { type: "string", minLength: 1 }, quantity: { type: "integer", minimum: 1 } }, required: ["itemId", "quantity"], additionalProperties: false } },
+            trigger: { type: "object", properties: { kind: { type: "string", enum: ["reach", "talk", "kill", "collect"] }, targetId: { type: "string", minLength: 1 }, required: { type: "integer", minimum: 1 } }, required: ["kind", "targetId"], additionalProperties: false },
+          }, required: ["description", "trigger"], additionalProperties: false },
+          itemDraft: { type: "object", properties: { itemId: { type: "string" }, name: { type: "string" }, description: { type: "string" }, category: { type: "string" }, rarity: { type: "string" }, consumable: { type: "boolean" } }, required: ["itemId", "name", "description"], additionalProperties: false },
+          characterDraft: { type: "object", properties: { newNpcId: { type: "string" }, name: { type: "string" }, description: { type: "string" }, personality: { type: "string" }, level: { type: "integer" } }, required: ["newNpcId", "name", "description"], additionalProperties: false },
+        }, required: ["terms"], additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        if (input.targetIds.length !== 1) throw new Error("必须指定一名交易对象");
+        return buildNegotiatedTradeEvents(ctxOf(baseCtx).state, input.actorId, input.targetIds[0], input.parameters as unknown as Pick<TradeDeal, "terms" | "promise" | "itemDraft" | "characterDraft">);
       },
     },
     {

@@ -175,22 +175,40 @@ const tradeWantNpcId = ref<string | null>(null);
 const tradeWantCharDesc = ref("");
 const tradeDeal = ref<TradeDeal | null>(null);
 const tradeError = ref<string | null>(null);
+const tradeWarnings = ref<string[]>([]);
 
 const tradeTermsText = computed(() => {
   const deal = tradeDeal.value;
   if (!deal) return "";
-  const name = (id: string): string => game.world?.items.find((i) => i.id === id)?.name ?? id;
+  const name = (id: string): string => game.world?.items.find((i) => i.id === id)?.name ?? (deal.itemDraft?.itemId === id ? deal.itemDraft.name : id);
+  const characterName = (id: string): string => game.characters.find((c) => c.id === id)?.name ?? (deal.characterDraft?.newNpcId === id ? deal.characterDraft.name : id);
   const parts: string[] = [];
   if (deal.terms.giveGold) parts.push(`你付 ${deal.terms.giveGold} 金币`);
   for (const t of deal.terms.giveItems ?? []) parts.push(`你给 ${name(t.itemId)}×${t.quantity}`);
   if (deal.terms.receiveGold) parts.push(`对方给你 ${deal.terms.receiveGold} 金币`);
   for (const t of deal.terms.receiveItems ?? []) parts.push(`对方给你 ${name(t.itemId)}×${t.quantity}`);
+  for (const id of deal.terms.giveCharacters ?? []) parts.push(`${characterName(id)} 离开队伍`);
+  for (const id of deal.terms.receiveCharacters ?? []) parts.push(`${characterName(id)} 加入队伍`);
+  if (deal.promise?.rewardGold) parts.push(`达成承诺后获得 ${deal.promise.rewardGold} 金币`);
+  for (const t of deal.promise?.rewardItems ?? []) parts.push(`达成承诺后获得 ${name(t.itemId)}×${t.quantity}`);
   return `条款：${parts.join("；") || "无明确条款"}`;
+});
+
+const tradeTriggerText = computed(() => {
+  const deal = tradeDeal.value;
+  const trigger = deal?.promise?.trigger;
+  if (!deal || !trigger?.targetId) return "";
+  const id = trigger.targetId;
+  if (trigger.kind === "reach") return `完成条件：前往 ${game.world?.locations.find((l) => l.id === id)?.name ?? id}`;
+  if (trigger.kind === "collect") return `完成条件：持有 ${game.world?.items.find((i) => i.id === id)?.name ?? (deal.itemDraft?.itemId === id ? deal.itemDraft.name : id)} ×${trigger.required ?? 1}`;
+  const name = game.characters.find((c) => c.id === id)?.name ?? (deal.characterDraft?.newNpcId === id ? deal.characterDraft.name : id);
+  return `完成条件：${trigger.kind === "talk" ? "与其交谈" : "击杀目标"}（${name}）`;
 });
 
 async function negotiate(): Promise<void> {
   if (!tradeNpcId.value || game.submitting) return;
   tradeError.value = null;
+  tradeWarnings.value = [];
   tradeDeal.value = null;
   const quantity = Math.max(1, tradeWantQty.value || 1);
   // 交易标的优先级：指定的「人」→ 描述的人 → 选中的物品 → 描述的物品
@@ -214,6 +232,7 @@ async function negotiate(): Promise<void> {
     return;
   }
   tradeDeal.value = result.deal;
+  tradeWarnings.value = result.dropped ?? [];
   if (result.deal.decision === "refuse") {
     tradeError.value = `对方拒绝了：${result.deal.line}${result.deal.reason ? `（${result.deal.reason}）` : ""}`;
   }
@@ -548,15 +567,13 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <template v-if="tradeDeal">
             <p class="hint">「{{ tradeDeal.line }}」</p>
             <p class="hint">{{ tradeTermsText }}</p>
-            <p v-if="(tradeDeal.terms.receiveCharacters ?? []).length > 0" class="hint">
-              对方会交给你：
-              {{ tradeDeal.terms.receiveCharacters!.map((id) => game.characters.find((c) => c.id === id)?.name ?? id).join("、") }}
-              （成交后加入队伍）
-            </p>
             <p v-if="tradeDeal.promise" class="hint">对方要求：{{ tradeDeal.promise.description }}</p>
+            <p v-if="tradeTriggerText" class="hint">{{ tradeTriggerText }}</p>
             <p v-if="tradeDeal.reason" class="hint">理由：{{ tradeDeal.reason }}</p>
+            <p v-for="(warning, index) in tradeWarnings" :key="index" class="hint">未采用：{{ warning }}</p>
+            <p v-if="tradeError" class="error-text"><AlertTriangle :size="13" /> {{ tradeError }}</p>
             <div class="chips">
-              <button class="btn btn-primary btn-sm" :disabled="game.submitting" @click="acceptTrade">成交</button>
+              <button class="btn btn-primary btn-sm" :disabled="game.submitting || tradeDeal.decision === 'refuse'" @click="acceptTrade">成交</button>
               <button class="btn btn-ghost btn-sm" @click="tradeDeal = null">算了</button>
             </div>
           </template>

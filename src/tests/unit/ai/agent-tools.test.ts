@@ -54,6 +54,17 @@ describe("world query tools", () => {
     const anotherNpc = await tools.execute("read_entity", { kind: "character", id: npc.id, characterId: other.id });
     expect(JSON.stringify(anotherNpc)).not.toContain("knowledge");
   });
+  it("requires an explicit character in multi-NPC tool schemas and hides undiscovered routes", async () => {
+    const { state, player, npc, other } = fixture();
+    state.world.locations.push({ ...state.world.locations[0], id: "hidden-place", name: "未发现的地点", discoveredByDefault: false });
+    state.world.connections.push({ id: "hidden-route", fromId: player.locationId, toId: "hidden-place", travelMinutes: 5, bidirectional: true });
+    const multi = createWorldTools({ state, role: "dialogue", characterIds: [npc.id, other.id] });
+    const schema = multi.definitions.find(d => d.function.name === "read_world")!.function.parameters;
+    expect(schema.required).toContain("characterId");
+    expect(await multi.execute("read_world", { section: "routes" })).toMatchObject({ error: "character_required" });
+    expect(JSON.stringify(await multi.execute("read_world", { section: "routes", characterId: npc.id }))).not.toContain("hidden-route");
+    expect(JSON.stringify(await createWorldTools({ state, role: "interaction" }).execute("read_world", { section: "routes" }))).toContain("hidden-route");
+  });
   it("caches before retrieving and invalidates when the memory version changes", async () => {
     const { state, world } = fixture(); memoryService.index.add(memory(world.id));
     const search = vi.spyOn(memoryService, "search");

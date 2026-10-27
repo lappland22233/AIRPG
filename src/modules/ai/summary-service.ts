@@ -10,6 +10,9 @@ import { cacheParamsFor } from "./cache-manager";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
 
+/** Each AI summary covers exactly the events supplied to it. */
+export const MAX_EVENTS_PER_AI_SUMMARY = 180;
+
 export async function generateAiEventSummary(options: {
   config: AiConfig;
   worldId: string;
@@ -17,6 +20,7 @@ export async function generateAiEventSummary(options: {
   events: GameEvent[];
 }): Promise<string> {
   const { config, worldId, timelineId, events } = options;
+  if (events.length > MAX_EVENTS_PER_AI_SUMMARY) throw new Error(`AI 摘要每批最多 ${MAX_EVENTS_PER_AI_SUMMARY} 条事件，请分批处理`);
   const modelName = modelNameForTask(config, "summary");
   const turnId = events.at(-1)?.turnId;
   const messages = [
@@ -32,7 +36,7 @@ export async function generateAiEventSummary(options: {
     },
     {
       role: "user" as const,
-      content: JSON.stringify(events.slice(-180).map((event) => ({
+      content: JSON.stringify(events.map((event) => ({
         id: event.id,
         seq: event.seq,
         type: event.type,
@@ -63,7 +67,7 @@ export async function generateAiEventSummary(options: {
     diagnostics.responseText = response.content;
     const parsed = JSON.parse(extractJsonPayload(response.content)) as Record<string, unknown>;
     const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
-    if (summary.length < 20 || summary.length > 1800) throw new Error("AI 摘要长度不符合 20..1800 字限制");
+    if (summary.length === 0 || summary.length > 1800) throw new Error("AI 摘要长度不符合 1..1800 字限制");
     diagnostics.localParse = "JSON 与长度校验通过；本地关键事实与来源事件保持原样。";
     await writeRequestLog({
       worldId,

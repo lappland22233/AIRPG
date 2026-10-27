@@ -2,8 +2,7 @@
  * 交易协商（AI）：玩家提出「我想要 X，愿意用 Y 换 / 愿意替你做一件事」，
  * 由 AI 按世界观与 NPC 人格判定：接受 / 还价 / 拒绝，并可要求一个承诺（任务换物）。
  *
- * 分工：AI 只产出**条款建议与台词**；实际成交仍走引擎的 `trade` 行动（原子校验：
- * 物品存在、数量足够、货币足够），承诺走 `PROMISE_MADE` 事件，因此不会凭空造物。
+ * 分工：AI 只产出**条款建议与台词**；实际成交走引擎的 `negotiated_trade` 行动；物品、角色与承诺在同一事务中校验和提交。
  */
 
 import { AiServiceError, type AiConfig, type RequestDiagnostics } from "@/types/ai";
@@ -17,7 +16,7 @@ import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
 
-export const TRADE_PROMPT_VERSION = "trade-v1";
+export const TRADE_PROMPT_VERSION = "trade-v2";
 
 export interface TradeItemTerm {
   itemId: string;
@@ -132,8 +131,13 @@ export function buildTradePrompt(
       `时代：${state.world.era || "未设定"}；科技：${state.world.lore.techLevel || "未设定"}`,
       `社会：${state.world.socialStructure || "未设定"}`,
       "",
+      "【可用承诺目标（名称与 ID）】",
+      `地点：${state.world.locations.slice(0, 30).map((l) => `${l.name} (${l.id})`).join("、") || "无"}`,
+      `角色：${[...state.characters.values()].filter((c) => c.alive && c.kind === "npc").slice(0, 30).map((c) => `${c.name} (${c.id})`).join("、") || "无"}`,
+      `物品：${state.world.items.slice(0, 30).map((i) => `${i.name} (${i.id})`).join("、") || "无"}`,
+      "",
       "【NPC】",
-      `名字：${npc?.name ?? npcId}`,
+      `名字：${npc?.name ?? npcId}（${npcId}）`,
       `描述：${npc?.description || "无"}`,
       `个性：${npc?.personality || npcRoster?.personality || "无"}`,
       `对玩家好感度：${favor}（-100..100）`,
@@ -158,7 +162,7 @@ export function buildTradePrompt(
       "【任务】判断这笔交易：",
       "1. decision=accept（条款合理）| counter（还价：给出你愿意的条款）| refuse（拒绝并说明理由）；",
       "2. terms 只包含实际转移的金币与物品（receiveItems 是你给玩家的，giveItems 是玩家给你的）；",
-      "3. 玩家只是「愿意去做一件事」时，可用 promise 写一句**可验收**的承诺（如「把北仓库的门锁修好」），并给 items 作为预付或事后交付；",
+      "3. 玩家只是「愿意去做一件事」时，可用 promise 写一句能由引擎判定的承诺（如「到达北仓库」）；玩家收到的金币和物品会在条件达成后交付；",
       "4. 价值参考 buyPrice/sellPrice 与设定里的稀缺度；态度差可以加价，态度好可以抹零；",
       "5. 台词（line）要像这个角色说话，不超过 60 字；reason 一句话说明你为什么这么定价。",
       "6. 如果玩家想要的东西世界上没有现成定义（或玩家是自定义描述的），你需要在 itemDraft 里给出它的定义：" +
@@ -169,12 +173,12 @@ export function buildTradePrompt(
         "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
         "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
       "8. 若用 promise，必须同时给出 promise.trigger —— 可被引擎判定的完成条件：" +
-        "{kind: reach(到达某地点)/talk(与某角色交谈)/kill(击杀某角色)/collect(持有某物品达数量), targetId, required}；" +
+        "{kind: reach(到达某地点)/talk(与某角色交谈)/kill(击杀某角色)/collect(持有某物品达数量), targetId, required}；targetId 必须是对应地点、角色或物品的已有 ID，collect 的 required 是持有数量；" +
         "没有 trigger 的承诺视为无效（会被拒绝）。",
       "9. 输出里的 promise 必须包含 trigger 字段（kind/targetId/required）。",
       "",
       "【输出格式】只输出：",
-      '{"decision":"counter","line":"…","reason":"…","terms":{"giveGold":0,"giveItems":[],"receiveGold":0,"receiveItems":[{"itemId":"item-x","quantity":1}]},"promise":{"description":"…"},"itemDraft":{"itemId":"item-x","name":"…","description":"…","category":"材料","rarity":"common"}}',
+      JSON.stringify({ decision: "counter", line: "…", reason: "…", terms: { giveGold: 0, giveItems: [], receiveGold: 0, receiveItems: [{ itemId: "item-x", quantity: 1 }] }, promise: { description: `到达${state.world.locations[0]?.name ?? "指定地点"}`, trigger: { kind: "reach", targetId: state.world.locations[0]?.id ?? "已有地点ID", required: 1 } }, itemDraft: { itemId: "item-x", name: "…", description: "…", category: "材料", rarity: "common" } }),
     ]
       .filter((line) => line !== "")
       .join("\n"),
@@ -367,20 +371,26 @@ export function normalizeTradeDeal(
     deal.decision = "refuse";
     deal.reason = deal.reason || "对方没有给出明确条款";
   }
-  // 自定义物品只在真正交付时才带上（避免「定义了却没给」留下悬空定义）
-  if (itemDraft && (deal.terms.receiveItems ?? []).some((t) => t.itemId === itemDraft!.itemId)) {
-    deal.itemDraft = itemDraft;
-  }
   // 以承诺换物：报酬改为「事成后交付」，从即时条款里移出
   if (deal.promise && deal.decision !== "refuse") {
-    const receiveItems = deal.terms.receiveItems ?? [];
-    const receiveGold = deal.terms.receiveGold ?? 0;
+    const explicitItems = readItems(promiseRaw.rewardItems, "receive");
+    const receiveItems = [...(deal.terms.receiveItems ?? [])];
+    for (const reward of explicitItems) {
+      if (!receiveItems.some((item) => item.itemId === reward.itemId)) receiveItems.push(reward);
+    }
+    const explicitGold = Math.max(0, Math.floor(Number(promiseRaw.rewardGold) || 0));
+    const receiveGold = Math.max(deal.terms.receiveGold ?? 0, explicitGold);
     if (receiveItems.length > 0 || receiveGold > 0) {
       if (receiveItems.length > 0) deal.promise.rewardItems = receiveItems;
       if (receiveGold > 0) deal.promise.rewardGold = receiveGold;
       delete deal.terms.receiveItems;
       delete deal.terms.receiveGold;
     }
+  }
+
+  // 只引用最终保留的交付条款；原始报酬可能随无效承诺一起被丢弃。
+  if (itemDraft && [...(deal.terms.receiveItems ?? []), ...(deal.promise?.rewardItems ?? [])].some((t) => t.itemId === itemDraft!.itemId)) {
+    deal.itemDraft = itemDraft;
   }
 
   // 自定义角色同理：只在真正交付时才带上定义

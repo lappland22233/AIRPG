@@ -54,7 +54,9 @@ export function summarizeEvents(input: SummaryInput): SummaryRecord {
   }
 
   return {
-    id: `sum_${worldId}_${fromSeq}_${toSeq}`,
+    // Sequence numbers are scoped to a timeline. Encode the tuple so equal
+    // ranges on different branches cannot overwrite each other in IndexedDB.
+    id: `sum_v2_${encodeURIComponent(JSON.stringify([worldId, timelineId, fromSeq, toSeq]))}`,
     worldId,
     timelineId,
     fromSeq,

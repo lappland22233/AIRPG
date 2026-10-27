@@ -468,7 +468,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
     type: "PROMISE_FULFILLED",
     description: "兑现承诺",
-    payloadSchema: object({ promiseId: idStr }, ["promiseId"]),
+    payloadSchema: object({ promiseId: idStr, rewardGranted: bool }, ["promiseId"]),
     importance: "S",
     defaultTier: "restricted",
   },

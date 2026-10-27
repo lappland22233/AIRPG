@@ -73,6 +73,15 @@ describe("对白守卫：清洗", () => {
     ]);
     expect(lines).toHaveLength(1);
   });
+
+  it("长对白使用可配置上限，保留原文且按设定截断", () => {
+    const text = "这件事我得仔细跟你说清楚。".repeat(12);
+    expect(cleanDialogueText(text, 300)).toBe(text);
+    expect(cleanDialogueText(text, 100).length).toBeLessThanOrEqual(100);
+    const { state, npc } = makeState();
+    const result = verifyDialogueLines({ lines: [{ characterId: npc.id, text }], state, narration: "", maxCharacters: 300 });
+    expect(result.accepted[0].text).toBe(text);
+  });
 });
 
 describe("对白守卫：说话人与内容复核", () => {

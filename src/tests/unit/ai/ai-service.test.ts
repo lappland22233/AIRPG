@@ -480,9 +480,9 @@ describe("NPC 对白知识隔离", () => {
     vi.stubGlobal("fetch", fetchMock);
     const action = { id: "budget-dialogue", turnId: "budget-dialogue", type: "wait", actorId: playerId, targetIds: [] as string[], parameters: {}, source: "player" as const, createdAt: 1, rulesetVersion: 1 };
     const result = await aiService.generate({ state, action, config: { ...config, dialogueMaxSpeakers: 20, dialogueMaxCharacters: 600, agentConfig: { maxRequests: 8 } }, allowProposals: false, retryPolicy: { maxRetries: 0, acceptThreshold: 0 } });
-    expect(result.response.dialogue).toHaveLength(5);
+    expect(result.response.dialogue).toHaveLength(6);
     expect(result.response.dialogue?.every(line => line.text.length === 450)).toBe(true);
-    expect(fetchMock.mock.calls.map(([, init]) => channelOf(JSON.parse(String(init?.body)).messages))).toEqual(["dialogue", "dialogue", "dialogue", "dialogue", "dialogue", "narration"]);
+    expect(fetchMock.mock.calls.map(([, init]) => channelOf(JSON.parse(String(init?.body)).messages))).toEqual(["dialogue", "dialogue", "dialogue", "dialogue", "dialogue", "dialogue", "narration"]);
   });
 
 });

@@ -13,6 +13,22 @@ import { findPlayer } from "@/modules/engine/state-utils";
 import { createAdapter } from "./providers/adapter-registry";
 import { parseNpcAgencyResponse, validateProposals, type ValidatedProposal } from "./output-validator";
 
+/** Events directly witnessed in this location, without unrelated private state. */
+function witnessedPlayerEvent(event: GameEvent, state: GameState, playerId: string, locationId: string): GameEvent | undefined {
+  if (event.actorId !== playerId) return undefined;
+  let payload: Record<string, unknown> | undefined;
+  if (event.type === "PLAYER_MOVED" && event.payload.toLocationId === locationId) {
+    // Arrival is visible; the origin and travel history are not automatically known.
+    payload = { toLocationId: locationId };
+  } else if (event.type === "CHARACTER_TALKED" && state.characters.get(String(event.payload.characterId))?.locationId === locationId) {
+    payload = { characterId: event.payload.characterId, topic: event.payload.topic, message: event.payload.message };
+  } else if (event.type === "DAMAGE_APPLIED" && state.characters.get(String(event.payload.targetId))?.locationId === locationId) {
+    payload = { targetId: event.payload.targetId, amount: event.payload.amount, damageType: event.payload.damageType };
+  }
+  if (!payload) return undefined;
+  return { ...event, payload };
+}
+
 export const NPC_AGENCY_PROMPT_VERSION = "npc-agency-v1";
 export const MAX_NPC_AGENCY_EVENTS_PER_TURN = 3;
 
@@ -124,7 +140,11 @@ export async function decideNpcActions(options: {
   for (const npc of npcs) {
     // Agency is optional and must leave requests for dialogue and settlement.
     if (budget.requests >= budget.limits.maxRequests - Math.min(3, budget.limits.maxRequests)) break;
-    const visibleEvents = events.filter(event => event.actorId === npc.id || event.targetIds.includes(npc.id) || npc.knowledge.some(fact => fact.sourceEventId === event.id));
+    const visibleEvents = events.flatMap(event => {
+      if (event.actorId === npc.id || event.targetIds.includes(npc.id) || npc.knowledge.some(fact => fact.sourceEventId === event.id)) return [event];
+      const witnessed = witnessedPlayerEvent(event, state, player.id, npc.locationId);
+      return witnessed ? [witnessed] : [];
+    });
     let result: Awaited<ReturnType<typeof runAgent>>;
     try { result = await runAgent({ adapter: createAdapter(config), config, task: "npcAgency",
       scope: { worldId: state.worldId, timelineId: state.timelineId, turnId }, budget, signal, agentKey: npc.id,

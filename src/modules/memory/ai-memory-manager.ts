@@ -19,6 +19,9 @@ const LEVELS = new Set(["S", "A", "B", "C"]);
 
 /** Only deterministic, whole-fact matches can add a missing source; model guesses are not proof. */
 function matchingEvidence(memory: MemoryRecord, event: GameEvent, extractedMemories: MemoryRecordInput[]): string | undefined {
+  // Extracted memories use the source event's world time as validFrom.  Content
+  // alone cannot distinguish the same action repeated on a later turn.
+  if (!Number.isFinite(memory.validFrom) || event.occurredAt !== memory.validFrom) return undefined;
   const normalize = (value: string) => value.normalize("NFKC").trim().replace(/[。！？.!?\s]+$/u, "");
   const text = normalize(memory.content);
   if (!text) return undefined;
@@ -94,20 +97,25 @@ export async function manageMemoriesWithAi(options: {
 
   for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
     const batch = batches[batchIndex];
-    // Select candidates by each memory's evidence, including old events and payload tails.
-    // Bound each batch without systematically hiding older matches behind unrelated recent events.
+    // Only a unique deterministic match can repair a missing reference.  Even
+    // identical events at the same world time are ambiguous without their ID.
     const candidateById = new Map<string, { id: string; seq: number; type: string; evidence: string[] }>();
     const verifiedByMemory = new Map<string, Set<string>>();
     for (const memory of batch) {
-      const verified = new Set<string>();
+      const matches: Array<{ event: GameEvent; evidence: string }> = [];
       for (const event of eventsByNewest) {
         const evidence = matchingEvidence(memory, event, extractedByEvent.get(event.id) ?? []);
         if (evidence === undefined) continue;
+        matches.push({ event, evidence });
+        if (matches.length > 1) break;
+      }
+      const verified = new Set<string>();
+      if (matches.length === 1) {
+        const { event, evidence } = matches[0];
         verified.add(event.id);
         const candidate = candidateById.get(event.id);
         if (!candidate) candidateById.set(event.id, { id: event.id, seq: event.seq, type: event.type, evidence: [evidence] });
         else if (!candidate.evidence.includes(evidence)) candidate.evidence.push(evidence);
-        if (verified.size >= 3) break;
       }
       verifiedByMemory.set(memory.id, verified);
     }

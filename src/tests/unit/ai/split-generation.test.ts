@@ -111,6 +111,50 @@ describe("runtime role orchestration", () => {
     expect(JSON.parse(interaction.messages.find((m: { role: string }) => m.role === "user").content).data.dialogue).toEqual(result.response.dialogue);
     expect(result.validated.proposedEvents.some(event => event.type === "FAVORABILITY_CHANGED")).toBe(hasLine);
   });
+  it.each([2, 3])("简单行动的 %i 次请求额度可生成对白和旁白", async maxRequests => {
+    const input = fixture();
+    input.action = { ...input.action, type: "wait", targetIds: [], parameters: {} };
+    input.config.agentConfig = { maxRequests };
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "风停了。" }] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.response.dialogue?.[0].text).toBe("风停了。");
+    expect(result.dialogueFallback).toBe(false);
+    expect(fetchMock.mock.calls.map(call => channelOf(JSON.parse(String(call[1]?.body)).messages))).toEqual(["dialogue", "narration"]);
+  });
+  it("额度只够旁白时对未生成的对白启用本地兜底", async () => {
+    const input = fixture();
+    input.action = { ...input.action, type: "wait", targetIds: [], parameters: {} };
+    input.config.agentConfig = { maxRequests: 1 };
+    mockChannels({ narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.dialogueFallback).toBe(true);
+    expect(result.dialogueErrorType).toBe("agent_budget");
+    expect(result.response.narration).toBe(NARRATION);
+  });
+  it("三次请求额度可完成不需额外校验的对白、规划与旁白", async () => {
+    const input = fixture();
+    input.config.agentConfig = { maxRequests: 3 };
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "风停了。" }] }], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.response.dialogue?.[0].text).toBe("风停了。");
+    expect(fetchMock.mock.calls.map(call => channelOf(JSON.parse(String(call[1]?.body)).messages))).toEqual(["dialogue", "interaction", "narration"]);
+  });
+  it("后续角色格式错误时保留先前台词与相应后果", async () => {
+    const input = fixture();
+    const other = createNpcCharacter(input.world, "main", { id: "other", name: "船员", locationId: input.player.locationId });
+    input.state.characters.set(other.id, other);
+    input.state.world.narrativeConfig.dialogueRatio = 1;
+    input.action.targetIds = [];
+    const line = { characterId: input.npc.id, text: "我先去看看。" };
+    const fetchMock = mockChannels({ dialogue: [{ lines: [line], favorDelta: [{ characterId: input.npc.id, delta: 1, reason: "回应" }] }, { invalid: true }, { invalid: true }], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.dialogueFallback).toBe(false);
+    expect(result.dialogueErrorType).toBe("schema_violation");
+    expect(result.response.dialogue).toEqual([line]);
+    expect(result.validated.proposedEvents.some(event => event.type === "FAVORABILITY_CHANGED")).toBe(true);
+    const interaction = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body))).find(body => channelOf(body.messages) === "interaction");
+    expect(JSON.parse(interaction.messages.find((m: { role: string }) => m.role === "user").content).data.dialogue).toEqual([line]);
+  });
   it("skips dialogue and world planning for a simple deterministic action with no NPC", async () => {
     const input = fixture(false); const fetchMock = mockChannels({ narration: [{ narration: NARRATION, proposedEvents: [] }] });
     const result = await aiService.generate(input);

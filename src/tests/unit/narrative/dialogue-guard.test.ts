@@ -82,6 +82,13 @@ describe("对白守卫：清洗", () => {
     const result = verifyDialogueLines({ lines: [{ characterId: npc.id, text }], state, narration: "", maxCharacters: 300 });
     expect(result.accepted[0].text).toBe(text);
   });
+
+  it("极短上限保留台词且不会拆开代理对", () => {
+    expect(cleanDialogueLines([{ characterId: "npc-salt", text: "你好" }], 1)[0].text).toBe("你");
+    expect(cleanDialogueLines([{ characterId: "npc-salt", text: "😀你好" }], 2)[0].text).toBe("😀你");
+    expect(cleanDialogueText("𠀀你好", 2)).toBe("𠀀你");
+    expect(Array.from(cleanDialogueText("😀你好啊", 3))).toHaveLength(3);
+  });
 });
 
 describe("对白守卫：说话人与内容复核", () => {

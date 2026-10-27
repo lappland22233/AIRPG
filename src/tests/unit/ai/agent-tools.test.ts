@@ -65,6 +65,40 @@ describe("world query tools", () => {
     expect(JSON.stringify(await multi.execute("read_world", { section: "routes", characterId: npc.id }))).not.toContain("hidden-route");
     expect(JSON.stringify(await createWorldTools({ state, role: "interaction" }).execute("read_world", { section: "routes" }))).toContain("hidden-route");
   });
+  it("does not grant NPCs locations or routes discovered only by the player", async () => {
+    const { state, world, npc, other } = fixture();
+    const secret = "secret-location";
+    const route = "secret-route";
+    world.locations.push({ ...world.locations[0], id: secret, name: "密室", discoveredByDefault: false });
+    world.connections.push({ id: route, fromId: npc.locationId, toId: secret, travelMinutes: 5, bidirectional: true });
+    state.locationRuntime.set(secret, { id: "runtime-secret", worldId: world.id, timelineId: state.timelineId, locationId: secret, discovered: true, visitedCount: 1, occurredEventIds: [] });
+    const tools = createWorldTools({ state, role: "dialogue", characterIds: [npc.id, other.id] });
+    expect(JSON.stringify(await tools.execute("search_entities", { kind: "location", characterId: npc.id }))).not.toContain(secret);
+    expect(JSON.stringify(await tools.execute("read_entity", { kind: "location", id: secret, characterId: npc.id }))).toContain("not_found_or_not_visible");
+    expect(JSON.stringify(await tools.execute("read_world", { section: "routes", characterId: npc.id }))).not.toContain(route);
+
+    memoryService.index.add({ ...memory(world.id), id: "location-memory", subjectIds: [npc.id], relatedEntityIds: [secret], sourceEventIds: ["location-event"] });
+    other.knowledge.push({ factId: "location-memory", sourceEventId: "location-event", knowledgeKind: "rumor", learnedAt: 1 });
+    npc.knowledge.push({ factId: "location-memory", sourceEventId: "location-event", knowledgeKind: "certain", learnedAt: 1 });
+    // Awareness of the destination does not itself reveal an undisclosed route.
+    const knownDestination = createWorldTools({ state, role: "dialogue", characterIds: [npc.id, other.id] });
+    expect(JSON.stringify(await knownDestination.execute("read_entity", { kind: "location", id: secret, characterId: npc.id }))).toContain("密室");
+    expect(JSON.stringify(await knownDestination.execute("read_world", { section: "routes", characterId: npc.id }))).not.toContain(route);
+    expect(JSON.stringify(await knownDestination.execute("read_entity", { kind: "location", id: secret, characterId: other.id }))).toContain("not_found_or_not_visible");
+
+    memoryService.index.add({ ...memory(world.id), id: "route-memory", subjectIds: [npc.id], relatedEntityIds: [route], sourceEventIds: ["route-event"] });
+    npc.knowledge.push({ factId: "route-memory", sourceEventId: "route-event", knowledgeKind: "certain", learnedAt: 2 });
+    const withRoute = createWorldTools({ state, role: "dialogue", characterIds: [npc.id, other.id] });
+    expect(JSON.stringify(await withRoute.execute("read_world", { section: "routes", characterId: npc.id }))).toContain(route);
+    expect(JSON.stringify(await withRoute.execute("read_world", { section: "routes", characterId: other.id }))).not.toContain(route);
+  });
+  it("reports original connection indices for filtered route evidence", async () => {
+    const { state, npc } = fixture();
+    state.world.connections.push({ id: "last-route", fromId: npc.locationId, toId: "missing-location", travelMinutes: 5, bidirectional: true });
+    const index = state.world.connections.length - 1;
+    const result = await createWorldTools({ state, role: "world-validation" }).execute("read_world", { section: "routes", locationId: "missing-location" });
+    expect(result).toMatchObject({ data: { items: [{ id: "last-route", evidencePath: `/world/connections/${index}` }] } });
+  });
   it("caches before retrieving and invalidates when the memory version changes", async () => {
     const { state, world } = fixture(); memoryService.index.add(memory(world.id));
     const search = vi.spyOn(memoryService, "search");

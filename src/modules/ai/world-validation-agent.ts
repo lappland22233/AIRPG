@@ -49,6 +49,9 @@ function currentAuthoritySnapshot(state: GameState): Record<string, unknown> {
       dynamicItems: state.dynamicItems,
     },
     current: {
+      // Keep the compact scene's exact paths and ordering: those are the values
+      // the validator receives and may cite without an additional tool query.
+      ...compactScene(state),
       worldTime: state.worldTime,
       turnCount: state.turnCount,
       player: player ? {
@@ -188,23 +191,57 @@ export async function validateCurrentTurnWithAgent(input: {
   const baseTools = createWorldTools({ state, role: "world-validation", config, budget, signal: input.signal, turnId: action.turnId });
   const tools = { definitions: baseTools.definitions.filter(t => !["reserve_id", "preview_events"].includes(t.function.name)), execute: async (name: string, args: Record<string, unknown>) => {
     const result = await baseTools.execute(name, args);
-    if (name === "read_events" && result && typeof result === "object") {
-      const events = (result as { data?: unknown }).data;
+    const data = result && typeof result === "object" ? (result as { data?: unknown }).data : undefined;
+    const record = (value: unknown): Record<string, unknown> | undefined =>
+      value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+    if (name === "read_events") {
+      const events = data;
       if (Array.isArray(events)) {
         const ledger = (authority.events ??= Object.create(null)) as Record<string, unknown>;
-        for (const event of events) if (event && typeof event.id === "string" && typeof event.seq === "number" && event.timelineId === state.timelineId) ledger[event.id] = event;
+        for (const value of events) {
+          const event = record(value);
+          if (event && typeof event.id === "string" && typeof event.seq === "number" && event.timelineId === state.timelineId) {
+            ledger[event.id] = event;
+            addEvidence(event, `/events/${escapePointer(event.id)}`);
+          }
+        }
       }
     }
-    const recordEvidence = (value: unknown): void => {
-      if (!value || typeof value !== "object") return;
-      const object = value as Record<string, unknown>;
-      if (typeof object.evidencePath === "string") {
-        const data = Object.hasOwn(object, "data") ? object.data : Object.fromEntries(Object.entries(object).filter(([key]) => !["evidencePath", "kind"].includes(key)));
-        addEvidence(data, object.evidencePath);
+    // Only recognize the tool's known result envelope, never arbitrary nested
+    // fields named evidencePath from world data, event payloads or plugins.
+    const envelope = record(data);
+    if (name === "read_entity" && envelope && Object.hasOwn(envelope, "data") && typeof args.kind === "string" && typeof args.id === "string") {
+      const path = `/entities/${escapePointer(args.kind)}/${escapePointer(args.id)}${typeof args.path === "string" ? args.path : ""}`;
+      if (envelope.evidencePath === path) addEvidence(envelope.data, path);
+    } else if (name === "search_entities" && Array.isArray(envelope?.items)) {
+      for (const value of envelope.items) {
+        const item = record(value);
+        if (!item || typeof item.kind !== "string" || typeof item.id !== "string") continue;
+        const path = `/entities/${escapePointer(item.kind)}/${escapePointer(item.id)}`;
+        if (item.evidencePath === path) addEvidence(Object.fromEntries(Object.entries(item).filter(([key]) => !["evidencePath", "kind"].includes(key))), path);
       }
-      Object.values(object).forEach(recordEvidence);
-    };
-    recordEvidence(result);
+    } else if (name === "read_world" && envelope) {
+      if (args.section === "routes" && Array.isArray(envelope.items)) {
+        for (const value of envelope.items) {
+          const item = record(value);
+          if (!item || typeof item.evidencePath !== "string") continue;
+          const match = /^\/world\/connections\/(0|[1-9]\d*)$/.exec(item.evidencePath);
+          if (!match || state.world.connections[Number(match[1])]?.id !== item.id) continue;
+          addEvidence(Object.fromEntries(Object.entries(item).filter(([key]) => key !== "evidencePath")), item.evidencePath);
+        }
+      } else if (args.section === "settings" && Array.isArray(envelope.items)) {
+        for (const value of envelope.items) {
+          const item = record(value);
+          if (!item || typeof item.field !== "string" || !["geography", "socialStructure", "attributeDefinitions"].includes(item.field)) continue;
+          const path = `/world/${item.field}`;
+          if (item.evidencePath === path && Object.hasOwn(item, "data")) addEvidence(item.data, path);
+        }
+      } else if (Object.hasOwn(envelope, "data")) {
+        const root = args.section === "rules" ? "/world/ruleset" : args.section === "lore" ? "/world/lore" : args.section === "story" ? "/world/story" : args.section === "settings" ? "/world" : undefined;
+        const path = root === undefined ? undefined : root + (typeof args.path === "string" ? args.path : "");
+        if (path !== undefined && envelope.evidencePath === path) addEvidence(envelope.data, path);
+      }
+    }
     return result;
   } };
   try {

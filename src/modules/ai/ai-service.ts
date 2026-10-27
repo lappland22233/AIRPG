@@ -221,7 +221,7 @@ export class AiService {
                 relationship: character.relationships[action.actorId], knowledge: character.knowledge,
                 recentLines: request.recentNpcLines?.[character.id] ?? [] }],
               dialogueLimits: { maxSpeakers: 1, maxCharacters: limits.maxCharacters },
-              conversation: history.filter(h => h.targetCharacterIds?.includes(character.id)).slice(-preset.recentTurns)
+              conversation: history.filter(h => h.targetCharacterIds?.includes(character.id) || h.dialogue?.some(line => line.characterId === character.id)).slice(-preset.recentTurns)
                 .map(h => ({ playerMessage: h.playerMessage, dialogue: h.dialogue?.filter(line => line.characterId === character.id) })),
             }, raw => {
               const parsed = parseDialogueResponse(raw);
@@ -234,7 +234,8 @@ export class AiService {
               const aiError = toAiError(error);
               if (aiError.type !== "agent_budget") throw error;
               budget.check(request.signal);
-              dialogueFallback = true; dialogueErrorType = aiError.type;
+              dialogueFallback = result.lines.length === 0; dialogueErrorType = aiError.type;
+              if (dialogueFallback) { result.favorDelta = []; result.suggestedChoices = []; }
               break;
             }
             result.lines.push(...part.lines);

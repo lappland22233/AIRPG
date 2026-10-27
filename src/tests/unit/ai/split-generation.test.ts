@@ -79,6 +79,38 @@ describe("runtime role orchestration", () => {
     const body = String(fetchMock.mock.calls[0][1]?.body);
     expect(body).toContain("灯塔在哪？"); expect(body).toContain("东边。"); expect(onDialogueReady).toHaveBeenCalled();
   });
+  it("includes untargeted exchanges spoken by this NPC while excluding other NPC lines", async () => {
+    const input = fixture();
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "明白了。" }] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    await aiService.generate({ ...input, narrativeHistory: [
+      { turnId: "old-1", narration: "", eventTypes: [], targetCharacterIds: [], playerMessage: "附近有什么？", dialogue: [{ characterId: input.npc.id, text: "东边有灯塔。" }, { characterId: "other", text: "这是别人说的话。" }] },
+      { turnId: "old-2", narration: "", eventTypes: [], targetCharacterIds: [], playerMessage: "别人听见的秘密", dialogue: [{ characterId: "other", text: "我听见了。" }] },
+    ] });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const context = JSON.parse(body.messages.find((m: { role: string }) => m.role === "user").content);
+    expect(context.data.conversation).toEqual([{ playerMessage: "附近有什么？", dialogue: [{ characterId: input.npc.id, text: "东边有灯塔。" }] }]);
+    expect(JSON.stringify(context.data.conversation)).not.toContain("别人听见的秘密");
+  });
+  it.each([true, false])("保留已有台词并在没有有效台词时兜底（有台词：%s）", async (hasLine) => {
+    const input = fixture();
+    const other = createNpcCharacter(input.world, "main", { id: "other", name: "船员", locationId: input.player.locationId });
+    input.state.characters.set(other.id, other);
+    input.state.world.narrativeConfig.dialogueRatio = 1;
+    input.action.targetIds = [];
+    input.config.agentConfig = { maxStepsPerAgent: 1 };
+    const text = "那就一起去看看。";
+    const fetchMock = mockChannels({ dialogue: [
+      { lines: hasLine ? [{ characterId: input.npc.id, text }] : [], favorDelta: [{ characterId: input.npc.id, delta: 1, reason: "回应" }] },
+      { invalid: true },
+    ], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.dialogueErrorType).toBe("agent_budget");
+    expect(result.dialogueFallback).toBe(!hasLine);
+    expect(result.response.dialogue).toEqual(hasLine ? [{ characterId: input.npc.id, text }] : []);
+    const interaction = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body))).find(body => channelOf(body.messages) === "interaction");
+    expect(JSON.parse(interaction.messages.find((m: { role: string }) => m.role === "user").content).data.dialogue).toEqual(result.response.dialogue);
+    expect(result.validated.proposedEvents.some(event => event.type === "FAVORABILITY_CHANGED")).toBe(hasLine);
+  });
   it("skips dialogue and world planning for a simple deterministic action with no NPC", async () => {
     const input = fixture(false); const fetchMock = mockChannels({ narration: [{ narration: NARRATION, proposedEvents: [] }] });
     const result = await aiService.generate(input);

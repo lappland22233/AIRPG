@@ -8,14 +8,13 @@ import { writeRequestLog, enforceRequestLogStorageLimit } from "./request-log";
 import { estimateCost } from "./token-stats";
 import { resolveApiKey } from "./secure-config";
 import { providerCacheTracker, cacheParamsFor } from "./cache-manager";
-import { modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
+import { AGENT_LIMIT_KEYS, DEFAULT_AGENT_LIMITS, isValidAgentLimit } from "./agent-limits";
 import { stableStringify } from "@/utils/stable-stringify";
 import { NarrationStreamExtractor } from "@/modules/narrative/narration-stream";
-import type { AiTask } from "@/types/ai";
+import type { AiTask, AiTextTask } from "@/types/ai";
 
-export const DEFAULT_AGENT_LIMITS: AgentLimits = {
-  maxRequests: 12, maxStepsPerAgent: 4, maxToolCalls: 32, maxDurationMs: 120000, maxTotalTokens: 64000,
-};
+export { DEFAULT_AGENT_LIMITS } from "./agent-limits";
 export class AgentBudget {
   readonly limits: AgentLimits;
   readonly startedAt = Date.now();
@@ -27,9 +26,9 @@ export class AgentBudget {
   private steps = new Map<string, number>();
   constructor(config?: AiConfig["agentConfig"], private outputReserve = 2000) {
     this.limits = { ...DEFAULT_AGENT_LIMITS };
-    for (const key of Object.keys(this.limits) as Array<keyof AgentLimits>) {
+    for (const key of AGENT_LIMIT_KEYS) {
       const value = config?.[key];
-      if (typeof value === "number" && Number.isFinite(value)) this.limits[key] = Math.max(1, Math.min(DEFAULT_AGENT_LIMITS[key], Math.floor(value)));
+      if (isValidAgentLimit(key, value)) this.limits[key] = value;
     }
   }
   check(signal?: AbortSignal): void {
@@ -95,7 +94,7 @@ function jsonCalls(content: string): { calls: ToolCall[]; content: string } {
 }
 
 export async function runAgent(input: {
-  adapter: AiProviderAdapter; config: AiConfig; task: AiTask;
+  adapter: AiProviderAdapter; config: AiConfig; task: AiTextTask;
   scope: { worldId: string; timelineId: string; turnId: string };
   messages: ChatMessage[]; tools: AgentToolset; budget: AgentBudget; signal?: AbortSignal;
   validateFinal?: (content: string) => unknown;
@@ -122,7 +121,7 @@ export async function runAgent(input: {
   let parseRepairs = 0;
   for (;;) {
     budget.check(input.signal);
-    const maxTokens = Math.max(1, Math.min(input.maxTokens ?? config.maxOutputTokens, config.maxOutputTokens));
+    const maxTokens = input.maxTokens ?? maxOutputTokensForTask(config, task);
     const inputTokens = estimateTokens(stableStringify({ messages, tools: native ? tools.definitions : [] }));
     const contextWindow = config.modelProfile.contextWindow ?? 32000;
     if (inputTokens + maxTokens > contextWindow) throw new AiServiceError("context_overflow", "Agent 上下文超限，请减少查询范围或缩短世界核心设定");

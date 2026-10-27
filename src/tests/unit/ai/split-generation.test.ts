@@ -30,6 +30,17 @@ function mockChannels(payloads: Record<string, unknown[]>) {
 beforeEach(async () => { await resetDatabase(); resetAiSessionStateForTests(); vi.mocked(validateCurrentTurnWithAgent).mockReset().mockResolvedValue({ findings: [] }); });
 afterEach(() => vi.unstubAllGlobals());
 describe("runtime role orchestration", () => {
+  it("sends each role's configured output limit through the Agent runtime", async () => {
+    const input = fixture();
+    input.config.taskMaxOutputTokens = { dialogue: 5000, interaction: 12000, narration: 9000 };
+    input.config.agentConfig = { maxTotalTokens: 128000 };
+    const fetchMock = mockChannels({ dialogue: [{ lines: [] }], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    await aiService.generate(input);
+    const bodies = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body)));
+    expect(bodies.map(body => [channelOf(body.messages), body.max_tokens])).toEqual([
+      ["dialogue", 5000], ["interaction", 12000], ["narration", 9000],
+    ]);
+  });
   it("plans world consequences after this turn's actual dialogue, then narrates", async () => {
     const input = fixture();
     const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "先付报酬，我才同行。" }] }], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });

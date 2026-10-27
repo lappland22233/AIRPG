@@ -17,7 +17,8 @@ import {
   stripSecrets,
 } from "@/modules/ai/secure-config";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
-import { normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
+import { AI_TEXT_TASKS, isValidOutputTokenLimit, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
+import { AGENT_LIMIT_KEYS, isValidAgentLimit } from "@/modules/ai/agent-limits";
 import type { AiConfig } from "@/types";
 
 export interface ConnectionTestResult {
@@ -60,11 +61,12 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       apiKeyStorage: "memory",
       modelName: "gpt-4o-mini",
       requestTimeoutMs: 60000,
-      maxOutputTokens: 2000,
+      maxOutputTokens: 8192,
       temperature: 0.8,
       topP: 0.95,
       taskReasoningEffort: {},
       taskModels: {},
+      taskMaxOutputTokens: {},
       memoryAutoManagement: false,
       aiEmbeddings: false,
       aiSummaries: false,
@@ -82,7 +84,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
         currency: "USD",
       },
       cacheConfig: { supportsCaching: "unknown" },
-      // 默认拆成「旁白 / 对白」两次调用：一致性更好，也是去 AI 味的结构性前提
+      // 运行时 Agent 按角色分工，额度留空时使用默认值。
       narrativeMode: "agent",
       createdAt: now,
       updatedAt: now,
@@ -91,6 +93,13 @@ export const useAiConfigStore = defineStore("ai-config", () => {
 
   /** 保存配置（密钥按策略处理：local = 写入本记录（IndexedDB）；memory = 仅会话内存） */
   async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
+    if (!isValidOutputTokenLimit(config.maxOutputTokens)) throw new Error("通用输出 Token 上限必须是大于 0 的整数");
+    if (AI_TEXT_TASKS.some((task) => config.taskMaxOutputTokens?.[task] !== undefined && !isValidOutputTokenLimit(config.taskMaxOutputTokens[task]))) {
+      throw new Error("任务输出 Token 上限必须留空或填写大于 0 的整数");
+    }
+    if (AGENT_LIMIT_KEYS.some((key) => config.agentConfig?.[key] !== undefined && !isValidAgentLimit(key, config.agentConfig[key]))) {
+      throw new Error("Agent 回合额度必须留空或填写有效的正整数，耗时不得超过 2147483647 毫秒");
+    }
     const toSave = stripSecrets(config);
     // 表单允许空 key 表示「不更改」。读取当前 store/IDB 的配置，避免在
     // 尚未 loadConfigs 的编辑路径中丢失本地密钥。

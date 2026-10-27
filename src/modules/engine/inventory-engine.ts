@@ -138,7 +138,7 @@ export function buildUseItemEvents(
       events.push({
         type: "STATUS_EFFECT_ADDED",
         actorId: characterId,
-        payload: { characterId, effectId: effect.effectId, remainingTurns: effect.durationTurns ?? 0 },
+        payload: { characterId, effectId: effect.effectId, remainingTurns: effect.durationTurns ?? 0, skipNextActionTick: true },
         reason: `使用 ${def.name}`,
         importance: "B",
       });

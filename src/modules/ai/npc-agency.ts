@@ -125,7 +125,7 @@ export async function decideNpcActions(options: {
       npcs: npcs.map(c => ({ id: c.id, name: c.name, personality: c.personality, description: c.description,
         knownFacts: c.knowledge, relationshipToPlayer: c.relationships[player.id] })),
     }) }], tools: createWorldTools({ state, role: "npcAgency", config, budget, signal, turnId, characterIds: npcs.map(c => c.id) }),
-    validateFinal: parseNpcAgencyResponse, promptVersion: `${AGENT_PROMPT_VERSION}/npcAgency`, maxTokens: Math.min(1400, config.maxOutputTokens),
+    validateFinal: parseNpcAgencyResponse, promptVersion: `${AGENT_PROMPT_VERSION}/npcAgency`,
   });
   return gateNpcAgencyProposals(validateProposals(parseNpcAgencyResponse(result.content), state), state);
 }

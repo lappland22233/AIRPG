@@ -17,6 +17,21 @@ function fixture() {
 beforeEach(async () => { await resetDatabase(); resetAgentCapabilitiesForTests(); });
 afterEach(() => { vi.unstubAllGlobals(); });
 describe("bounded agent runtime", () => {
+  it("accepts a higher per-agent step budget and actually completes a longer tool loop", async () => {
+    const input = fixture();
+    input.budget = new AgentBudget({ maxRequests: 20, maxStepsPerAgent: 6, maxToolCalls: 40, maxTotalTokens: 100000 });
+    const fetchMock = vi.fn();
+    for (let i = 0; i < 5; i++) fetchMock.mockResolvedValueOnce(response(null, [call(`call-${i}`)]));
+    fetchMock.mockResolvedValueOnce(response({ proposedEvents: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await runAgent({ ...input, promptVersion: "test" });
+    expect(input.budget.requests).toBe(6);
+    expect(input.budget.limits).toMatchObject({ maxRequests: 20, maxStepsPerAgent: 6, maxToolCalls: 40, maxTotalTokens: 100000 });
+  });
+  it("rejects invalid limits by falling back to the defaults", () => {
+    const budget = new AgentBudget({ maxRequests: -1, maxStepsPerAgent: Infinity, maxDurationMs: 2147483648 });
+    expect(budget.limits).toMatchObject({ maxRequests: 12, maxStepsPerAgent: 4, maxDurationMs: 120000 });
+  });
   it("continues native tool-only responses, preserves call IDs and logs every physical request", async () => {
     const input = fixture();
     const fetchMock = vi.fn().mockResolvedValueOnce(response(null, [call()])).mockResolvedValueOnce(response({ proposedEvents: [] }));

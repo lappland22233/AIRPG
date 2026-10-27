@@ -145,14 +145,32 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
       case "CHARACTER_DIED":
         parts.push(`${nameOf(state, String(p.characterId))}倒下了。`);
         break;
-      case "CHARACTER_HEALED":
-        parts.push(`你恢复了生命。`);
+      case "CHARACTER_INCAPACITATED":
+        parts.push(`${nameOf(state, String(p.characterId))}被击倒了。`);
         break;
-      case "ITEM_ACQUIRED":
-        parts.push(`你获得了${state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId)}。`);
+      case "CHARACTER_RECOVERED":
+        parts.push(`${nameOf(state, String(p.characterId))}恢复了行动能力。`);
         break;
-      case "GOLD_CHANGED":
-        parts.push(`${Number(p.delta) >= 0 ? "你获得" : "你花费"}了 ${Math.abs(Number(p.delta))} 金币。`);
+      case "CHARACTER_HEALED": {
+        const target = state.characters.get(String(p.targetId));
+        parts.push(`${target?.kind === "player" ? "你" : nameOf(state, String(p.targetId))}恢复了生命。`);
+        break;
+      }
+      case "ITEM_ACQUIRED": {
+        const recipient = event.actorId ? state.characters.get(event.actorId) : undefined;
+        parts.push(`${recipient && recipient.kind !== "player" ? recipient.name : "你"}获得了${state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId)}。`);
+        break;
+      }
+      case "GOLD_CHANGED": {
+        const owner = event.actorId ? state.characters.get(event.actorId) : undefined;
+        const subject = owner && owner.kind !== "player" ? owner.name : "你";
+        const verb = Number(p.delta) >= 0 ? "获得" : subject === "你" ? "花费" : "失去";
+        const currency = state.world.currencies.find((item) => item.id === p.currencyId)?.name ?? "金币";
+        parts.push(`${subject}${verb}了 ${Math.abs(Number(p.delta))} ${currency}。`);
+        break;
+      }
+      case "LOOT_DROPPED":
+        parts.push("战利品留在原地，等待领取。");
         break;
       case "EXPERIENCE_GAINED":
         parts.push(`你获得了 ${Number(p.amount)} 点经验。`);

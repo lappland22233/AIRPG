@@ -65,7 +65,7 @@ export type RuleEffect =
   | { kind: "restoreStamina"; amount: number | string }
   | { kind: "addStatus"; effectId: string; durationTurns?: number }
   | { kind: "removeStatus"; effectId: string }
-  | { kind: "attributeBonus"; attribute: string; amount: number; temporary: boolean }
+  | { kind: "attributeBonus"; attribute: string; amount: number; temporary: boolean; durationTurns?: number }
   | { kind: "custom"; effectId: string; params?: Record<string, unknown> };
 
 /** 可测试随机源：实现方可注入种子，保证可复现 */

@@ -3,7 +3,7 @@
 import type { AiConfig, GameEvent, RequestDiagnostics } from "@/types";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
-import { modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { cacheParamsFor } from "./cache-manager";
@@ -50,7 +50,7 @@ export async function generateAiEventSummary(options: {
       temperature: 0.2,
       topP: config.topP,
       reasoningEffort: reasoningEffortForTask(config, "summary"),
-      maxTokens: Math.min(1600, config.maxOutputTokens),
+      maxTokens: maxOutputTokensForTask(config, "summary"),
       jsonMode: true,
       stream: false,
       extraParams: config.extraParams,

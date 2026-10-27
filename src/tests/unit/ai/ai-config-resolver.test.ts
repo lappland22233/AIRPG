@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
+import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig, maxOutputTokensForTask, maxOutputTokensForCombined } from "@/modules/ai/ai-config-resolver";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { setMemoryKey } from "@/modules/ai/secure-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -94,5 +94,25 @@ describe("AI 配置解析", () => {
     expect(modelNameForTask(cfg, "npcAgency")).toBe("gpt-test");
     expect(cfg.taskModels).toEqual({ dialogue: "dialogue-fast" });
     expect(modelNameForTask(normalizeAiConfig(config()), "narration")).toBe("gpt-test");
+  });
+
+  it("任务输出额度可高于或低于通用额度，旧配置保持原来的通用值", () => {
+    const oldConfig = normalizeAiConfig(config());
+    expect(maxOutputTokensForTask(oldConfig, "dialogue")).toBe(2000);
+    expect(maxOutputTokensForTask(oldConfig, "worldGen")).toBe(4000);
+    const cfg = config({ taskMaxOutputTokens: { narration: 12000, dialogue: 5000, interaction: 500, worldGen: 1500 } });
+    expect(maxOutputTokensForTask(cfg, "narration")).toBe(12000);
+    expect(maxOutputTokensForTask(cfg, "dialogue")).toBe(5000);
+    expect(maxOutputTokensForTask(cfg, "interaction")).toBe(500);
+    expect(maxOutputTokensForTask(cfg, "worldGen")).toBe(1500);
+    expect(maxOutputTokensForTask(cfg, "trade")).toBe(2000);
+    expect(maxOutputTokensForCombined(cfg)).toBe(12000);
+  });
+
+  it("读取配置时忽略无效或不支持的任务额度，运行时也安全回退", () => {
+    const cfg = config({ taskMaxOutputTokens: { narration: -1, dialogue: 1.5, interaction: Infinity, memory: 9000, embedding: 1000 } as AiConfig["taskMaxOutputTokens"] });
+    expect(normalizeAiConfig(cfg).taskMaxOutputTokens).toEqual({ memory: 9000 });
+    expect(maxOutputTokensForTask(cfg, "dialogue")).toBe(2000);
+    expect(maxOutputTokensForTask(config({ maxOutputTokens: NaN }), "npcAgency")).toBe(2000);
   });
 });

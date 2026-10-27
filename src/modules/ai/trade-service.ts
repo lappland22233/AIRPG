@@ -11,7 +11,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
-import { modelNameForTask } from "./ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
@@ -443,7 +443,7 @@ export async function negotiateTrade(options: {
         temperature: 0.7,
         topP: options.config.topP,
         reasoningEffort: options.config.reasoningEffort,
-        maxTokens: 1600,
+        maxTokens: maxOutputTokensForTask(options.config, "trade"),
         jsonMode: true,
         stream: false,
         extraParams: options.config.extraParams,

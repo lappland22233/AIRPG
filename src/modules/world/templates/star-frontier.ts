@@ -71,9 +71,10 @@ export function buildStarFrontierWorld(): WorldDefinition {
     },
     ruleset: createDefaultRuleset(),
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
+    initialSkills: [{ skillId: skillAim, level: 1 }, { skillId: skillRepair, level: 1 }],
     skills: [
-      { id: skillAim, name: "稳定射击", description: "利用掩体和呼吸控制完成精准射击。", type: "active", maxLevel: 10, cost: { resource: "stamina", amount: 2 }, damageMultiplier: "1.5" },
-      { id: skillRepair, name: "应急检修", description: "快速处理装备故障与外伤。", type: "active", maxLevel: 5, cost: { resource: "mp", amount: 4 }, effects: [{ kind: "heal", amount: "10 + 2 * level" }] },
+      { id: skillAim, name: "稳定射击", description: "利用掩体和呼吸控制完成精准射击。", type: "active", target: "enemy", cooldownTurns: 1, maxLevel: 10, cost: { resource: "stamina", amount: 2 }, damageMultiplier: "1.5" },
+      { id: skillRepair, name: "应急检修", description: "快速处理装备故障与外伤。", type: "active", target: "ally", cooldownTurns: 2, maxLevel: 5, cost: { resource: "mp", amount: 4 }, effects: [{ kind: "heal", amount: "10 + 2 * level" }] },
     ],
     classes: [
       { id: clsPilot, name: "远航飞行员", description: "习惯在燃料报警和通讯延迟中判断航线。", primaryAttributes: ["agility", "perception"], growthCurve: { agility: 1.2, perception: 1.1 } },

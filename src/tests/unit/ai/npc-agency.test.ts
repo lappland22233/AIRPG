@@ -52,7 +52,7 @@ describe("NPC 自主行动权限", () => {
     const { state, npc } = await gameState();
     state.world.narrativeConfig.npcProactivity = 1;
     state.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 1 };
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({
       choices: [{ message: { content: JSON.stringify({
         narration: "",
         proposedEvents: [{
@@ -65,10 +65,12 @@ describe("NPC 自主行动权限", () => {
         }],
       }) } }],
       usage: { prompt_tokens: 10, completion_tokens: 8 },
-    }), { status: 200, headers: { "Content-Type": "application/json" } })));
+    }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
 
-    const result = await decideNpcActions({ state, config, turnId: "turn-1" as never, events: [] });
+    const result = await decideNpcActions({ state, config: { ...config, taskMaxOutputTokens: { npcAgency: 7000 } }, turnId: "turn-1" as never, events: [] });
 
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).max_tokens).toBe(7000);
     expect(result?.proposedEvents.map((event) => event.type)).toEqual(["CHARACTER_TALKED"]);
   });
 

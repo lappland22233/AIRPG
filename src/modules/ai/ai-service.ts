@@ -214,7 +214,7 @@ export class AiService {
             dialogueRejected = checked.rejected;
             if (checked.rejected.length) throw new AiServiceError("schema_violation", buildDialogueFeedback(checked.rejected));
             return { ...parsed, lines: checked.accepted };
-          }, Math.min(1000, config.maxOutputTokens));
+          });
           dialoguePlan = result;
           dialogue = result.lines; favor = sanitizeFavorDelta({ favorDelta: result.favorDelta }, current);
           choices = sanitizeActionChoices(result.suggestedChoices, current);
@@ -231,7 +231,7 @@ export class AiService {
       const needsPlanning = request.allowProposals !== false && (firstArrival || action.type === "talk" || typeof action.parameters.intent === "string" || typeof action.parameters.message === "string" || !["move", "rest", "wait", "attack", "defend", "use_item", "retreat"].includes(action.type));
       if (needsPlanning) {
         const planned = await task("interaction", current, { dialogue, committedEvents: request.events ?? [],
-          recentHistory: history.slice(-preset.recentTurns).map(h => ({ turnId: h.turnId, narration: h.narration.slice(0, 450), dialogue: h.dialogue })) }, parseInteractionResponse, Math.min(1800, config.maxOutputTokens));
+          recentHistory: history.slice(-preset.recentTurns).map(h => ({ turnId: h.turnId, narration: h.narration.slice(0, 450), dialogue: h.dialogue })) }, parseInteractionResponse);
         proposed = planned.proposedEvents;
         choices = sanitizeActionChoices([...choices, ...(planned.suggestedChoices ?? [])], current);
       }
@@ -279,7 +279,7 @@ export class AiService {
         }
         return { narration: parsed.narration, proposedEvents: [], continuityNotes: parsed.continuityNotes, unresolvedQuestions: parsed.unresolvedQuestions };
       };
-      let narration = await task("narration", current, narrativeData, assess, config.maxOutputTokens, true);
+      let narration = await task("narration", current, narrativeData, assess, undefined, true);
       const beforeTransform = narration.narration;
       if (request.transformNarration) {
         narration.narration = cleanNarration(await request.transformNarration(narration.narration));

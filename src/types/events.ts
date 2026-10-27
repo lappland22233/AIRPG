@@ -39,6 +39,8 @@ export interface GameEvent {
   /** 世界内时间戳（time-engine 世界时钟） */
   occurredAt: number;
   sourceActionId: ActionId;
+  /** 新事件明确标记是否属于计时探索行动，旧事件按来源行动兼容推导。 */
+  countsAsPlayerTurn?: boolean;
   rulesetVersion: number;
   /** 因果关联 */
   causationIds?: EventId[];

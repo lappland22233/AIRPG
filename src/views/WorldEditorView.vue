@@ -27,6 +27,8 @@ import WorldAttributesSection from "@/components/world/WorldAttributesSection.vu
 import WorldLocationsSection from "@/components/world/WorldLocationsSection.vue";
 import WorldNpcsSection from "@/components/world/WorldNpcsSection.vue";
 import WorldNarrativeSection from "@/components/world/WorldNarrativeSection.vue";
+import WorldSkillsSection from "@/components/world/WorldSkillsSection.vue";
+import WorldCombatRulesSection from "@/components/world/WorldCombatRulesSection.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -37,6 +39,8 @@ const sections = [
   { key: "basic", label: "基本" },
   { key: "lore", label: "世界观" },
   { key: "attributes", label: "属性" },
+  { key: "skills", label: "技能" },
+  { key: "combat", label: "战斗规则" },
   { key: "locations", label: "地点与连接" },
   { key: "npcs", label: "NPC 名册" },
   { key: "ai", label: "AI 生成" },
@@ -338,6 +342,8 @@ function exportJson(): void {
           <WorldLoreSection v-model="draft" />
         </div>
         <WorldAttributesSection v-else-if="activeSection === 'attributes'" v-model="draft" />
+        <WorldSkillsSection v-else-if="activeSection === 'skills'" v-model="draft" />
+        <WorldCombatRulesSection v-else-if="activeSection === 'combat'" v-model="draft" />
         <WorldLocationsSection v-else-if="activeSection === 'locations'" v-model="draft" />
         <WorldNpcsSection v-else-if="activeSection === 'npcs'" v-model="draft" />
         <WorldNarrativeSection v-else-if="activeSection === 'narrative'" v-model="draft" />

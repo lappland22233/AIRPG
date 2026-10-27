@@ -28,6 +28,7 @@ export function useGoalGuidance(): GoalGuidanceView {
       endingId: game.currentEnding?.id ?? null,
       characters: game.characters,
       locations: game.locations,
+      turnCount: game.turnCount,
     });
   });
 

@@ -7,6 +7,8 @@ import type { GameAction } from "./events";
 
 export type ReasoningEffort = "low" | "medium" | "high";
 export type AiTask = "narration" | "dialogue" | "interaction" | "memory" | "npcAgency" | "summary" | "embedding" | "worldGen" | "trade" | "world-validation";
+/** 向量嵌入不产生聊天输出，因而没有输出 token 上限。 */
+export type AiTextTask = Exclude<AiTask, "embedding">;
 export type TaskReasoningEffort = ReasoningEffort | "provider-default";
 
 export interface ModelProfile {
@@ -51,6 +53,8 @@ export interface AiConfig {
   reasoningEffort?: ReasoningEffort;
   /** 各 AI 任务可单独选择模型；留空时沿用 modelName，仍使用同一服务商、接口地址与密钥。 */
   taskModels?: Partial<Record<AiTask, string>>;
+  /** 各文本任务的单次输出上限；未设置时沿用通用上限。 */
+  taskMaxOutputTokens?: Partial<Record<AiTextTask, number>>;
   /** 通道覆盖；provider-default 可显式忽略通用强度 */
   taskReasoningEffort?: Partial<Record<AiTask, TaskReasoningEffort>>;
   /** Master switch for per-world scheduled memory maintenance. Failure correction is independent. */

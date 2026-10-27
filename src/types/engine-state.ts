@@ -19,6 +19,9 @@ export interface GameState {
   dynamicItems: import("./world").ItemDefinition[];
   /** 队伍成员（角色 id） */
   party: string[];
+  pendingLoot: Map<string, import("./loot").LootDrop>;
+  combatSession?: import("./combat-session").CombatState;
+  combatRandomState?: number;
   factionRelations: Record<string, number>;
   promises: import("./character").PromiseRecord[];
   worldTime: number;

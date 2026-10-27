@@ -192,9 +192,12 @@ describe("周任务目标推进与完成", () => {
     state.turnCount = 500; // 远超任何常规任务时限
     expect(checkQuestTimeouts(state)).toEqual([]);
 
-    // 对照：有 timeoutTurns 的任务会被超时判定命中
+    // 周任务即使携带旧版错误计时字段，也只按世界时间过期，不受探索行动时限影响。
     const def = state.quests.get([...state.quests.keys()][0])!.weeklyDefinition as QuestDefinition;
     def.timeoutTurns = 10;
-    expect(checkQuestTimeouts(state).map((e) => e.type)).toContain("QUEST_FAILED");
+    const quest = [...state.quests.values()][0];
+    quest.acceptedAtTurn = 1;
+    quest.expiresAtTurn = 11;
+    expect(checkQuestTimeouts(state)).toEqual([]);
   });
 });

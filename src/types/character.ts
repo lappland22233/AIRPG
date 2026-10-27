@@ -12,6 +12,8 @@ export interface CharacterSkill {
   skillId: EntityId;
   level: number;
   cooldownUntilTurn?: number;
+  /** 本人成功行动计数达到该值时可再次施放；旧 turnCount 冷却不再沿用。 */
+  cooldownUntilAction?: number;
 }
 
 export interface InventorySlot {
@@ -26,6 +28,9 @@ export interface StatusEffectInstance {
   sourceEventId: EventId;
   remainingTurns?: number;
   magnitude?: number;
+  attributeBonuses?: Array<{ attribute: string; amount: number }>;
+  /** 自身本次施加的效果不在本次行动结束时缩短。 */
+  skipNextActionTick?: boolean;
 }
 
 export interface RelationshipDimensions {
@@ -98,6 +103,8 @@ export interface CharacterState {
   stamina: number;
   maxStamina: number;
   skills: CharacterSkill[];
+  /** 本人成功行动次数；AI 提议、学习与开战不推进。旧角色缺省为 0。 */
+  actionCount?: number;
   /** 按 equipSlot 索引 */
   equipment: Record<string, string | null>;
   inventory: InventorySlot[];

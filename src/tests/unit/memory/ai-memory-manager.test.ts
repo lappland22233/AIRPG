@@ -49,10 +49,12 @@ describe("AI 记忆整理与完整性修复", () => {
 
   it("只更新检索元数据，修复来源到真实事件，并保留 S 级事实", async () => {
     await memoriesRepository.put(memory({ importanceLevel: "S", importance: 1 }));
-    vi.stubGlobal("fetch", vi.fn(async () => modelResponse([{ id: "memory-1", importance: 0.1, importanceLevel: "C", tags: ["商队", "承诺"], sourceEventIds: ["event-valid", "invented"] }])));
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => modelResponse([{ id: "memory-1", importance: 0.1, importanceLevel: "C", tags: ["商队", "承诺"], sourceEventIds: ["event-valid", "invented"] }]));
+    vi.stubGlobal("fetch", fetchMock);
 
-    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config, events: [sourceEvent] });
+    const result = await manageMemoriesWithAi({ worldId: "world-1", timelineId: "main", config: { ...config, taskMaxOutputTokens: { memory: 9000 } }, events: [sourceEvent] });
 
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).max_tokens).toBe(9000);
     const saved = await memoriesRepository.get("memory-1");
     expect(result.repairedReferences).toBe(1);
     expect(saved).toMatchObject({ content: "玩家答应护送商队。", importanceLevel: "S", importance: 1, sourceEventIds: ["event-valid"], tags: ["商队", "承诺"] });

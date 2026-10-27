@@ -35,6 +35,22 @@ describe("存档格式迁移链", () => {
     });
   });
 
+  it("v2 升级保留历史事件、快照内容与摘要，新增字段由加载时兼容", () => {
+    const snapshots = [{ id: "old-snapshot", checksum: "original-checksum", state: { characters: [], quests: [] } }];
+    const events = [{ type: "DAMAGE_APPLIED", payload: { amount: 3 } }];
+    const source = { formatVersion: 2, snapshots, events, gameState: { turnCount: 7 }, pluginData: {} };
+    const original = JSON.stringify(source);
+    const outcome = migrateSave(source);
+
+    expect(outcome.ok).toBe(true);
+    expect(outcome.applied).toEqual(["builtin:2-3-core-gameplay"]);
+    expect(outcome.save?.formatVersion).toBe(3);
+    expect(outcome.save?.snapshots).toBe(snapshots);
+    expect(outcome.save?.events).toBe(events);
+    expect(outcome.save?.gameState).toEqual({ turnCount: 7 });
+    expect(JSON.stringify(source)).toBe(original);
+  });
+
   it("高于当前支持的格式版本被拒绝并说明原因", () => {
     const outcome = migrateSave({ formatVersion: SAVE_FORMAT_VERSION + 5 });
     expect(outcome.ok).toBe(false);

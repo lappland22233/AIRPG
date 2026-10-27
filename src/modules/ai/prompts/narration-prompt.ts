@@ -13,6 +13,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { AI_NARRATION_SCHEMA } from "../output-schema";
 import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
+import { maxOutputTokensForTask } from "../ai-config-resolver";
 import {
   buildStateSceneText,
   narrationLengthTarget,
@@ -80,7 +81,7 @@ export function buildNarrationConstraintText(state: GameState, config: AiConfig)
     "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略。",
     "- 即兴空间：按需提议 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED / COMPANION_RECRUITED / COMPANION_SUMMONED，" +
       "只要符合世界观并给出理由即可；不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
-    `- 最大输出 ${config.maxOutputTokens} tokens。`,
+    `- 最大输出 ${maxOutputTokensForTask(config, "narration")} tokens。`,
   ].join("\n");
 }
 

@@ -6,7 +6,7 @@
  */
 
 export const ENGINE_VERSION = "0.1.0";
-export const SAVE_FORMAT_VERSION = 2;
+export const SAVE_FORMAT_VERSION = 3;
 
 export interface SaveMigrationStep {
   id: string;
@@ -70,6 +70,22 @@ registerSaveMigration({
       }
     }
     return { ...save, formatVersion: 2, pluginData };
+  },
+});
+
+/**
+ * v3 introduces authoritative quest deadlines, skill action clocks and pending
+ * loot. Older records omit those optional fields; runtime loading supplies their
+ * compatible defaults. Do not rewrite old snapshots: their checksums cover the
+ * exact state originally saved.
+ */
+registerSaveMigration({
+  id: "builtin:2-3-core-gameplay",
+  fromVersion: 2,
+  toVersion: 3,
+  description: "支持精确任务期限、技能冷却与待领取战利品，保留旧快照原文",
+  migrate(save) {
+    return { ...save, formatVersion: 3 };
   },
 });
 

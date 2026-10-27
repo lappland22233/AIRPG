@@ -87,9 +87,12 @@ export function buildGrayHarborWorld(): WorldDefinition {
       endingConditions: [],
     },
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
+    initialSkills: [{ skillId: skillStrike, level: 1 }, { skillId: skillHeal, level: 1 }],
     skills: [
       {
         id: skillStrike,
+        target: "enemy",
+        cooldownTurns: 1,
         name: "重击",
         description: "倾注力量的单手武器攻击。",
         type: "active",
@@ -107,6 +110,8 @@ export function buildGrayHarborWorld(): WorldDefinition {
       },
       {
         id: skillHeal,
+        target: "ally",
+        cooldownTurns: 2,
         name: "治疗术",
         description: "以生命能量愈合伤口。",
         type: "active",

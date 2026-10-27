@@ -37,6 +37,8 @@ export interface GuidanceGoal {
   progress: number;
   /** 目标对象是否就在当前地点或相邻地点（决定是否「立即可做」） */
   actionableHere: boolean;
+  /** 当前普通任务的剩余探索行动或旧档计时提示。 */
+  deadlineLabel?: string;
 }
 
 /** 两段式引导的单个前置步骤 */

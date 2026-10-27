@@ -51,6 +51,10 @@ export interface QuestState {
   relatedLocations: EntityId[];
   repeatCount: number;
   rewardsClaimed: boolean;
+  /** 最近一次接受后的探索行动计数；接受行动本身不占后续额度。旧存档可由事件回补。 */
+  acceptedAtTurn?: number;
+  /** 用满额度后的计数；下一次探索行动前失败，当前行动的后续结果仍可完成任务。 */
+  expiresAtTurn?: number;
   /** 周任务：所属周序号（0 起）；非周任务无此字段 */
   weekIndex?: number;
   /** 周任务：到期世界时间（分钟）；到点即作废（不惩罚） */

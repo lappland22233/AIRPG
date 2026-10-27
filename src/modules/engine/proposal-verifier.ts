@@ -22,7 +22,7 @@ import { computeDerivedStats, countItem } from "./attribute-calculator";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
-import { evaluateCondition } from "./quest-engine";
+import { evaluateCondition, questDefinitionOf } from "./quest-engine";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 
 /** 关系维度白名单（RELATION_CHANGED 的 dimension 只允许四类） */
@@ -61,6 +61,10 @@ const SYSTEM_ONLY_EVENT_TYPES = new Set([
   "WEEKLY_QUEST_ASSIGNED",
   "WEEKLY_QUEST_EXPIRED",
   "QUEST_UNLOCKED",
+  "SKILL_LEARNED", "SKILL_USED", "RESOURCE_CONSUMED", "CHARACTER_ACTION_COMPLETED",
+  "LOOT_DROPPED", "LOOT_CLAIMED", "LOOT_DISCARDED",
+  "COMBAT_STARTED", "COMBAT_ENDED", "COMBAT_SESSION_UPDATED", "COMBAT_ACTION_TAKEN",
+  "CHARACTER_INCAPACITATED", "CHARACTER_RECOVERED",
 ]);
 
 /**
@@ -476,6 +480,7 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       const quest = state.quests.get(String(p.questId ?? ""));
       if (!quest) return OK; // 引用校验已剔除
       if (event.type === "QUEST_ACCEPTED") {
+        if (quest.status === "completed" && !questDefinitionOf(state, quest)?.repeatable) return fail(`任务不可重复接受：${quest.title}`);
         return canTransition(quest.status, "active")
           ? OK
           : fail(`任务状态不允许接受（${quest.status}）：${quest.title}`);
@@ -667,6 +672,9 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       return OK;
     }
     case "STATUS_EFFECT_ADDED": {
+      if (p.attributeBonuses !== undefined || p.skipNextActionTick !== undefined) {
+        return fail("状态属性加成与行动时钟只能由规则技能结算产生");
+      }
       const effectId = String(p.effectId ?? "");
       if (!effectId) return fail("状态效果缺少 effectId");
       if (p.remainingTurns === undefined) return OK;

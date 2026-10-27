@@ -10,6 +10,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { checksumOf } from "@/db/checksum";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import {
@@ -78,6 +79,53 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     const reloaded = await GameRuntime.load(worldId, timelineId);
     expect(reloaded).not.toBeNull();
     expect(reloaded!.getState().turnCount).toBe(3);
+  });
+
+  it("摘要正确但奖励清单结构损坏的快照仍会跳过并回放日志", async () => {
+    await setup(3);
+    const snapshot = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    const damaged = structuredClone(snapshot.state);
+    damaged.pendingLoot = [{ id: "broken" } as NonNullable<typeof damaged.pendingLoot>[number]];
+    await snapshotsRepository.put({ ...snapshot, state: damaged, checksum: await checksumOf(damaged) });
+    const reloaded = (await GameRuntime.load(worldId, timelineId))!;
+    expect(reloaded.getState().turnCount).toBe(3);
+    expect(reloaded.getState().pendingLoot.size).toBe(0);
+  });
+
+  it.each(["checksum", "malformed-with-valid-checksum", "malformed-with-invalid-checksum", "invalid-loot-with-valid-checksum"])("导入时跳过损坏快照（%s），保留有效快照并恢复事件", async kind => {
+    await setup(3);
+    const good = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    const damaged = structuredClone(good);
+    damaged.id = "broken-history-snapshot";
+    if (kind.startsWith("malformed")) (damaged.state as unknown as Record<string, unknown>).characters = null;
+    if (kind === "invalid-loot-with-valid-checksum") damaged.state.pendingLoot = [{ id: "broken" } as NonNullable<typeof damaged.state.pendingLoot>[number]];
+    damaged.checksum = kind.endsWith("with-valid-checksum") ? await checksumOf(damaged.state) : "invalid-checksum";
+    await snapshotsRepository.put(damaged);
+
+    const json = await exportSaveJson(worldId, timelineId);
+    const imported = await importSaveFile(json);
+    expect(imported.warnings.join("；")).toContain("跳过 1 个损坏的历史快照");
+    const importedSnapshots = await snapshotsRepository.byTimeline(imported.timelineId);
+    expect(importedSnapshots).toHaveLength(1);
+    expect(await checksumOf(importedSnapshots[0].state)).toBe(importedSnapshots[0].checksum);
+    const restored = (await GameRuntime.load(imported.worldId, imported.timelineId))!;
+    expect(restored.getState().turnCount).toBe(3);
+    expect(restored.getState().lastEventSeq).toBe(runtime.getState().lastEventSeq);
+    expect(await snapshotsRepository.get(damaged.id)).toEqual(damaged);
+  });
+
+  it("所有历史快照损坏时导入副本仍能完全重放事件日志", async () => {
+    await setup(3);
+    const snapshot = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    (snapshot.state as unknown as Record<string, unknown>).characters = null;
+    snapshot.checksum = await checksumOf(snapshot.state);
+    await snapshotsRepository.put(snapshot);
+    const imported = await importSaveFile(await exportSaveJson(worldId, timelineId));
+    expect(imported.warnings.join("；")).toContain("跳过 1 个损坏的历史快照");
+    expect(await snapshotsRepository.byTimeline(imported.timelineId)).toHaveLength(0);
+    const restored = (await GameRuntime.load(imported.worldId, imported.timelineId))!;
+    expect(restored.getState().turnCount).toBe(3);
+    expect(restored.getState().lastEventSeq).toBe(runtime.getState().lastEventSeq);
   });
 
   it("回档：状态与 NPC 认知恢复到目标 seq，其后事件被删除", async () => {

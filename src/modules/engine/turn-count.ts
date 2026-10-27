@@ -9,16 +9,17 @@
  * - `ai-prop-*`（AI 提议落地批）/ `ai-confirm-*`（玩家确认单条）/ `npc-agency-*`（NPC 自主行动批）；
  * - `spawn_character` / `start_combat`（actionId 为随机 uuid，按整批事件类型识别）。
  *
- * 只在状态头缺失（或导入/回档重建）时使用；正常路径以状态头为准。
+ * 新事件显式记录行动是否计入探索回合；旧事件按来源与类型兼容推导。
  */
 
 import type { GameEvent } from "@/types";
 
 /** 系统伪行动前缀：AI 提议、玩家确认、NPC 自主行动批与战斗行动 */
-const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm|npc-agency|combat)-/;
+const PSEUDO_ACTION_PREFIX_RE = /^(ai-prop|ai-confirm|npc-agency|combat|loot|quest-deadline|skill-learn)-/;
 
 /** 系统伪行动产生的事件类型（spawn_character / start_combat） */
-const PSEUDO_ACTION_EVENT_TYPES = new Set(["CHARACTER_SPAWNED", "COMBAT_STARTED"]);
+const PSEUDO_ACTION_EVENT_TYPES = new Set(["CHARACTER_SPAWNED", "COMBAT_STARTED", "SKILL_LEARNED"]);
+const INTERNAL_BATCH_EVENTS = new Set(["LOOT_DROPPED", "LOOT_CLAIMED", "LOOT_DISCARDED", "SKILL_LEARNED", "COMBAT_ACTION_TAKEN"]);
 
 /** 由事件日志推导玩家回合数（剔除系统伪行动） */
 export function countPlayerTurns(events: GameEvent[]): number {
@@ -30,7 +31,14 @@ export function countPlayerTurns(events: GameEvent[]): number {
   }
   let turns = 0;
   for (const [actionId, list] of byAction) {
+    const marked = list.find((event) => typeof event.countsAsPlayerTurn === "boolean");
+    if (marked) {
+      if (marked.countsAsPlayerTurn) turns += 1;
+      continue;
+    }
+    if (actionId === "world-roster-companions") continue;
     if (PSEUDO_ACTION_PREFIX_RE.test(actionId)) continue;
+    if (list.some((event) => INTERNAL_BATCH_EVENTS.has(event.type))) continue;
     if (list.every((e) => PSEUDO_ACTION_EVENT_TYPES.has(e.type))) continue;
     turns += 1;
   }

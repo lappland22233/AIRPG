@@ -544,15 +544,14 @@ describe("端到端（Mock API）", () => {
         { id: "loc-flood-metro", name: "淹没地铁口", description: "半淹的通道里浮着油膜", type: "dungeon", dangerLevel: 6, connectFromId: "loc-ash-yard", travelMinutes: 30 },
       ],
     };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response(JSON.stringify({
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(JSON.stringify({
         choices: [{ message: { content: "```json\n" + JSON.stringify(payload) + "\n```" } }],
         usage: { prompt_tokens: 1200, completion_tokens: 300 },
-      }), { status: 200, headers: { "Content-Type": "application/json" } })),
-    );
+      }), { status: 200, headers: { "Content-Type": "application/json" } }));
+    vi.stubGlobal("fetch", fetchMock);
 
-    const result = await generateLocations({ world, config: config(), count: 2 });
+    const result = await generateLocations({ world, config: { ...config(), taskMaxOutputTokens: { worldGen: 12000 } }, count: 2 });
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).max_tokens).toBe(12000);
     expect(result.locations.map((l) => l.id)).toEqual(["loc-ash-yard", "loc-flood-metro"]);
     // 两条连接：已有地点 → 灰烬堆场，灰烬堆场 → 淹没地铁口
     expect(result.connections).toHaveLength(2);

@@ -71,9 +71,10 @@ export function buildLongSummerWorld(): WorldDefinition {
     },
     ruleset: createDefaultRuleset(),
     attributeDefinitions: DEFAULT_ATTRIBUTES.map((a) => ({ ...a })),
+    initialSkills: [{ skillId: skillFirstAid, level: 1 }],
     skills: [
       { id: skillInsight, name: "细节核对", description: "把时间、录音和证词放在一起比对。", type: "active", maxLevel: 5, cost: { resource: "mp", amount: 2 } },
-      { id: skillFirstAid, name: "急救处理", description: "处理常见外伤并稳定伤者。", type: "active", maxLevel: 5, cost: { resource: "stamina", amount: 3 }, effects: [{ kind: "heal", amount: "8 + 2 * level" }] },
+      { id: skillFirstAid, name: "急救处理", description: "处理常见外伤并稳定伤者。", type: "active", target: "ally", cooldownTurns: 2, maxLevel: 5, cost: { resource: "stamina", amount: 3 }, effects: [{ kind: "heal", amount: "8 + 2 * level" }] },
     ],
     classes: [
       { id: clsReporter, name: "地方记者", description: "熟悉采访、核对来源和小城的人情规矩。", primaryAttributes: ["charisma", "perception"], growthCurve: { charisma: 1.2, perception: 1.1 } },

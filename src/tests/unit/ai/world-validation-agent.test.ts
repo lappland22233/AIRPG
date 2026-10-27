@@ -169,7 +169,7 @@ describe("独立世界事实校验 Agent", () => {
   it("世界校验模型覆盖会用于请求和成功日志", async () => {
     const { world, state, playerId } = fixture();
     const fetchMock = stubFinding({ detail: "事实已核对。", severity: "uncertain", target: "turn" });
-    const taskConfig = { ...config, taskModels: { "world-validation": "gpt-world-check" } };
+    const taskConfig = { ...config, taskModels: { "world-validation": "gpt-world-check" }, taskMaxOutputTokens: { "world-validation": 9000 } };
 
     await validateCurrentTurnWithAgent({
       state,
@@ -179,6 +179,7 @@ describe("独立世界事实校验 Agent", () => {
     });
 
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).model).toBe("gpt-world-check");
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).max_tokens).toBe(9000);
     const logs = await requestLogsRepository.recent(world.id, 5);
     expect(logs[0]).toMatchObject({ channel: "world-validation", modelName: "gpt-world-check", status: "success" });
     expect(logs[0].estimatedCost?.known).toBe(false);

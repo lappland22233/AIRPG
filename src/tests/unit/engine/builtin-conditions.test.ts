@@ -6,6 +6,8 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { evaluateCondition } from "@/modules/engine/quest-engine";
 import { findUnregisteredConditions } from "@/modules/engine/builtin-conditions";
+import { buildExpiredQuestEvents } from "@/modules/engine/quest-deadline";
+import { applyEvents } from "@/modules/engine/game-state";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { buildNeonAbyssWorld } from "@/modules/world/templates/neon-abyss";
 import { BUILTIN_TEMPLATES } from "@/modules/world/world-templates";
@@ -77,15 +79,25 @@ describe("内建自定义条件包", () => {
     expect(evaluateCondition(customCondition("lighthouse_relit"), state)).toBe(true);
   });
 
-  it("失败条件：超过任务时限视为线索断绝", async () => {
+  it("失败条件：等待下一行动前的超时事件，最后一次行动后续仍可结算", async () => {
     const world = buildGrayHarborWorld();
     const runtime = await startTemplateWorld(world);
     const state: GameState = runtime.getState();
     const mainQuest = world.quests.find((q) => q.type === "main")!;
 
-    state.turnCount = 10;
+    const quest = state.quests.get(mainQuest.id)!;
+    quest.status = "active";
+    quest.acceptedAtTurn = 10;
+    quest.expiresAtTurn = 10 + mainQuest.timeoutTurns!;
+    state.turnCount = quest.expiresAtTurn;
     expect(evaluateCondition(customCondition("missing_person_lost"), state)).toBe(false);
-    state.turnCount = mainQuest.timeoutTurns!;
+    const events = buildExpiredQuestEvents(state).map((event, index) => ({
+      ...event,
+      id: uuid(), timelineId: state.timelineId, turnId: "deadline", seq: index + 1,
+      sourceActionId: "quest-deadline-test", rulesetVersion: 1, occurredAt: state.worldTime,
+      targetIds: event.targetIds ?? [],
+    }));
+    applyEvents(state, events);
     expect(evaluateCondition(customCondition("missing_person_lost"), state)).toBe(true);
   });
 

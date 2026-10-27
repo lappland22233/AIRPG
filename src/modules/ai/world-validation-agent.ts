@@ -1,5 +1,5 @@
 import { runAgent, AgentBudget } from "./agent-runtime";
-import { createWorldTools, compactScene } from "./agent-tools";
+import { createWorldTools, compactScene, escapePointer } from "./agent-tools";
 import { runtimePrefix } from "./agent-prompts";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import type { AiConfig, AIStoryResponse, WorldValidationFinding, ProposalOrigin } from "@/types";
@@ -175,7 +175,15 @@ export async function validateCurrentTurnWithAgent(input: {
     currency: Object.fromEntries(state.world.currencies.map(v => [v.id, v])),
   };
   const supplied = { world: { name: state.world.name, lore: { naturalLaws: state.world.lore.naturalLaws, supernaturalRules: state.world.lore.supernaturalRules } }, current: scene };
-  const evidencePrefixes = ["/current/player/", "/current/worldTime", "/current/party/", "/world/name", "/world/lore/naturalLaws/", "/world/lore/supernaturalRules/"];
+  // Authorize only scalar values actually sent to the model. Parent object paths
+  // must not implicitly authorize omitted sibling fields in the full authority.
+  const evidencePaths = new Set<string>();
+  const addEvidence = (value: unknown, path: string): void => {
+    if (value === null || ["string", "number", "boolean"].includes(typeof value)) { evidencePaths.add(path); return; }
+    if (Array.isArray(value)) value.forEach((item, index) => addEvidence(item, `${path}/${index}`));
+    else if (value && typeof value === "object") Object.entries(value).forEach(([key, item]) => addEvidence(item, `${path}/${escapePointer(key)}`));
+  };
+  addEvidence(supplied, "");
   const budget = input.budget ?? new AgentBudget(config.agentConfig, config.maxOutputTokens);
   const baseTools = createWorldTools({ state, role: "world-validation", config, budget, signal: input.signal, turnId: action.turnId });
   const tools = { definitions: baseTools.definitions.filter(t => !["reserve_id", "preview_events"].includes(t.function.name)), execute: async (name: string, args: Record<string, unknown>) => {
@@ -190,7 +198,10 @@ export async function validateCurrentTurnWithAgent(input: {
     const recordEvidence = (value: unknown): void => {
       if (!value || typeof value !== "object") return;
       const object = value as Record<string, unknown>;
-      if (typeof object.evidencePath === "string") evidencePrefixes.push(object.evidencePath);
+      if (typeof object.evidencePath === "string") {
+        const data = Object.hasOwn(object, "data") ? object.data : Object.fromEntries(Object.entries(object).filter(([key]) => !["evidencePath", "kind"].includes(key)));
+        addEvidence(data, object.evidencePath);
+      }
       Object.values(object).forEach(recordEvidence);
     };
     recordEvidence(result);
@@ -206,7 +217,7 @@ export async function validateCurrentTurnWithAgent(input: {
     });
     const findings = parseFindings(result.content, authority, response.proposedEvents.length).map(finding => {
       const path = finding.evidence.split(" = ")[0];
-      return finding.severity === "hard" && !evidencePrefixes.some(prefix => path === prefix.replace(/\/$/, "") || path.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`)) ? { ...finding, severity: "uncertain" as const, evidence: "" } : finding;
+      return finding.severity === "hard" && !evidencePaths.has(path) ? { ...finding, severity: "uncertain" as const, evidence: "" } : finding;
     });
     const log = result.logs.at(-1);
     if (log?.diagnostics) {

@@ -416,3 +416,73 @@ describe("AiService 端到端（Mock API）", () => {
     })).rejects.toThrow(/401|密钥/);
   });
 });
+
+describe("NPC 对白知识隔离", () => {
+  it("每个角色拥有独立上下文，并优先响应排在第五位的目标", async () => {
+    const state = runtime.getState();
+    for (const [id, c] of state.characters) if (c.kind === "npc") state.characters.delete(id);
+    const locationId = state.characters.get(playerId)!.locationId;
+    const npcs = Array.from({ length: 5 }, (_, i) => createNpcCharacter(world, "main", { id: `private-npc-${i}`, name: `角色${i}`, locationId }));
+    for (const [i, npc] of npcs.entries()) {
+      npc.knowledge.push({ factId: `private-fact-${i}`, sourceEventId: `source-${i}`, knowledgeKind: "certain", learnedAt: 1 });
+      state.characters.set(npc.id, npc);
+    }
+    state.world.narrativeConfig.dialogueRatio = 1;
+    const { channelOf, response } = await import("@/tests/helpers/agent-test-utils");
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const messages = JSON.parse(String(init?.body)).messages;
+      const channel = channelOf(messages);
+      if (channel === "dialogue") {
+        const data = JSON.parse(messages.find((m: { role: string }) => m.role === "user").content).data;
+        const npc = data.voices[0];
+        return response({ lines: [{ characterId: npc.id, text: "你好，我听着呢。" }] });
+      }
+      return response(channel === "interaction" ? { proposedEvents: [] } : { narration: "雾慢慢散开，街上重新热闹起来。", proposedEvents: [] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const action = { id: "isolation", turnId: "isolation", type: "wait", actorId: playerId, targetIds: [] as string[], parameters: {}, source: "player" as const, createdAt: 1, rulesetVersion: 1 };
+    const first = await aiService.generate({ state, action, config, allowProposals: false, retryPolicy: { maxRetries: 0, acceptThreshold: 0 } });
+    expect(first.response.dialogue).toHaveLength(3);
+    const dialogueCalls = fetchMock.mock.calls.filter(([, init]) => channelOf(JSON.parse(String(init?.body)).messages) === "dialogue");
+    expect(dialogueCalls).toHaveLength(3);
+    for (const [i, [, init]] of dialogueCalls.entries()) {
+      const body = String(init?.body);
+      expect(body).toContain(`private-fact-${i}`);
+      for (const [j] of npcs.entries()) if (i !== j) expect(body).not.toContain(`private-fact-${j}`);
+    }
+    fetchMock.mockClear();
+    const targeted = await aiService.generate({ state, action: { ...action, targetIds: [npcs[4].id] }, config, allowProposals: false, retryPolicy: { maxRetries: 0, acceptThreshold: 0 } });
+    expect(targeted.response.dialogue?.map(line => line.characterId)).toEqual([npcs[4].id]);
+    const targetedCall = fetchMock.mock.calls.find(([, init]) => channelOf(JSON.parse(String(init?.body)).messages) === "dialogue")!;
+    expect(String(targetedCall[1]?.body)).toContain("private-fact-4");
+    expect(String(targetedCall[1]?.body)).not.toContain("private-fact-0");
+  });
+  it("按配置保留长台词，并在请求额度不足时为旁白预留预算", async () => {
+    const state = runtime.getState();
+    for (const [id, c] of state.characters) if (c.kind === "npc") state.characters.delete(id);
+    const locationId = state.characters.get(playerId)!.locationId;
+    for (let i = 0; i < 10; i++) {
+      const npc = createNpcCharacter(world, "main", { id: `budget-npc-${i}`, name: `角色${i}`, locationId });
+      state.characters.set(npc.id, npc);
+    }
+    state.world.narrativeConfig.dialogueRatio = 1;
+    const { channelOf, response } = await import("@/tests/helpers/agent-test-utils");
+    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const messages = JSON.parse(String(init?.body)).messages;
+      const channel = channelOf(messages);
+      if (channel === "dialogue") {
+        const data = JSON.parse(messages.find((m: { role: string }) => m.role === "user").content).data;
+        expect(data.dialogueLimits.maxCharacters).toBe(600);
+        return response({ lines: [{ characterId: data.voices[0].id, text: "话".repeat(450) }] });
+      }
+      return response({ narration: "雾慢慢散开，街上重新热闹起来。", proposedEvents: [] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const action = { id: "budget-dialogue", turnId: "budget-dialogue", type: "wait", actorId: playerId, targetIds: [] as string[], parameters: {}, source: "player" as const, createdAt: 1, rulesetVersion: 1 };
+    const result = await aiService.generate({ state, action, config: { ...config, dialogueMaxSpeakers: 20, dialogueMaxCharacters: 600, agentConfig: { maxRequests: 8 } }, allowProposals: false, retryPolicy: { maxRetries: 0, acceptThreshold: 0 } });
+    expect(result.response.dialogue).toHaveLength(5);
+    expect(result.response.dialogue?.every(line => line.text.length === 450)).toBe(true);
+    expect(fetchMock.mock.calls.map(([, init]) => channelOf(JSON.parse(String(init?.body)).messages))).toEqual(["dialogue", "dialogue", "dialogue", "dialogue", "dialogue", "narration"]);
+  });
+
+});

@@ -19,10 +19,14 @@ export function channelOf(messages: Array<{ role: string; content: string }>): s
 /** Use one story fixture while respecting each agent's actual output contract. */
 export function stubAgentStory(story: Record<string, unknown>, usage?: unknown) {
   return vi.fn(async (_url: unknown, init?: RequestInit) => {
-    const channel = channelOf(JSON.parse(String(init?.body)).messages);
+    const messages = JSON.parse(String(init?.body)).messages;
+    const channel = channelOf(messages);
+    const userMessage = messages.find((message: { role: string }) => message.role === "user");
+    const characterId = channel === "dialogue" && userMessage ? JSON.parse(userMessage.content).data?.voices?.[0]?.id : undefined;
+    const forCharacter = (value: unknown): unknown => Array.isArray(value) ? value.filter(item => !characterId || item.characterId === characterId) : value;
     const payload = channel === "validation" ? { findings: [] }
       : channel === "npcAgency" ? { narration: "", proposedEvents: [] }
-      : channel === "dialogue" ? { lines: story.dialogue ?? [], favorDelta: story.favorDelta, suggestedChoices: story.suggestedChoices }
+      : channel === "dialogue" ? { lines: forCharacter(story.dialogue ?? []), favorDelta: forCharacter(story.favorDelta), suggestedChoices: story.suggestedChoices }
       : channel === "interaction" ? { proposedEvents: story.proposedEvents ?? [], suggestedChoices: story.suggestedChoices }
       : { narration: story.narration, proposedEvents: [], continuityNotes: story.continuityNotes };
     return response(payload, undefined, usage);

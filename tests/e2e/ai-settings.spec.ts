@@ -13,6 +13,8 @@ test("AI 配置：新建 → 保存 → 列表显示", async ({ page }) => {
   await page.locator("#cfg-agent-maxRequests").fill("24");
   await page.locator("#cfg-agent-maxStepsPerAgent").fill("8");
   await page.locator("#cfg-agent-maxTotalTokens").fill("128000");
+  await page.locator("#cfg-dialogue-speakers").fill("5");
+  await page.locator("#cfg-dialogue-length").fill("600");
   await page.locator("#cfg-maxout-interaction").fill("12000");
   await page.locator("#cfg-maxout-dialogue").fill("5000");
   await page.locator("#cfg-provider").fill("openai-compatible");
@@ -40,6 +42,8 @@ test("AI 配置：新建 → 保存 → 列表显示", async ({ page }) => {
   await expect(page.locator("#cfg-agent-maxRequests")).toHaveValue("24");
   await expect(page.locator("#cfg-agent-maxStepsPerAgent")).toHaveValue("8");
   await expect(page.locator("#cfg-agent-maxTotalTokens")).toHaveValue("128000");
+  await expect(page.locator("#cfg-dialogue-speakers")).toHaveValue("5");
+  await expect(page.locator("#cfg-dialogue-length")).toHaveValue("600");
   await expect(page.locator("#cfg-maxout-interaction")).toHaveValue("12000");
   await expect(page.locator("#cfg-maxout-dialogue")).toHaveValue("5000");
   await page.locator("#cfg-maxout-dialogue").fill("");

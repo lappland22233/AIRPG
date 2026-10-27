@@ -13,12 +13,13 @@ import type { DialogueLine } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { findPlayer } from "@/modules/engine/state-utils";
 import { jaccard, ngrams, normalizeText } from "./repetition-detector";
+import { DEFAULT_DIALOGUE_MAX_CHARACTERS, MAX_DIALOGUE_CHARACTERS } from "@/modules/ai/ai-config-resolver";
 
 /** 单回合最多几条台词（与 dialogue-prompt 的 MAX_DIALOGUE_LINES 保持一致） */
 export const MAX_DIALOGUE_LINES = 3;
 
 /** 单条台词最大字数（超出按句末截断） */
-const MAX_LINE_LENGTH = 80;
+const MAX_LINE_LENGTH = DEFAULT_DIALOGUE_MAX_CHARACTERS;
 
 /** 纯动作/纯情绪的「台词」：这些不是话，应该交给旁白 */
 const PURE_ACTION =
@@ -49,20 +50,20 @@ function stripWrappingQuotes(text: string): string {
 }
 
 /** 按句末截断（不硬切半个词） */
-function clampLine(text: string): string {
-  if (text.length <= MAX_LINE_LENGTH) return text;
-  const window = text.slice(0, MAX_LINE_LENGTH);
+function clampLine(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  const window = text.slice(0, maxLength);
   const lastStop = Math.max(
     window.lastIndexOf("。"),
     window.lastIndexOf("！"),
     window.lastIndexOf("？"),
     window.lastIndexOf("…"),
   );
-  return (lastStop >= 20 ? window.slice(0, lastStop + 1) : `${window}…`).trim();
+  return (lastStop >= Math.min(20, maxLength - 1) ? window.slice(0, lastStop + 1) : `${window.slice(0, Math.max(0, maxLength - 1))}…`).trim();
 }
 
 /** 清洗单条台词；返回空串表示整条丢弃 */
-export function cleanDialogueText(text: string): string {
+export function cleanDialogueText(text: string, maxLength = MAX_LINE_LENGTH): string {
   if (!text) return "";
   let out = text
     .replace(/```(?:json)?/gi, "")
@@ -77,15 +78,15 @@ export function cleanDialogueText(text: string): string {
   if (!out) return "";
   if (PURE_ACTION.test(out)) return "";
   if (DIALOGUE_CLICHES.some((pattern) => pattern.test(out))) return "";
-  return clampLine(out);
+  return clampLine(out, Number.isSafeInteger(maxLength) && maxLength > 0 ? Math.min(maxLength, MAX_DIALOGUE_CHARACTERS) : MAX_LINE_LENGTH);
 }
 
 /** 批量清洗（不读权威状态；单次模式也可用） */
-export function cleanDialogueLines(lines: DialogueLine[]): DialogueLine[] {
+export function cleanDialogueLines(lines: DialogueLine[], maxLength = MAX_LINE_LENGTH): DialogueLine[] {
   const out: DialogueLine[] = [];
   const seen = new Set<string>();
   for (const line of lines) {
-    const text = cleanDialogueText(line.text ?? "");
+    const text = cleanDialogueText(line.text ?? "", maxLength);
     if (!text) continue;
     const key = normalizeText(text);
     if (!key || seen.has(key)) continue;
@@ -114,6 +115,7 @@ export interface VerifyDialogueInput {
   /** 每个 NPC 最近说过的台词（按时间顺序） */
   recentLines?: Record<string, string[]>;
   maxLines?: number;
+  maxCharacters?: number;
 }
 
 /** 按名字找在场角色（模型偶尔不写 id） */
@@ -149,7 +151,7 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
   const usedSpeakers = new Set<string>();
 
   for (const line of input.lines) {
-    const cleaned = cleanDialogueText(line.text ?? "");
+    const cleaned = cleanDialogueText(line.text ?? "", input.maxCharacters);
     if (!cleaned) {
       rejected.push({ line, reason: "台词为空或是纯动作/套话" });
       continue;

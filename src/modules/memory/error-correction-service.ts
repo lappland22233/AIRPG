@@ -8,7 +8,7 @@ import { uuid } from "@/db/uuid";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
 import { managedChat } from "@/modules/ai/request-manager";
 import { cacheParamsFor } from "@/modules/ai/cache-manager";
-import { maxOutputTokensForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "@/modules/ai/ai-config-resolver";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { extractJsonPayload } from "@/modules/ai/output-schema";
 import { toAiError } from "@/modules/ai/error-classifier";
@@ -95,21 +95,24 @@ async function reflectAndSave(input: {
   signal?: AbortSignal;
 }): Promise<boolean> {
   const messages = reflectionMessages(input);
+  const modelName = modelNameForTask(input.config, "memory");
+  const outputTokens = maxOutputTokensForTask(input.config, "memory");
+  const estimatedInputTokens = estimateTokens(JSON.stringify(messages));
   const startedAt = Date.now();
   let responseText = "";
   let localParse = "等待错误反思";
   let requested = false;
   let step: number | undefined;
   try {
-    step = input.budget?.claim("memory", estimateTokens(JSON.stringify(messages)), 800, input.signal);
+    step = input.budget?.claim("memory", estimatedInputTokens, outputTokens, input.signal);
     requested = true;
     const response = await managedChat(createAdapter(input.config), {
-      model: input.config.modelName,
+      model: modelName,
       messages,
       temperature: 0.2,
       topP: input.config.topP,
       reasoningEffort: reasoningEffortForTask(input.config, "memory"),
-      maxTokens: maxOutputTokensForTask(input.config, "memory"),
+      maxTokens: outputTokens,
       jsonMode: true,
       stream: false,
       extraParams: input.config.extraParams,
@@ -120,7 +123,7 @@ async function reflectAndSave(input: {
       customHeaders: input.config.customHeaders,
     }, input.signal, { maxRetries: input.budget ? 0 : 1 });
     responseText = response.content;
-    input.budget?.account(response.usage, estimateTokens(JSON.stringify(messages)) + 800);
+    input.budget?.account(response.usage, estimatedInputTokens + outputTokens);
     const parsed = JSON.parse(extractJsonPayload(response.content)) as { instruction?: unknown };
     const instruction = typeof parsed.instruction === "string" ? parsed.instruction.trim().slice(0, 500) : "";
     localParse = instruction ? "反思 JSON 通过；提示词修正规则已校验。" : "反思完成；未生成可复用的提示词修正规则。";
@@ -148,7 +151,7 @@ async function reflectAndSave(input: {
       timelineId: input.timelineId,
       turnId: input.turnId,
       providerId: input.config.providerName,
-      modelName: input.config.modelName,
+      modelName,
       promptVersion: ERROR_REFLECTION_PROMPT_VERSION,
       channel: "memory",
       agentRunId: input.budget?.id, agentStep: step, agentElapsedMs: input.budget ? Date.now() - input.budget.startedAt : undefined,
@@ -168,7 +171,7 @@ async function reflectAndSave(input: {
       timelineId: input.timelineId,
       turnId: input.turnId,
       providerId: input.config.providerName,
-      modelName: input.config.modelName,
+      modelName,
       promptVersion: ERROR_REFLECTION_PROMPT_VERSION,
       channel: "memory",
       agentRunId: input.budget?.id, agentStep: step, agentElapsedMs: input.budget ? Date.now() - input.budget.startedAt : undefined,

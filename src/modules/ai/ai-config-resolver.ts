@@ -16,6 +16,18 @@ export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcA
 export const AI_TEXT_TASKS: readonly AiTextTask[] = AI_TASKS.filter((task): task is AiTextTask => task !== "embedding");
 const LEGACY_WORLD_GENERATION_MIN_TOKENS = 4000;
 const FALLBACK_OUTPUT_TOKENS = 2000;
+export const DEFAULT_DIALOGUE_MAX_SPEAKERS = 3;
+export const DEFAULT_DIALOGUE_MAX_CHARACTERS = 300;
+export const MAX_DIALOGUE_SPEAKERS = 20;
+export const MAX_DIALOGUE_CHARACTERS = 2000;
+
+export function dialogueLimitsForConfig(config: AiConfig): { maxSpeakers: number; maxCharacters: number } {
+  const valid = (value: unknown, max: number): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= max;
+  return {
+    maxSpeakers: valid(config.dialogueMaxSpeakers, MAX_DIALOGUE_SPEAKERS) ? config.dialogueMaxSpeakers : DEFAULT_DIALOGUE_MAX_SPEAKERS,
+    maxCharacters: valid(config.dialogueMaxCharacters, MAX_DIALOGUE_CHARACTERS) ? config.dialogueMaxCharacters : DEFAULT_DIALOGUE_MAX_CHARACTERS,
+  };
+}
 
 export function isValidOutputTokenLimit(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;

@@ -17,7 +17,7 @@ import {
   stripSecrets,
 } from "@/modules/ai/secure-config";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
-import { AI_TEXT_TASKS, isValidOutputTokenLimit, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
+import { AI_TEXT_TASKS, MAX_DIALOGUE_CHARACTERS, MAX_DIALOGUE_SPEAKERS, isValidOutputTokenLimit, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
 import { AGENT_LIMIT_KEYS, isValidAgentLimit } from "@/modules/ai/agent-limits";
 import type { AiConfig } from "@/types";
 
@@ -94,6 +94,10 @@ export const useAiConfigStore = defineStore("ai-config", () => {
   /** 保存配置（密钥按策略处理：local = 写入本记录（IndexedDB）；memory = 仅会话内存） */
   async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
     if (!isValidOutputTokenLimit(config.maxOutputTokens)) throw new Error("通用输出 Token 上限必须是大于 0 的整数");
+    if ((config.dialogueMaxSpeakers !== undefined && (!isValidOutputTokenLimit(config.dialogueMaxSpeakers) || config.dialogueMaxSpeakers > MAX_DIALOGUE_SPEAKERS)) ||
+      (config.dialogueMaxCharacters !== undefined && (!isValidOutputTokenLimit(config.dialogueMaxCharacters) || config.dialogueMaxCharacters > MAX_DIALOGUE_CHARACTERS))) {
+      throw new Error("对白人数需为 1–20，单条长度需为 1–2000");
+    }
     if (AI_TEXT_TASKS.some((task) => config.taskMaxOutputTokens?.[task] !== undefined && !isValidOutputTokenLimit(config.taskMaxOutputTokens[task]))) {
       throw new Error("任务输出 Token 上限必须留空或填写大于 0 的整数");
     }

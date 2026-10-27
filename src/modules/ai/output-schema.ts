@@ -119,7 +119,7 @@ export const AI_DIALOGUE_SCHEMA: JsonSchema = {
         type: "object",
         properties: {
           characterId: { type: "string", description: "说话角色的 id（必须来自声音卡）" },
-          text: { type: "string", minLength: 1, maxLength: 200, description: "台词正文（不含引号、动作或「他说：」）" },
+          text: { type: "string", minLength: 1, maxLength: 2000, description: "台词正文（不含引号、动作或「他说：」）" },
           emotion: { type: "string", maxLength: 12, description: "情绪标签（如 冷淡/催促/试探）" },
         },
         required: ["characterId", "text"],

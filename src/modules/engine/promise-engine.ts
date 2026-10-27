@@ -83,7 +83,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
         type: "GOLD_CHANGED",
         actorId: player.id,
         targetIds: [],
-        payload: { delta: promise.rewardGold, reason: "履行约定的报酬" },
+        payload: { currencyId: state.world.currencies[0]?.id ?? "gold", delta: promise.rewardGold, reason: "履行约定的报酬" },
         reason: "报酬",
         importance: "B",
       });

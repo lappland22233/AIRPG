@@ -12,6 +12,7 @@
 import type { CharacterState } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_DIALOGUE_SCHEMA } from "../output-schema";
+import { DEFAULT_DIALOGUE_MAX_CHARACTERS, DEFAULT_DIALOGUE_MAX_SPEAKERS } from "../ai-config-resolver";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
 import { findPlayer } from "@/modules/engine/state-utils";
 import { PLAYER_AGENCY_RULES } from "../story-direction";
@@ -27,10 +28,10 @@ import {
   type PromptMessage,
 } from "./shared";
 
-export const DIALOGUE_PROMPT_VERSION = "dialogue-v4";
+export const DIALOGUE_PROMPT_VERSION = "dialogue-v5";
 
 /** 单回合最多几条台词（超过后由本地守卫截断） */
-export const MAX_DIALOGUE_LINES = 3;
+export const MAX_DIALOGUE_LINES = DEFAULT_DIALOGUE_MAX_SPEAKERS;
 
 export interface DialoguePromptInput {
   /** 本轮旁白（只读事实；对白不得复述它） */
@@ -40,6 +41,7 @@ export interface DialoguePromptInput {
   /** 本轮玩家行动的自然语言描述（可选） */
   actionLabel?: string;
   maxLines?: number;
+  maxCharacters?: number;
   /** 仅保留和本轮交谈对象有关的最近回合，供连续多轮对白使用。 */
   conversationHistory?: Array<{ playerMessage?: string; dialogue: Array<{ characterId: string; text: string }> }>;
 }
@@ -138,12 +140,12 @@ export function buildDialogueStateText(state: GameState, input: DialoguePromptIn
 }
 
 /** 输出约束 */
-export function buildDialogueConstraintText(state: GameState, maxLines = MAX_DIALOGUE_LINES): string {
+export function buildDialogueConstraintText(state: GameState, maxLines = MAX_DIALOGUE_LINES, maxCharacters = DEFAULT_DIALOGUE_MAX_CHARACTERS): string {
   return [
     "【本轮约束】",
     `- lines 最多 ${maxLines} 条；每个角色最多 1 条；没人愿意开口时返回 {"lines":[]}。`,
     "- 只能使用声音卡里的 characterId；不得新增角色，不得让玩家说话。",
-    "- text ≤ 80 字；按需要说一两句，先答问题再表达态度，不凑满字数。不复述旁白，不写动作与心理。",
+    `- text ≤ ${maxCharacters} 字；按需要说清楚，先答问题再表达态度，不凑满字数。不复述旁白，不写动作与心理。`,
     "- emotion 用一个 1~4 字的标签（冷淡/催促/试探/敷衍/警惕…），可选。",
     "- favorDelta 只在本轮言行明显改变态度时给，幅度 ±1~5；没有变化就省略。",
     "- suggestedChoices 最多 4 个，只建议紧接本轮对话的实际行动；行动必须与玩家意图和当前状态相符。没有合适选择时返回空数组或省略。",
@@ -156,7 +158,7 @@ export function buildDialoguePrompt(state: GameState, input: DialoguePromptInput
   const maxLines = input.maxLines ?? MAX_DIALOGUE_LINES;
   const messages: PromptMessage[] = [
     buildDialogueStablePrefixMessage(state),
-    { role: "system", content: buildDialogueConstraintText(state, maxLines) },
+    { role: "system", content: buildDialogueConstraintText(state, maxLines, input.maxCharacters) },
     { role: "user", content: buildDialogueStateText(state, input) },
   ];
   return {

@@ -18,7 +18,7 @@ import { summarizeEvents, verifySummary } from "./summarizer";
 import type { RetrievalWeights } from "@/types";
 import { createEmbeddings } from "@/modules/ai/embedding-service";
 import { modelNameForTask } from "@/modules/ai/ai-config-resolver";
-import { generateAiEventSummary } from "@/modules/ai/summary-service";
+import { generateAiEventSummary, MAX_EVENTS_PER_AI_SUMMARY } from "@/modules/ai/summary-service";
 
 export interface MemoryCommitResult {
   created: MemoryRecord[];
@@ -215,21 +215,32 @@ export class MemoryService {
 
   /** 生成并持久化摘要（可恢复性校验后写入） */
   async createSummary(worldId: string, timelineId: string, events: GameEvent[], config?: AiConfig): Promise<{ ok: boolean; problems: string[] }> {
-    const summary = summarizeEvents({ worldId, timelineId, events, createdAt: Date.now() });
     const problems: string[] = [];
-    if (config?.aiSummaries && events.length > 0) {
-      try {
-        summary.content = await generateAiEventSummary({ config, worldId, timelineId, events });
-      } catch (error) {
-        problems.push(`AI 摘要失败，已保存本地抽取式摘要：${(error as Error).message}`);
+    const ordered = [...events].sort((a, b) => a.seq - b.seq);
+    // Reuse existing IDs for the same range, including records created before
+    // timeline-scoped IDs were introduced, so retries do not duplicate them.
+    const existing = await summariesRepository.byTimeline(timelineId);
+    const batches = config?.aiSummaries && ordered.length > MAX_EVENTS_PER_AI_SUMMARY
+      ? Array.from({ length: Math.ceil(ordered.length / MAX_EVENTS_PER_AI_SUMMARY) }, (_, index) => ordered.slice(index * MAX_EVENTS_PER_AI_SUMMARY, (index + 1) * MAX_EVENTS_PER_AI_SUMMARY))
+      : [ordered];
+    const prepared: ReturnType<typeof summarizeEvents>[] = [];
+    for (const batch of batches) {
+      const summary = summarizeEvents({ worldId, timelineId, events: batch, createdAt: Date.now() });
+      const previous = existing.find((record) => record.worldId === worldId && record.fromSeq === summary.fromSeq && record.toSeq === summary.toSeq);
+      if (previous) summary.id = previous.id;
+      if (config?.aiSummaries && batch.length > 0) {
+        try {
+          summary.content = await generateAiEventSummary({ config, worldId, timelineId, events: batch });
+        } catch (error) {
+          problems.push(`AI 摘要失败，已保存本地抽取式摘要：${(error as Error).message}`);
+        }
       }
+      const verification = verifySummary(summary, batch);
+      if (!verification.ok) return verification;
+      prepared.push(summary);
     }
-    const verification = verifySummary(summary, events);
-    if (!verification.ok) {
-      // 摘要不完整：拒绝写入（S 级事实不得丢失）
-      return verification;
-    }
-    await summariesRepository.put(summary);
+    // 一个回合产生多段摘要时整体写入，避免中途失败后同回合被误判为已摘要。
+    await summariesRepository.putMany(prepared);
     return { ok: true, problems };
   }
 

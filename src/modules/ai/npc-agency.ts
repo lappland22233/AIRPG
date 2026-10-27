@@ -6,7 +6,8 @@ import { runtimePrefix, AGENT_PROMPT_VERSION } from "./agent-prompts";
  * 重要事件进入与普通 AI 提议相同的待确认队列。
  */
 
-import type { AiConfig, GameEvent, TurnId } from "@/types";
+import type { AiConfig, AIStoryResponse, GameEvent, TurnId } from "@/types";
+import { AiServiceError } from "@/types/ai";
 import type { GameState } from "@/modules/engine/game-state";
 import { findPlayer } from "@/modules/engine/state-utils";
 import { createAdapter } from "./providers/adapter-registry";
@@ -118,14 +119,34 @@ export async function decideNpcActions(options: {
     .slice(0, Math.max(1, Math.min(3, agency.maxNpcActorsPerTurn || 1)));
   if (!npcs.length) return null;
   const budget = options.budget ?? new AgentBudget(config.agentConfig, config.maxOutputTokens);
-  const result = await runAgent({ adapter: createAdapter(config), config, task: "npcAgency",
-    scope: { worldId: state.worldId, timelineId: state.timelineId, turnId }, budget, signal,
-    messages: [await runtimePrefix(state, "npcAgency"), { role: "user", content: JSON.stringify({
-      scene: compactScene(state), repairFeedback: options.feedback, playerActionEvents: events.slice(-20), proactivity: state.world.narrativeConfig.npcProactivity,
-      npcs: npcs.map(c => ({ id: c.id, name: c.name, personality: c.personality, description: c.description,
-        knownFacts: c.knowledge, relationshipToPlayer: c.relationships[player.id] })),
-    }) }], tools: createWorldTools({ state, role: "npcAgency", config, budget, signal, turnId, characterIds: npcs.map(c => c.id) }),
-    validateFinal: parseNpcAgencyResponse, promptVersion: `${AGENT_PROMPT_VERSION}/npcAgency`,
-  });
-  return gateNpcAgencyProposals(validateProposals(parseNpcAgencyResponse(result.content), state), state);
+  const proposedEvents: AIStoryResponse["proposedEvents"] = [];
+  const scene = compactScene(state);
+  for (const npc of npcs) {
+    // Agency is optional and must leave requests for dialogue and settlement.
+    if (budget.requests >= budget.limits.maxRequests - Math.min(3, budget.limits.maxRequests)) break;
+    const visibleEvents = events.filter(event => event.actorId === npc.id || event.targetIds.includes(npc.id) || npc.knowledge.some(fact => fact.sourceEventId === event.id));
+    let result: Awaited<ReturnType<typeof runAgent>>;
+    try { result = await runAgent({ adapter: createAdapter(config), config, task: "npcAgency",
+      scope: { worldId: state.worldId, timelineId: state.timelineId, turnId }, budget, signal, agentKey: npc.id,
+      messages: [await runtimePrefix(state, "npcAgency"), { role: "user", content: JSON.stringify({
+        scene: { worldTime: scene.worldTime, player: scene.player && { id: scene.player.id, name: scene.player.name, locationId: scene.player.locationId }, presentCharacters: scene.presentCharacters },
+        repairFeedback: options.feedback ? "此前提议与权威事实有冲突，请仅依据当前角色可见证据重新决策。" : undefined,
+        playerActionEvents: visibleEvents.slice(-20), proactivity: state.world.narrativeConfig.npcProactivity,
+        npcs: [{ id: npc.id, name: npc.name, personality: npc.personality, description: npc.description,
+          knownFacts: npc.knowledge, relationshipToPlayer: npc.relationships[player.id] }],
+      }) }], tools: createWorldTools({ state, role: "npcAgency", config, budget, signal, turnId, characterIds: [npc.id] }),
+      validateFinal: content => {
+        const parsed = parseNpcAgencyResponse(content);
+        if (parsed.proposedEvents.some(event => event.actorId !== npc.id)) throw new AiServiceError("schema_violation", "自主行动只能由当前角色发起");
+        return parsed;
+      }, promptVersion: `${AGENT_PROMPT_VERSION}/npcAgency`,
+    }); } catch (error) {
+      if (!(error instanceof AiServiceError) || error.type !== "agent_budget") throw error;
+      budget.check(signal);
+      break;
+    }
+    proposedEvents.push(...parseNpcAgencyResponse(result.content).proposedEvents);
+    if (proposedEvents.length >= MAX_NPC_AGENCY_EVENTS_PER_TURN) break;
+  }
+  return gateNpcAgencyProposals(validateProposals({ narration: "", proposedEvents: proposedEvents.slice(0, MAX_NPC_AGENCY_EVENTS_PER_TURN) }, state), state);
 }

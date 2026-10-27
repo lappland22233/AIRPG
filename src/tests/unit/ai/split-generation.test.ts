@@ -48,7 +48,7 @@ describe("runtime role orchestration", () => {
     expect(context).toContain("你会修船吗？");
     expect(context).toContain("这东西还能修吗？");
     expect(result.response.dialogue?.[0].text).toBe("能，我先瞧瞧。");
-    expect(result.logs[0].promptVersion).toBe("runtime-agent-v3/dialogue");
+    expect(result.logs[0].promptVersion).toBe("runtime-agent-v4/dialogue");
   });
   it("sends each role's configured output limit through the Agent runtime", async () => {
     const input = fixture();
@@ -78,6 +78,38 @@ describe("runtime role orchestration", () => {
     await aiService.generate({ ...input, onDialogueReady, narrativeHistory: [{ turnId: "old", narration: "", eventTypes: [], targetCharacterIds: [input.npc.id], playerMessage: "灯塔在哪？", dialogue: [{ characterId: input.npc.id, text: "东边。" }] }] });
     const body = String(fetchMock.mock.calls[0][1]?.body);
     expect(body).toContain("灯塔在哪？"); expect(body).toContain("东边。"); expect(onDialogueReady).toHaveBeenCalled();
+  });
+  it("includes untargeted exchanges spoken by this NPC while excluding other NPC lines", async () => {
+    const input = fixture();
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "明白了。" }] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    await aiService.generate({ ...input, narrativeHistory: [
+      { turnId: "old-1", narration: "", eventTypes: [], targetCharacterIds: [], playerMessage: "附近有什么？", dialogue: [{ characterId: input.npc.id, text: "东边有灯塔。" }, { characterId: "other", text: "这是别人说的话。" }] },
+      { turnId: "old-2", narration: "", eventTypes: [], targetCharacterIds: [], playerMessage: "别人听见的秘密", dialogue: [{ characterId: "other", text: "我听见了。" }] },
+    ] });
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const context = JSON.parse(body.messages.find((m: { role: string }) => m.role === "user").content);
+    expect(context.data.conversation).toEqual([{ playerMessage: "附近有什么？", dialogue: [{ characterId: input.npc.id, text: "东边有灯塔。" }] }]);
+    expect(JSON.stringify(context.data.conversation)).not.toContain("别人听见的秘密");
+  });
+  it.each([true, false])("保留已有台词并在没有有效台词时兜底（有台词：%s）", async (hasLine) => {
+    const input = fixture();
+    const other = createNpcCharacter(input.world, "main", { id: "other", name: "船员", locationId: input.player.locationId });
+    input.state.characters.set(other.id, other);
+    input.state.world.narrativeConfig.dialogueRatio = 1;
+    input.action.targetIds = [];
+    input.config.agentConfig = { maxStepsPerAgent: 1 };
+    const text = "那就一起去看看。";
+    const fetchMock = mockChannels({ dialogue: [
+      { lines: hasLine ? [{ characterId: input.npc.id, text }] : [], favorDelta: [{ characterId: input.npc.id, delta: 1, reason: "回应" }] },
+      { invalid: true },
+    ], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const result = await aiService.generate(input);
+    expect(result.dialogueErrorType).toBe("agent_budget");
+    expect(result.dialogueFallback).toBe(!hasLine);
+    expect(result.response.dialogue).toEqual(hasLine ? [{ characterId: input.npc.id, text }] : []);
+    const interaction = fetchMock.mock.calls.map(call => JSON.parse(String(call[1]?.body))).find(body => channelOf(body.messages) === "interaction");
+    expect(JSON.parse(interaction.messages.find((m: { role: string }) => m.role === "user").content).data.dialogue).toEqual(result.response.dialogue);
+    expect(result.validated.proposedEvents.some(event => event.type === "FAVORABILITY_CHANGED")).toBe(hasLine);
   });
   it("skips dialogue and world planning for a simple deterministic action with no NPC", async () => {
     const input = fixture(false); const fetchMock = mockChannels({ narration: [{ narration: NARRATION, proposedEvents: [] }] });
@@ -171,7 +203,11 @@ describe("runtime role orchestration", () => {
     const ownerCalls = bodies.filter(body => channelOf(body.messages) === owner);
     expect(ownerCalls).toHaveLength(2);
     const repairInput = JSON.parse(ownerCalls[1].messages.find((m: { role: string }) => m.role === "user").content);
-    expect(repairInput.repairFeedback).toContain(`请修正 ${owner} 后果`);
+    if (owner === "interaction") expect(repairInput.repairFeedback).toContain(`请修正 ${owner} 后果`);
+    else {
+      expect(repairInput.repairFeedback).toContain("当前角色可见证据");
+      expect(repairInput.repairFeedback).not.toContain(`请修正 ${owner} 后果`);
+    }
     expect(bodies.filter(body => channelOf(body.messages) === "npcAgency")).toHaveLength(owner === "npcAgency" ? 2 : 1);
     expect(bodies.filter(body => channelOf(body.messages) === "dialogue")).toHaveLength(owner === "interaction" ? 1 : 2);
     expect(vi.mocked(validateCurrentTurnWithAgent).mock.calls[0][0].proposalOrigins).toEqual(origins);

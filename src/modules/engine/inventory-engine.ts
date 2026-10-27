@@ -269,12 +269,14 @@ function priceTradeTerms(
  * 用 economy/pricing 覆写 giveGold / receiveGold 并在 reason 注明折扣文案
  * （如「与 老盐 交易（熟络价 · 85 折）」）；否则沿用调用方报价（向后兼容）。
  * 覆写后同样要重新校验「付得起」——付不起整体抛错、不产生任何事件。
+ * 协商成交使用 useQuotedPrices，以遵守玩家确认的报价。
  */
 export function buildTradeEvents(
   state: GameState,
   characterId: string,
   terms: TradeTerms,
   counterparty?: string,
+  options?: { useQuotedPrices?: boolean },
 ): ProposedEvent[] {
   const c = characterOf(state, characterId);
   const currencyId = currencyIdOf(state);
@@ -284,7 +286,7 @@ export function buildTradeEvents(
   const reason = counterpartyLabel ? `与 ${counterpartyLabel} 交易` : "交易";
 
   // ---- 定价接管（economy/pricing）：覆写 giveGold / receiveGold，reason 注明折扣文案 ----
-  const priced = priceTradeTerms(state, characterId, counterparty, terms);
+  const priced = options?.useQuotedPrices ? null : priceTradeTerms(state, characterId, counterparty, terms);
   const giveGold = priced ? priced.giveGold : Math.max(0, Math.floor(terms.giveGold ?? 0));
   const receiveGold = priced ? priced.receiveGold : Math.max(0, Math.floor(terms.receiveGold ?? 0));
   const tradeReason = priced

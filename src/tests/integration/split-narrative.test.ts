@@ -1,4 +1,4 @@
-import { channelOf } from "@/tests/helpers/agent-test-utils";
+import { channelOf, response } from "@/tests/helpers/agent-test-utils";
 /**
  * 双通道叙事在游戏 Store 的接线（集成）：
  * 1. 默认 split：旁白与对白分别来自两次调用，favorDelta 由对白通道落地；
@@ -159,6 +159,46 @@ describe("双通道叙事（Store 接线）", () => {
     expect(entry.dialogue[0].characterId).toBe(npc.id);
     expect(useToast().toast.value?.kind).toBe("warning");
     expect(useToast().toast.value?.message).toContain("本地对白");
+  });
+
+  it("后续角色耗尽步骤额度时保留已完成的对白、规划依据与好感度", async () => {
+    await aiConfigsRepository.put({ ...baseConfig(), agentConfig: { maxStepsPerAgent: 1 } });
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const player = gameRuntime.getPlayer()!;
+    await gameRuntime.spawnCharacter(createNpcCharacter(world, timelineId, { name: "老盐", locationId: player.locationId }));
+    await gameRuntime.spawnCharacter(createNpcCharacter(world, timelineId, { name: "小潮", locationId: player.locationId }));
+    const [first, second] = [...gameRuntime.getState().characters.values()].filter(character => character.kind === "npc" && character.alive && character.locationId === player.locationId);
+    gameRuntime.getState().world.narrativeConfig.dialogueRatio = 1;
+    const line = { characterId: first.id, text: "海雾快散了，咱们这就走。", emotion: "平静" };
+    let plannerDialogue: unknown;
+    let secondAskedForTool = false;
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const messages = JSON.parse(String(init?.body)).messages;
+      const channel = channelOf(messages);
+      const input = JSON.parse(messages.find((message: { role: string }) => message.role === "user").content);
+      if (channel === "dialogue") {
+        if (input.data.voices[0].id === first.id) return response({ lines: [line], favorDelta: [{ characterId: first.id, delta: 3, reason: "约定同行" }] });
+        expect(input.data.voices[0].id).toBe(second.id);
+        secondAskedForTool = true;
+        return response({ toolCalls: [{ id: "query", name: "read_world", arguments: { section: "rules" } }] });
+      }
+      if (channel === "interaction") {
+        plannerDialogue = input.data.dialogue;
+        return response({ proposedEvents: [] });
+      }
+      return response(channel === "validation" ? { findings: [] } : { narration: NARRATION, proposedEvents: [] });
+    }));
+
+    expect((await game.submitAction("attempt", { intent: "问问大家现在能不能走。" })).ok).toBe(true);
+    const entry = game.entries.at(-1)!;
+    expect(secondAskedForTool).toBe(true);
+    expect(entry.dialogue).toEqual([line]);
+    expect(plannerDialogue).toEqual([line]);
+    expect(favorabilityOf(gameRuntime.getState(), first.id, player.id)).toBe(3);
+    const persisted = (await narrativeHistoryRepository.byTimeline(timelineId)).find(item => item.id === entry.id);
+    expect(persisted?.dialogue).toEqual([line]);
   });
 
   it("世界启用 NPC 自主行动后自动落地微小行为并将重大事件留给玩家确认", async () => {

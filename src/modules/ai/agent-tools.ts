@@ -99,10 +99,13 @@ export function createWorldTools(input: {
     }
   };
   const definitions = WORLD_TOOLS.filter(t => (!restricted && role !== "narration" && role !== "world-validation") || !["reserve_id", "preview_events"].includes(t.function.name)).map(t => restricted ? { ...t, function: { ...t.function,
-    parameters: { ...t.function.parameters, properties: { ...(t.function.parameters.properties as object), characterId: str } } } } : t);
+    description: `${t.function.description}${actors.length > 1 ? " 必须指定当前角色 characterId。" : " 可指定当前角色 characterId。"}`,
+    parameters: { ...t.function.parameters, properties: { ...(t.function.parameters.properties as object), characterId: str },
+      required: actors.length > 1 ? [...(Array.isArray(t.function.parameters.required) ? t.function.parameters.required : []), "characterId"] : t.function.parameters.required } } } : t);
   async function execute(name: string, args: Record<string, unknown>): Promise<unknown> {
     const definition = definitions.find(t => t.function.name === name);
     if (!definition) return { error: "unknown_tool" };
+    if (restricted && actors.length > 1 && !args.characterId) return { error: "character_required", detail: "请指定当前扮演的 characterId，不能合并不同角色的知识" };
     const check = validateAgainstSchema(args, definition.function.parameters as unknown as import("@/types").JsonSchema);
     if (!check.ok || Object.keys(args).some(key => !(definition.function.parameters.properties as Record<string, unknown>)[key])) return { error: "invalid_arguments", detail: check.errors };
     if (Object.values(args).some(v => Array.isArray(v) && v.length > 20)) return { error: "invalid_arguments", detail: "最多20项" };
@@ -148,7 +151,10 @@ export function createWorldTools(input: {
         }
         case "read_world": {
           const section = String(args.section);
-          if (section === "routes") return paged(state.world.connections.filter(c => !args.locationId || c.fromId === args.locationId || c.toId === args.locationId));
+          if (section === "routes") {
+            const visible = (id: string) => !restricted || selected.some(actor => actor.locationId === id) || state.locationRuntime.get(id)?.discovered === true;
+            return paged(state.world.connections.filter(c => visible(c.fromId) && visible(c.toId) && (!args.locationId || c.fromId === args.locationId || c.toId === args.locationId)));
+          }
           if (section === "settings") {
             const settings = { geography: state.world.geography, socialStructure: state.world.socialStructure, attributeDefinitions: state.world.attributeDefinitions };
             if (args.path) return selectPath(settings, "/world", args.path);

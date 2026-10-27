@@ -101,6 +101,13 @@ function setAgentLimit(key: keyof AgentLimits, event: Event): void {
   editing.value.agentConfig = next;
 }
 
+function setDialogueLimit(key: "dialogueMaxSpeakers" | "dialogueMaxCharacters", event: Event): void {
+  if (!editing.value) return;
+  const input = event.target as HTMLInputElement;
+  if (input.value === "" && !input.validity.badInput) delete editing.value[key];
+  else editing.value[key] = input.validity.badInput ? NaN : Number(input.value);
+}
+
 async function save(): Promise<void> {
   if (!editing.value) return;
   try {
@@ -262,6 +269,16 @@ async function confirmDelete(): Promise<void> {
           <div v-for="task in AI_TEXT_TASKS" :key="`maxout-${task}`" class="field">
             <label class="label" :for="`cfg-maxout-${task}`">{{ taskLabels[task] }}最大输出 Token</label>
             <input :id="`cfg-maxout-${task}`" class="input" type="number" min="1" step="1" :value="editing.taskMaxOutputTokens?.[task] ?? ''" placeholder="跟随通用设置" @input="setTaskMaxOutputTokens(task, $event)" />
+          </div>
+          <h3 class="field-wide">对话长度与人数</h3>
+          <p class="hint field-wide">留空时每条最多 300 字、每回合最多 3 人；实际人数还受对话密度、在场角色和 Agent 回合预算影响。</p>
+          <div class="field">
+            <label class="label" for="cfg-dialogue-speakers">每回合最多说话人数</label>
+            <input id="cfg-dialogue-speakers" class="input" type="number" min="1" max="20" step="1" :value="editing.dialogueMaxSpeakers ?? ''" placeholder="默认 3" @input="setDialogueLimit('dialogueMaxSpeakers', $event)" />
+          </div>
+          <div class="field">
+            <label class="label" for="cfg-dialogue-length">每条台词最多字数</label>
+            <input id="cfg-dialogue-length" class="input" type="number" min="1" max="2000" step="1" :value="editing.dialogueMaxCharacters ?? ''" placeholder="默认 300" @input="setDialogueLimit('dialogueMaxCharacters', $event)" />
           </div>
           <h3 class="field-wide">各 Agent 模型与思考强度</h3>
           <div class="field">

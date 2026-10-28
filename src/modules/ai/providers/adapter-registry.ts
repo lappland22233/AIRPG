@@ -29,8 +29,9 @@ export function listAdapters(): string[] {
   return [...factories.keys()];
 }
 
-/** 按配置创建适配器；providerName 未注册时回退到 openai-compatible */
+/** 按配置创建适配器，避免误将其他供应商请求发往兼容接口。 */
 export function createAdapter(config: AiConfig): AiProviderAdapter {
-  const factory = factories.get(config.providerName) ?? factories.get("openai-compatible")!;
+  const factory = factories.get(config.providerName);
+  if (!factory) throw new Error(`AI 适配器「${config.providerName}」未注册，请启用对应插件或选择已注册的适配器。`);
   return factory(config);
 }

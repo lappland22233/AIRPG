@@ -48,7 +48,42 @@ describe("runtime role orchestration", () => {
     expect(context).toContain("你会修船吗？");
     expect(context).toContain("这东西还能修吗？");
     expect(result.response.dialogue?.[0].text).toBe("能，我先瞧瞧。");
-    expect(result.logs[0].promptVersion).toBe("runtime-agent-v4/dialogue");
+    expect(result.logs[0].promptVersion).toBe("runtime-agent-v5/dialogue");
+  });
+  it("dialogue receives the world and current scene without exposing hidden story", async () => {
+    const input = fixture();
+    input.world.geography = "群岛与潮汐海峡";
+    input.world.socialStructure = "船匠行会共同治理港口";
+    input.world.locations[0].description = "铜钟下的修船工坊";
+    input.world.locations[0].privateScene = { originId: input.world.locations[1].id, participantIds: [input.player.id, input.npc.id] };
+    input.world.story = { premise: "隐秘幕后布局", centralConflict: "暗中争斗", canon: ["角色未知的密谋"], milestones: [] };
+    input.world.lore.history = ["尚未公开的旧事"];
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "行，我先帮你看看。" }] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    await aiService.generate(input);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    const system = body.messages.filter((message: { role: string }) => message.role === "system").map((message: { content: string }) => message.content).join("\n");
+    const context = JSON.parse(body.messages.find((message: { role: string }) => message.role === "user").content);
+    expect(system).toContain("群岛与潮汐海峡");
+    expect(system).toContain("船匠行会共同治理港口");
+    expect(system).toContain("优先友好合作或提出可行替代");
+    expect(system).toContain("确有风险、利益冲突或角色不愿意时可以拒绝");
+    expect(system).toContain("其他人不能擅自闯入或插话");
+    expect(system).not.toContain("角色未知的密谋");
+    expect(system).not.toContain("尚未公开的旧事");
+    expect(context.scene.location).toMatchObject({ name: input.world.locations[0].name, description: "铜钟下的修船工坊", privateScene: true });
+  });
+  it("exposes an agreed private-scene choice without moving anyone before the player clicks", async () => {
+    const input = fixture();
+    input.action.parameters.message = "我们到旁边的房间单独聊聊？";
+    const choice = { id: "private-room", text: "一起去旁边的房间", action: { type: "private_scene", actorId: input.player.id, targetIds: [input.npc.id], parameters: { name: "旁边的房间" } } };
+    const fetchMock = mockChannels({ dialogue: [{ lines: [{ characterId: input.npc.id, text: "好，去旁边谈。" }], suggestedChoices: [choice] }], interaction: [{ proposedEvents: [] }], narration: [{ narration: NARRATION, proposedEvents: [] }] });
+    const originalLocation = input.player.locationId;
+    const result = await aiService.generate(input);
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(JSON.stringify(body.messages)).toContain("private_scene");
+    expect(result.response.suggestedChoices).toEqual([choice]);
+    expect(input.player.locationId).toBe(originalLocation);
+    expect(input.npc.locationId).toBe(originalLocation);
   });
   it("sends each role's configured output limit through the Agent runtime", async () => {
     const input = fixture();

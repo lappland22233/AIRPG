@@ -29,22 +29,30 @@ const DIMENSION_LABELS: Record<string, string> = {
 const LOCAL_LINES: Record<"close" | "warm" | "neutral" | "distant" | "cold", string[]> = {
   close: ["你来了就好，我正想找你。", "这事我替你担着。", "别急着走，先坐会儿。", "你说的我记下了。"],
   warm: ["你要问的事，我大概知道一点。", "这地方最近不太平，小心些。", "有话直说，我听着。", "这事我得想想。"],
-  neutral: ["你想知道什么？", "我只知道这么多。", "说下去。", "这事不归我管。"],
-  distant: ["问别人去。", "我没什么好说的。", "你还想怎样？", "忙，没空。"],
-  cold: ["走开。", "别来烦我。", "我不认识你。", "我还有事。"],
+  neutral: ["你想知道什么？", "我听着。", "说下去。", "你想怎么做？"],
+  distant: ["有什么事？", "你先说说。", "我听着。", "说吧，我时间不多。"],
+  cold: ["有话直说。", "我听着，不过别太久。", "什么事？", "我还有事，长话短说。"],
 };
 
 const TOPIC_LINES: Record<"close" | "warm" | "neutral" | "distant" | "cold", (topic: string) => string> = {
-  close: (topic) => `关于${topic}，我听到的版本不太一样。`,
+  close: (topic) => `关于${topic}，你想怎么做？`,
   warm: (topic) => `${topic}？你先说说你知道什么。`,
-  neutral: (topic) => `关于${topic}，去问码头那边的人。`,
+  neutral: (topic) => `关于${topic}，你想知道什么？`,
   distant: (topic) => `${topic}……你打听这个做什么？`,
-  cold: () => "不知道。",
+  cold: (topic) => `关于${topic}，你有什么要问的？`,
 };
 
 /** 按好感档位与事件序号确定性地选一条本地台词（刷新可复现） */
-function localLineFor(state: GameState, npcId: string, topic: string, seq: number): string {
+function localLineFor(state: GameState, npcId: string, topic: string, seq: number, message = ""): string {
   const player = findPlayerIn(state.characters.values());
+  const npc = state.characters.get(npcId);
+  const question = `${topic} ${message}`;
+  // Only identify a place both characters actually occupy. The offline fallback
+  // cannot invent NPC knowledge, consent, or the result of a request.
+  if (npc && player && npc.locationId === player.locationId && /这里(?:是|叫|叫什么|什么地方)|这(?:是|叫什么)地方|这是哪里|这是什么地方|这里是哪里/.test(question)) {
+    const location = state.world.locations.find(item => item.id === npc.locationId);
+    if (location) return `这里是${location.name}。`;
+  }
   const tier = favorabilityTier(player ? favorabilityOf(state, npcId, player.id) : 0);
   if (topic) return TOPIC_LINES[tier.key](topic);
   const lines = LOCAL_LINES[tier.key];
@@ -82,6 +90,12 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         }
         break;
       }
+      case "PRIVATE_SCENE_ENTERED": {
+        const npcName = nameOf(state, String(p.participantId));
+        sceneTitle = locationName(state, String(p.newLocationId));
+        parts.push(`你和${npcName}一起前往${sceneTitle}，其他人在原处等候。`);
+        break;
+      }
       case "PLAYER_MOVED":
         parts.push(`你前往${locationName(state, String(p.toLocationId))}。`);
         sceneTitle = locationName(state, String(p.toLocationId));
@@ -100,7 +114,7 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         const npcId = String(p.characterId);
         const speaker = nameOf(state, npcId);
         const topic = String(p.topic ?? "").trim();
-        dialogue.push({ characterId: npcId, text: localLineFor(state, npcId, topic, event.seq) });
+        dialogue.push({ characterId: npcId, text: localLineFor(state, npcId, topic, event.seq, String(p.message ?? "")) });
         parts.push(`你与${speaker}交谈。`);
         break;
       }

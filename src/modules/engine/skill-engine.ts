@@ -7,7 +7,7 @@ import { buildDamageEvents } from "./combat-events";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import { evaluateCondition } from "./quest-engine";
 
-export type SkillTarget = "self" | "ally" | "enemy";
+export type SkillTarget = "self" | "ally" | "enemy" | "any";
 export interface SkillPreview {
   cost: number;
   resource?: "mp" | "stamina";
@@ -57,6 +57,7 @@ function checkedSkill(state: GameState, actorId: string, skillId: string, combat
   const effects = skill.effects ?? [];
   if (skill.damageMultiplier === undefined && effects.length === 0) throw new Error("技能尚无可执行效果");
   for (const effect of effects) {
+    if (effect.recipient !== undefined && effect.recipient !== "target" && effect.recipient !== "self") throw new Error("技能效果对象非法");
     if (effect.kind === "custom") throw new Error("技能自定义效果尚未支持");
     if (effect.kind === "attributeBonus") {
       if (!effect.temporary) throw new Error("主动技能不支持永久属性成长");
@@ -111,6 +112,17 @@ export function buildInitialSkillLearningEvents(state: GameState, actorId: strin
   });
 }
 
+/** 世界作者显式开放的免费训练；每次仅升一级，并作为普通行动计时。 */
+export function buildSkillTrainingEvents(state: GameState, actorId: string, skillId: string): ProposedEvent[] {
+  const actor = state.characters.get(actorId);
+  const skill = state.world.skills.find((entry) => entry.id === skillId);
+  if (!actor?.alive || actor.hp <= 0 || actor.actionState === "incapacitated" || actor.kind !== "player") throw new Error("角色当前无法训练技能");
+  if (!skill || skill.type !== "active" || skill.trainable !== true) throw new Error("该技能未开放自由训练");
+  const current = actor.skills.find((entry) => entry.skillId === skillId)?.level ?? 0;
+  if (!Number.isInteger(skill.maxLevel) || current >= skill.maxLevel) throw new Error("技能已达到等级上限");
+  return [{ type: "SKILL_TRAINED", actorId, payload: { characterId: actorId, skillId, level: current + 1 }, reason: `训练 ${skill.name}`, importance: "B" }];
+}
+
 export function buildSkillEvents(state: GameState, actorId: string, skillId: string, targetId: string | undefined, random: RandomSource, rolls: CombatRollRecord[], combat?: CombatState): ProposedEvent[] {
   const { actor, skill, learned, cost, cooldown } = checkedSkill(state, actorId, skillId, combat);
   const mode = skillTarget(skill);
@@ -128,7 +140,6 @@ export function buildSkillEvents(state: GameState, actorId: string, skillId: str
   }
   const events: ProposedEvent[] = [];
   const localState = cloneGameState(state);
-  const localTarget = localState.characters.get(target.id)!;
   const append = (next: ProposedEvent[]): void => {
     for (const event of next) {
       const preview: GameEvent = { ...event, id: `skill-preview-${events.length}`, timelineId: state.timelineId,
@@ -140,34 +151,40 @@ export function buildSkillEvents(state: GameState, actorId: string, skillId: str
   };
   append([{ type: "SKILL_USED", actorId, targetIds: [target.id], payload: { characterId: actorId, skillId, cooldownUntilAction: (actor.actionCount ?? 0) + cooldown + 1 }, reason: `施放 ${skill.name}`, importance: "B" }]);
   if (cost > 0) append([{ type: "RESOURCE_CONSUMED", actorId, payload: { characterId: actorId, resource: skill.cost!.resource, amount: cost }, reason: `${skill.name} 消耗资源`, importance: "B" }]);
-  const appendDamage = (amount: number, damageType: string): void => {
-    if (localTarget.hp <= 0) return;
-    const guarding = combat?.participants.find((participant) => participant.characterId === target.id)?.guarding;
+  const appendDamage = (recipientId: string, amount: number, damageType: string): void => {
+    if ((localState.characters.get(recipientId)?.hp ?? 0) <= 0) return;
+    const guarding = combat?.participants.find((participant) => participant.characterId === recipientId)?.guarding;
     const damage = guarding && amount > 0 ? Math.max(1, Math.floor(amount * 0.5)) : amount;
-    append(buildDamageEvents(localState, actorId, target.id, damage, { damageType, reason: `技能 ${skill.name}` }));
+    append(buildDamageEvents(localState, actorId, recipientId, damage, { damageType, reason: `技能 ${skill.name}`, combatMode: combat?.mode }));
   };
+  let missed = false;
   if (skill.damageMultiplier !== undefined) {
     const scope = { ...actor.finalAttributes, level: actor.level, skillLevel: learned.level };
     const multiplier = formulaEvaluator.evaluate(skill.damageMultiplier, scope);
     const guarded = combat?.participants.find((participant) => participant.characterId === target.id)?.guarding;
-    const attackEvents = resolveAttack(localState, actorId, target.id, { ...skill, damageMultiplier: String(multiplier) }, random, rolls, { damageMultiplier: guarded ? 0.5 : 1 });
+    const attackEvents = resolveAttack(localState, actorId, target.id, { ...skill, damageMultiplier: String(multiplier) }, random, rolls, { damageMultiplier: guarded ? 0.5 : 1, combatMode: combat?.mode });
     append(attackEvents);
-    if (attackEvents.some((event) => event.type === "DAMAGE_APPLIED" && event.payload.damageType === "miss")) return events;
+    missed = attackEvents.some((event) => event.type === "DAMAGE_APPLIED" && event.payload.damageType === "miss");
   }
   for (const [index, effect] of (skill.effects ?? []).entries()) {
-    const common = { actorId, targetIds: [target.id], reason: `技能 ${skill.name}`, importance: "B" as const };
-    if (effect.kind === "damage") appendDamage(evaluateSkillAmount(effect.amount, actor, learned.level), effect.damageType ?? skill.name);
+    // Only effects explicitly assigned to the caster apply after a missed attack.
+    // Legacy effects default to the selected target and retain their old behavior.
+    if (missed && effect.recipient !== "self") continue;
+    const recipientId = effect.recipient === "self" ? actorId : target.id;
+    const recipient = localState.characters.get(recipientId)!;
+    const common = { actorId, targetIds: [recipientId], reason: `技能 ${skill.name}`, importance: "B" as const };
+    if (effect.kind === "damage") appendDamage(recipientId, evaluateSkillAmount(effect.amount, actor, learned.level), effect.damageType ?? skill.name);
     else if (effect.kind === "heal") {
-      if (localTarget.hp > 0) {
+      if (recipient.hp > 0) {
         const amount = evaluateSkillAmount(effect.amount, actor, learned.level);
-        append([{ ...common, type: "CHARACTER_HEALED", payload: { targetId: target.id, amount } }]);
+        append([{ ...common, type: "CHARACTER_HEALED", payload: { targetId: recipientId, amount } }]);
       }
-    } else if (effect.kind === "restoreMp" || effect.kind === "restoreStamina") append([{ ...common, type: "RESOURCE_RESTORED", payload: { targetId: target.id, resource: effect.kind === "restoreMp" ? "mp" : "stamina", amount: evaluateSkillAmount(effect.amount, actor, learned.level) } }]);
-    else if (effect.kind === "removeStatus") append([{ ...common, type: "STATUS_EFFECT_REMOVED", payload: { characterId: target.id, effectId: effect.effectId } }]);
+    } else if (effect.kind === "restoreMp" || effect.kind === "restoreStamina") append([{ ...common, type: "RESOURCE_RESTORED", payload: { targetId: recipientId, resource: effect.kind === "restoreMp" ? "mp" : "stamina", amount: evaluateSkillAmount(effect.amount, actor, learned.level) } }]);
+    else if (effect.kind === "removeStatus") append([{ ...common, type: "STATUS_EFFECT_REMOVED", payload: { characterId: recipientId, effectId: effect.effectId } }]);
     else if (effect.kind === "addStatus" || effect.kind === "attributeBonus") {
-      const payload: Record<string, unknown> = { characterId: target.id, effectId: effect.kind === "addStatus" ? effect.effectId : `skill:${skill.id}:${index}` };
+      const payload: Record<string, unknown> = { characterId: recipientId, effectId: effect.kind === "addStatus" ? effect.effectId : `skill:${skill.id}:${index}` };
       if (effect.durationTurns !== undefined) payload.remainingTurns = effect.durationTurns;
-      if (target.id === actorId) payload.skipNextActionTick = true;
+      if (recipientId === actorId) payload.skipNextActionTick = true;
       if (effect.kind === "attributeBonus") payload.attributeBonuses = [{ attribute: effect.attribute, amount: Math.trunc(effect.amount) }];
       append([{ ...common, type: "STATUS_EFFECT_ADDED", payload }]);
     }

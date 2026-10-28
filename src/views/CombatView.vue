@@ -23,9 +23,10 @@ const items = computed(() => (game.player?.inventory ?? []).flatMap(slot => {
 const battleEntries = computed(() => game.entries.filter(e => e.eventTypes?.some(t => ['COMBAT_STARTED', 'COMBAT_ENDED', 'COMBAT_ACTION_TAKEN', 'DAMAGE_APPLIED'].includes(t))).slice(-8));
 const outcome = computed(() => ({ won: '战斗胜利', lost: '战斗失利', fled: '已撤离战场', surrendered: '已投降', ended: '战斗结束', active: '战斗进行中' })[game.combat?.status ?? 'ended']);
 const remainingAp = computed(() => game.combat?.participants.find(p => p.characterId === game.player?.id)?.actionPoints ?? 0);
+const isSparring = computed(() => game.combat?.mode === 'sparring' || (!game.combat?.mode && game.world?.ruleset.combat.deathEnabled === false));
 watch(() => game.combatEnemies.map(e => e.id), ids => { if (!ids.includes(selectedTarget.value)) selectedTarget.value = ids[0] ?? ''; }, { immediate: true });
 onMounted(() => game.ensureGame(String(route.params.worldId)));
-async function act(kind: 'attack' | 'defend' | 'item' | 'flee' | 'surrender', payload: { targetId?: string; itemId?: string } = {}) {
+async function act(kind: 'attack' | 'precise_attack' | 'power_attack' | 'wait' | 'defend' | 'item' | 'flee' | 'surrender', payload: { targetId?: string; itemId?: string } = {}) {
   if (!canAct.value) return;
   const result = await game.combatAct(kind, payload);
   if (!result.ok) showError(result.error ?? '行动失败');
@@ -46,7 +47,7 @@ function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, h
 <template>
   <div class="battle-view" aria-labelledby="battle-title">
     <header class="battle-heading">
-      <div><span class="eyebrow">ENCOUNTER · {{ game.playerLocation?.name ?? '战场' }}</span><h1 id="battle-title"><Swords :size="25" /> {{ outcome }}</h1></div>
+      <div><span class="eyebrow">{{ game.combat?.mode === 'sparring' ? '点到为止的比试' : game.combat?.mode === 'lethal' ? '生死战' : '遵循世界规则' }} · {{ game.playerLocation?.name ?? '战场' }}</span><h1 id="battle-title"><Swords :size="25" /> {{ outcome }}</h1></div>
       <div class="round-badge" v-if="game.combat">第 {{ game.combat.round }} 轮<span>{{ game.inCombat ? `${game.combatActor?.name ?? '—'}的回合` : '结算完成' }}</span></div>
     </header>
     <div v-if="!game.isReady" class="empty-state" role="status">正在恢复战斗…</div>
@@ -81,7 +82,10 @@ function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, h
             <div id="combat-commands" role="tabpanel" :aria-labelledby="`combat-tab-${tab}`">
             <div v-if="tab === 'attack'" class="commands">
               <button class="btn btn-primary attack-button" :disabled="!canAct || !selectedTarget" @click="act('attack', { targetId: selectedTarget })"><Swords :size="18" />攻击 {{ game.combatEnemies.find(e => e.id === selectedTarget)?.name ?? '目标' }} <small>1 AP</small></button>
+              <button class="btn" :disabled="!canAct || !selectedTarget" @click="act('precise_attack', { targetId: selectedTarget })">精确攻击 <small>命中 +15，伤害 ×0.75 · 1 AP</small></button>
+              <button class="btn" :disabled="!canAct || !selectedTarget" @click="act('power_attack', { targetId: selectedTarget })">强力攻击 <small>命中 −15，伤害 ×1.5 · 1 AP</small></button>
               <button class="btn" :disabled="!canAct" @click="act('defend')"><Shield :size="17" />防御 <small>至本人下回合前伤害减半</small></button>
+              <button class="btn" :disabled="!canAct" @click="act('wait')">结束回合 <small>放弃剩余行动点</small></button>
               <button v-if="game.world?.ruleset.combat.allowRetreat" class="btn btn-ghost" :disabled="!canAct" @click="act('flee')"><Flag :size="17" />撤离战斗</button>
               <p v-else class="hint">当前世界规则禁止撤退。</p>
               <button v-if="game.world?.ruleset.combat.allowSurrender" class="btn btn-ghost" :disabled="!canAct" @click="act('surrender')"><Flag :size="17" />投降 <small>无胜利奖励</small></button>
@@ -91,7 +95,7 @@ function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, h
             </div>
             <p v-if="game.lastError" class="battle-error" role="alert">{{ game.lastError }}</p>
           </template>
-          <template v-else><span class="eyebrow">ENCOUNTER RESOLVED</span><h2>{{ outcome }}</h2><p class="hint">战斗结果已写入存档。你可以回到冒险查看状态与后续发展。</p><p v-if="!game.world?.ruleset.combat.deathEnabled" class="hint">本场被击倒的角色已恢复到 1 HP，可以继续行动。</p><LootPanel /><button class="btn btn-primary" :disabled="busy" @click="leave"><ArrowLeft :size="17" />返回冒险</button></template>
+          <template v-else><span class="eyebrow">ENCOUNTER RESOLVED</span><h2>{{ outcome }}</h2><p class="hint">战斗结果已写入存档。你可以回到冒险查看状态与后续发展。</p><p v-if="isSparring" class="hint">本场被击倒的角色已恢复到 1 HP，可以继续行动。</p><LootPanel /><button class="btn btn-primary" :disabled="busy" @click="leave"><ArrowLeft :size="17" />返回冒险</button></template>
         </aside>
       </div>
       <section class="battle-log panel" aria-label="战斗记录"><h2>战况记录</h2><p v-if="!battleEntries.length" class="hint">交锋即将开始。</p><article v-for="entry in battleEntries" :key="entry.id"><span>回合 {{ entry.turnId }}</span><p>{{ entry.narration }}</p></article></section>

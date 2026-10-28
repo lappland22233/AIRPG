@@ -4,7 +4,7 @@ import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } fr
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
-import { AI_TASKS, AI_TEXT_TASKS } from "@/modules/ai/ai-config-resolver";
+import { AI_TASKS, AI_TEXT_TASKS, activeGlobalConfigId, resolveAiConfigForWorld, setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 import { DEFAULT_AGENT_LIMITS, MAX_AGENT_DURATION_MS } from "@/modules/ai/agent-limits";
 import type { AgentLimits, AiConfig, AiTask, AiTextTask } from "@/types";
 
@@ -19,6 +19,7 @@ const storeLocally = ref(false);
 const testing = ref(false);
 const testResult = ref<ConnectionTestResult | null>(null);
 const pendingDelete = ref<AiConfig | null>(null);
+const selectedGlobalId = ref<string | null>(null);
 
 const configs = computed(() => store.configs);
 const taskLabels: Record<AiTask, string> = {
@@ -33,16 +34,28 @@ const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
   { key: "maxTotalTokens", label: "每回合输入及输出 Token 预算" },
 ];
 
-onMounted(() => {
-  void store.loadConfigs();
+onMounted(async () => {
+  await store.loadConfigs();
+  await syncActiveConfig();
 });
+
+async function syncActiveConfig(): Promise<void> {
+  await resolveAiConfigForWorld();
+  selectedGlobalId.value = activeGlobalConfigId();
+}
+
+async function selectGlobalConfig(config: AiConfig): Promise<void> {
+  if (config.worldId) return;
+  setActiveGlobalConfigId(config.id);
+  selectedGlobalId.value = config.id;
+  await game.refreshAiConfig();
+  showSuccess("当前全局 AI 配置已切换");
+}
 
 function startNew(): void {
   editing.value = store.createDraft();
   keyInput.value = "";
-  // 默认写入 IndexedDB（与「密钥只存 IndexedDB」的既定策略一致）：
-  // 选「仅本次会话」的配置在刷新页面后密钥即失效，会表现为「配了 AI 却一直走本地叙事」
-  storeLocally.value = true;
+  storeLocally.value = false;
   testResult.value = null;
 }
 
@@ -112,6 +125,7 @@ async function save(): Promise<void> {
   if (!editing.value) return;
   try {
     await store.saveConfig(editing.value, keyInput.value || undefined, storeLocally.value);
+    await syncActiveConfig();
     showSuccess("AI 配置已保存");
     editing.value = null;
     keyInput.value = "";
@@ -139,6 +153,8 @@ async function confirmDelete(): Promise<void> {
   if (!config) return;
   try {
     await store.deleteConfig(config.id);
+    if (config.id === selectedGlobalId.value) setActiveGlobalConfigId(null);
+    await syncActiveConfig();
     showSuccess("配置已删除");
     await game.refreshAiConfig();
   } catch (e) {
@@ -170,7 +186,9 @@ async function confirmDelete(): Promise<void> {
         <button class="btn btn-primary btn-sm" @click="startNew"><Plus :size="14" /> 新建配置</button>
       </div>
       <div v-if="configs.length === 0" class="hint">尚无配置。点击"新建配置"添加第一个服务商。</div>
-      <table v-else class="config-table">
+      <p v-if="configs.length" class="hint">当前全局配置用于没有专属配置的世界；世界专属配置优先。所选配置缺少密钥时，请编辑补充密钥。</p>
+      <p v-if="selectedGlobalId && !configs.some(c => c.id === selectedGlobalId && !c.worldId)" class="hint warning-text">当前全局配置已不存在，请选择其他配置。</p>
+      <table v-if="configs.length > 0" class="config-table">
         <thead>
           <tr><th>服务商</th><th>模型</th><th>接口地址</th><th>密钥</th><th>生成方式</th><th>流式</th><th></th></tr>
         </thead>
@@ -183,6 +201,9 @@ async function confirmDelete(): Promise<void> {
             <td>运行时 Agent</td>
             <td>{{ config.streaming ? "是" : "否" }}</td>
             <td class="actions">
+              <span v-if="config.worldId" class="hint">世界专属</span>
+              <span v-else-if="selectedGlobalId === config.id" class="hint">当前全局</span>
+              <button v-else class="btn btn-sm" @click="selectGlobalConfig(config)">设为当前</button>
               <button class="btn btn-sm" @click="startEdit(config)">编辑</button>
               <button class="btn btn-sm btn-icon btn-danger" title="删除" @click="pendingDelete = config">
                 <Trash2 :size="14" />
@@ -249,8 +270,8 @@ async function confirmDelete(): Promise<void> {
           <label class="label" for="cfg-cache">Prompt 缓存能力</label>
           <select id="cfg-cache" v-model="editing.cacheConfig.supportsCaching" class="select">
             <option value="unknown">未知</option>
-            <option value="true">支持</option>
-            <option value="false">不支持</option>
+            <option :value="true">支持</option>
+            <option :value="false">不支持</option>
           </select>
         </div>
         <div class="field field-wide">
@@ -312,6 +333,7 @@ async function confirmDelete(): Promise<void> {
         <button class="btn" @click="cancelEdit">取消</button>
         <button class="btn btn-primary" @click="save">保存配置</button>
       </div>
+      <p class="hint">连接测试仅验证通用模型的基础非流式聊天，不验证流式、JSON、任务模型或向量能力。</p>
 
       <div v-if="testResult" class="test-result" :class="testResult.ok ? 'ok' : 'fail'">
         <CheckCircle2 v-if="testResult.ok" :size="16" />

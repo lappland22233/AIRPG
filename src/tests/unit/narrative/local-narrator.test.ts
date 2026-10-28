@@ -52,6 +52,18 @@ describe("本地叙事生成器", () => {
     expect(narration.dialogue[0].text).toContain("失踪的渔民");
   });
 
+  it("离线回答当前地点的问题时使用实际世界地点，不编造结果", () => {
+    const { world, state, player } = makeState();
+    world.locations[0].name = "星港议事厅";
+    const npc = createNpcCharacter(world, state.timelineId, { name: "访客", locationId: player.locationId });
+    state.characters.set(npc.id, npc);
+    const line = narrateLocally([event("CHARACTER_TALKED", { characterId: npc.id, message: "这里是什么地方？" }, 3, player.id)], state).dialogue[0].text;
+    expect(line).toContain("星港议事厅");
+    const generic = narrateLocally([event("CHARACTER_TALKED", { characterId: npc.id, topic: "通行证" }, 4, player.id)], state).dialogue[0].text;
+    expect(generic).toContain("通行证");
+    expect(generic).not.toContain("码头");
+  });
+
   it("无事件时回退到默认叙述；buildNarrativeEntry 带 seq 与事件引用", () => {
     const { state, player } = makeState();
     expect(narrateLocally([], state).narration).toBeTruthy();

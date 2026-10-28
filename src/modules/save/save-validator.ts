@@ -157,7 +157,8 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
   if (errors.length === 0) {
     try {
       const state = deserializeState(save.gameState, save.world, save.activeTimelineId);
-      const report = runIntegrityCheck(state, events, save.memories);
+      const report = runIntegrityCheck(state, events.filter((event) => event.timelineId === save.activeTimelineId),
+        save.memories.filter((memory) => memory.timelineId === save.activeTimelineId));
       for (const problem of report.problems) {
         if (problem.severity === "error") errors.push(`状态完整性：${problem.code} ${problem.detail}`);
         else warnings.push(`状态完整性：${problem.code} ${problem.detail}`);
@@ -194,12 +195,12 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
     }
     if (errors.length === 0) {
       try {
-        const replayState = createEmptyState(save.world, save.activeTimelineId);
-        instantiateQuests(replayState);
-        const activeEvents = events
-          .filter((e) => e.timelineId === save.activeTimelineId)
-          .sort((a, b) => a.seq - b.seq);
-        applyEvents(replayState, activeEvents);
+        for (const timeline of save.timelines) {
+          const replayState = createEmptyState(save.world, timeline.id);
+          instantiateQuests(replayState);
+          const timelineEvents = events.filter((event) => event.timelineId === timeline.id).sort((a, b) => a.seq - b.seq);
+          applyEvents(replayState, timelineEvents);
+        }
       } catch (error) {
         errors.push(`事件重放失败（导入后该世界将无法打开）：${(error as Error).message}`);
       }

@@ -23,6 +23,7 @@ import { formulaEvaluator } from "./formula/formula-evaluator";
 import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
 import { evaluateCondition, questDefinitionOf } from "./quest-engine";
+import { privateSceneBlocksEntry } from "./private-scene";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 
 /** 关系维度白名单（RELATION_CHANGED 的 dimension 只允许四类） */
@@ -56,12 +57,12 @@ const MAX_SKILL_MULTIPLIER = 2;
  * （这些事件的载荷含内联定义快照/索引，落地等价于让 AI 直接写权威状态）
  */
 const SYSTEM_ONLY_EVENT_TYPES = new Set([
-  "PLAYER_INTENT_DECLARED",
+  "PLAYER_INTENT_DECLARED", "PRIVATE_SCENE_ENTERED",
   "WEEKLY_QUESTS_ROLLED",
   "WEEKLY_QUEST_ASSIGNED",
   "WEEKLY_QUEST_EXPIRED",
   "QUEST_UNLOCKED",
-  "SKILL_LEARNED", "SKILL_USED", "RESOURCE_CONSUMED", "CHARACTER_ACTION_COMPLETED",
+  "SKILL_LEARNED", "SKILL_TRAINED", "SKILL_USED", "RESOURCE_CONSUMED", "CHARACTER_ACTION_COMPLETED",
   "LOOT_DROPPED", "LOOT_CLAIMED", "LOOT_DISCARDED",
   "COMBAT_STARTED", "COMBAT_ENDED", "COMBAT_SESSION_UPDATED", "COMBAT_ACTION_TAKEN",
   "CHARACTER_INCAPACITATED", "CHARACTER_RECOVERED",
@@ -278,6 +279,7 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!state.world.locations.some((l) => l.id === locationId)) {
         return fail(`新角色「${name}」的地点不存在：${locationId || "(空)"}`);
       }
+      if (privateSceneBlocksEntry(state, locationId, newId)) return fail("私人场景暂不允许其他人进入");
       const level = Number(p.level);
       const levelCap = state.world.ruleset.formulas.levelCap;
       if (p.level !== undefined && (!Number.isFinite(level) || level < 1 || level > levelCap)) {
@@ -336,6 +338,8 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!state.party.includes(target.id)) {
         return fail(`${target.name} 不在队伍中：只有队友才能被召唤到身边`);
       }
+      const player = [...state.characters.values()].find((character) => character.kind === "player");
+      if (player && privateSceneBlocksEntry(state, player.locationId, target.id)) return fail("私人场景暂不允许其他人进入");
       const minutes = Number(p.minutes);
       if (p.minutes !== undefined && (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_SUMMON_MINUTES)) {
         return fail(`集结时间必须是 1-${MAX_SUMMON_MINUTES} 分钟：${String(p.minutes)}`);
@@ -527,9 +531,16 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
     case "PLAYER_MOVED": {
       const actor = event.actorId ? state.characters.get(event.actorId) : undefined;
       if (!actor) return fail("移动提议缺少有效的行动角色");
+      const privateScene = state.world.locations.find((location) => location.id === actor.locationId)?.privateScene;
+      if (privateScene && !Array.isArray(p.followPartyIds)) return fail("离开私人场景须明确同行队友，不能自动带走远处队友");
+      if (Array.isArray(p.followPartyIds) && p.followPartyIds.some((id) => {
+        const member = state.characters.get(String(id));
+        return !member || !member.alive || !state.party.includes(member.id) || member.locationId !== actor.locationId;
+      })) return fail("同行队友必须存活且在同一地点");
       const to = String(p.toLocationId ?? "");
       const target = state.world.locations.find((l) => l.id === to);
       if (!target) return fail(`地点不存在：${to}`);
+      if (privateSceneBlocksEntry(state, to, actor.id)) return fail("私人场景暂不允许进入");
       // 连通性 + 进入条件（与 action-validator 的 move 校验同语义）
       const links = state.world.connections.filter(
         (c) =>
@@ -558,6 +569,7 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (from === to) return fail("NPC 目的地与当前位置相同");
       const destination = state.world.locations.find((location) => location.id === to);
       if (!destination) return fail(`NPC 目的地不存在：${to}`);
+      if (privateSceneBlocksEntry(state, to, npc.id)) return fail("私人场景暂不允许其他人进入");
       const links = state.world.connections.filter(
         (connection) => (connection.fromId === from && connection.toId === to) ||
           (connection.bidirectional && connection.fromId === to && connection.toId === from),

@@ -1,6 +1,6 @@
 import { computed, shallowRef, type Component } from 'vue';
 import type { Router } from 'vue-router';
-import { Compass, FolderDown, HardDrive, Puzzle, Settings, Sparkles, UserRound, Backpack, ScrollText, Map, Users, BookOpen, Brain } from '@lucide/vue';
+import { Compass, FolderDown, HardDrive, Puzzle, Settings, Sparkles, UserRound, Backpack, ScrollText, Map, Users, BookOpen, Brain, Bug } from '@lucide/vue';
 
 /** One navigation contract shared by the desktop shell, mobile drawer and tabs.
  * Route titles stay in router metadata. Feature modules may register their own
@@ -21,6 +21,7 @@ const entries = shallowRef<readonly NavigationEntry[]>([
   { id: 'plugins', routeName: 'plugins', label: '扩展', icon: Puzzle, section: 'workspace', order: 30 },
   { id: 'storage', routeName: 'storage', label: '存储', icon: HardDrive, section: 'workspace', order: 35 },
   { id: 'settings', routeName: 'settings', label: '设置', icon: Settings, section: 'workspace', order: 40 },
+  { id: 'debug', routeName: 'debug', label: '调试', icon: Bug, section: 'workspace', order: 50 },
   { id: 'game', routeName: 'game', label: '冒险', icon: Compass, section: 'adventure', order: 0 },
   { id: 'character', routeName: 'character', label: '角色', icon: UserRound, section: 'adventure', order: 10 },
   { id: 'inventory', routeName: 'inventory', label: '背包', icon: Backpack, section: 'adventure', order: 20 },

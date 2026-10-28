@@ -22,6 +22,7 @@ import {
 } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
 import type { TradeDeal } from "@/modules/ai/trade-service";
+import type { CombatMode } from "@/types/combat-session";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import { useToast } from "@/app/composables/useToast";
@@ -46,24 +47,30 @@ const streamRef = ref<HTMLElement | null>(null);
  * - 只在用户贴近底部时跟随，避免打断向上回看历史；
  * - 首次加载强制落到底部。
  */
-function scrollStreamToBottom(force = false): void {
+function scrollStreamToBottom(): void {
   const el = streamRef.value;
   if (!el) return;
-  const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-  if (force || distanceToBottom < 160) el.scrollTop = el.scrollHeight;
+  el.scrollTop = el.scrollHeight;
 }
 
 watch(
   () => [game.entries.length, game.revision] as const,
   async () => {
+    // The watcher runs before Vue patches the stream: measure the old content,
+    // since a single long update can otherwise make a bottom-pinned reader
+    // appear to have scrolled up.
+    const el = streamRef.value;
+    const follow = !!el && el.scrollHeight - el.scrollTop - el.clientHeight < 160;
     await nextTick();
-    scrollStreamToBottom();
+    if (follow && streamRef.value === el) scrollStreamToBottom();
   },
 );
 
-onMounted(async () => {
+// The game loads asynchronously, so the stream may not exist at mount time.
+watch(streamRef, async (el) => {
+  if (!el) return;
   await nextTick();
-  scrollStreamToBottom(true);
+  if (streamRef.value === el) scrollStreamToBottom();
 });
 
 /** 台词说话人名字：找不到角色时显示「某人」，不要把内部 id 直接亮给玩家 */
@@ -109,6 +116,7 @@ const actionTab = ref<"act" | "people" | "items" | "extensions">("act");
 const talkNpcId = ref("");
 const playerMessage = ref("");
 const freeformIntent = ref("");
+const privateRoomName = ref("");
 const intentTargetId = ref("");
 const customType = ref("");
 const customParams = ref("{}");
@@ -150,9 +158,15 @@ async function run(type: string, parameters: Record<string, unknown> = {}, targe
   return result.ok;
 }
 
+async function enterPrivateScene(): Promise<void> {
+  const name = privateRoomName.value.trim();
+  if (!name || !game.npcsHere.some((npc) => npc.id === intentTargetId.value)) return;
+  if (await run("private_scene", { name }, [intentTargetId.value])) privateRoomName.value = "";
+}
+
 async function sendMessage(): Promise<void> {
   const message = playerMessage.value.trim();
-  if (!talkNpcId.value || !message) return;
+  if (!talkNpcId.value || !game.npcsHere.some((npc) => npc.id === talkNpcId.value) || !message) return;
   if (await run("talk", { message }, [talkNpcId.value])) playerMessage.value = "";
 }
 
@@ -176,6 +190,42 @@ const tradeWantCharDesc = ref("");
 const tradeDeal = ref<TradeDeal | null>(null);
 const tradeError = ref<string | null>(null);
 const tradeWarnings = ref<string[]>([]);
+const tradeNegotiating = ref(false);
+let tradeVersion = 0;
+
+function invalidateTrade(): void {
+  tradeVersion += 1;
+  tradeDeal.value = null;
+  tradeError.value = null;
+  tradeWarnings.value = [];
+}
+
+// Changing any offer invalidates both an existing deal and an in-flight result.
+watch(
+  [tradeNpcId, tradeWantId, tradeWantQty, tradeGold, tradeService, tradeWantText, tradeWantNpcId, tradeWantCharDesc],
+  invalidateTrade,
+  { flush: "sync" },
+);
+
+watch(
+  () => [worldId.value, game.timelineId, game.player?.locationId, game.npcsHere.map((npc) => npc.id).join("\u0000")] as const,
+  (current, previous) => {
+    if (talkNpcId.value && !game.npcsHere.some((npc) => npc.id === talkNpcId.value)) talkNpcId.value = "";
+    if (tradeNpcId.value && !game.npcsHere.some((npc) => npc.id === tradeNpcId.value)) tradeNpcId.value = null;
+    if (tradeWantNpcId.value && !game.npcsHere.some((npc) => npc.id === tradeWantNpcId.value)) tradeWantNpcId.value = null;
+    if (current[0] !== previous[0] || current[1] !== previous[1] || current[2] !== previous[2]) {
+      talkNpcId.value = "";
+      tradeNpcId.value = null;
+      tradeWantNpcId.value = null;
+      invalidateTrade();
+    }
+  },
+  { flush: "sync" },
+);
+
+watch(tradeNpcId, (npcId) => {
+  if (npcId && tradeWantNpcId.value === npcId) tradeWantNpcId.value = null;
+}, { flush: "sync" });
 
 const tradeTermsText = computed(() => {
   const deal = tradeDeal.value;
@@ -206,7 +256,7 @@ const tradeTriggerText = computed(() => {
 });
 
 async function negotiate(): Promise<void> {
-  if (!tradeNpcId.value || game.submitting) return;
+  if (!tradeNpcId.value || tradeNegotiating.value || game.submitting || !game.npcsHere.some((npc) => npc.id === tradeNpcId.value)) return;
   tradeError.value = null;
   tradeWarnings.value = [];
   tradeDeal.value = null;
@@ -223,32 +273,54 @@ async function negotiate(): Promise<void> {
     tradeError.value = "先说明你想要什么（物品或人）";
     return;
   }
-  const result = await game.negotiateTrade(tradeNpcId.value, want, {
-    gold: Math.max(0, tradeGold.value || 0),
-    service: tradeService.value.trim() || undefined,
-  });
-  if (!result.ok || !result.deal) {
-    tradeError.value = result.error ?? "协商失败";
-    return;
-  }
-  tradeDeal.value = result.deal;
-  tradeWarnings.value = result.dropped ?? [];
-  if (result.deal.decision === "refuse") {
-    tradeError.value = `对方拒绝了：${result.deal.line}${result.deal.reason ? `（${result.deal.reason}）` : ""}`;
+  const version = tradeVersion;
+  const npcId = tradeNpcId.value;
+  tradeNegotiating.value = true;
+  try {
+    const result = await game.negotiateTrade(npcId, want, {
+      gold: Math.max(0, tradeGold.value || 0),
+      service: tradeService.value.trim() || undefined,
+    });
+    if (version !== tradeVersion || !game.npcsHere.some((npc) => npc.id === npcId)) return;
+    if (!result.ok || !result.deal) {
+      tradeError.value = result.error ?? "协商失败";
+      return;
+    }
+    tradeDeal.value = result.deal;
+    tradeWarnings.value = result.dropped ?? [];
+    if (result.deal.decision === "refuse") {
+      tradeError.value = `对方拒绝了：${result.deal.line}${result.deal.reason ? `（${result.deal.reason}）` : ""}`;
+    }
+  } catch (error) {
+    if (version === tradeVersion) tradeError.value = (error as Error).message || "协商失败";
+  } finally {
+    tradeNegotiating.value = false;
   }
 }
 
 async function acceptTrade(): Promise<void> {
-  if (!tradeNpcId.value || !tradeDeal.value) return;
+  if (!tradeNpcId.value || !tradeDeal.value || !game.npcsHere.some((npc) => npc.id === tradeNpcId.value)) return;
   const result = await game.acceptTradeDeal(tradeNpcId.value, tradeDeal.value);
   if (!result.ok) tradeError.value = result.error ?? "成交失败";
   else tradeDeal.value = null;
 }
 
-/** 开战（敌人为同地点的 NPC；同地点队友自动参战） */
+const battleMode = ref<CombatMode | "world">("world");
+const battleIncludeAllies = ref(true);
+const battleTargets = ref<string[]>([]);
+const availableOpponents = computed(() => game.npcsHere.filter((npc) => npc.hp > 0 && npc.actionState !== "incapacitated" && npc.actionState !== "dead" && (battleMode.value === "sparring" || !game.partyMembers.some((member) => member.id === npc.id))));
+watch(availableOpponents, (opponents) => {
+  const available = new Set(opponents.map((npc) => npc.id));
+  battleTargets.value = battleTargets.value.filter((id) => available.has(id));
+});
+
+/** 开战：明确选择交锋性质、对手及是否带同队友。 */
 async function startFight(enemyIds: string | string[]): Promise<void> {
   if (game.submitting) return;
-  const result = await game.startCombat(Array.isArray(enemyIds) ? enemyIds : [enemyIds]);
+  const result = await game.startCombat(Array.isArray(enemyIds) ? enemyIds : [enemyIds], {
+    mode: battleMode.value === "world" ? undefined : battleMode.value,
+    includeAllies: battleIncludeAllies.value,
+  });
   if (!result.ok) showError(result.error ?? "无法开战");
   else await router.push({ name: "combat", params: { worldId: worldId.value } });
 }
@@ -556,7 +628,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             </div>
             <label class="field-label" for="player-message">你想怎么说</label>
             <textarea id="player-message" v-model="playerMessage" class="textarea" rows="3" maxlength="500" placeholder="用自己的话表达。NPC 会根据关系、性格和谈话内容回应。" @keydown.ctrl.enter.prevent="sendMessage" />
-            <div class="chips"><button class="btn btn-primary btn-sm" :disabled="!talkNpcId || !playerMessage.trim() || game.submitting" @click="sendMessage">发送</button><span class="hint">Ctrl + Enter 发送</span></div>
+            <div class="chips"><button class="btn btn-primary btn-sm" :disabled="!talkNpc || !playerMessage.trim() || game.submitting" @click="sendMessage">发送</button><span class="hint">Ctrl + Enter 发送</span></div>
           </template>
           <p v-else class="hint">此地暂时无人。你可以探索其他地点，也可以用自由行动描述想做的事。</p>
         </section>
@@ -590,8 +662,8 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
               <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" />
               <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" />
               <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" />
-              <button class="btn btn-sm" :disabled="!tradeNpcId || game.submitting" @click="negotiate">
-                <Sparkles :size="13" /> 协商
+              <button class="btn btn-sm" :disabled="!tradeNpcId || game.submitting || tradeNegotiating" @click="negotiate">
+                <Sparkles :size="13" /> {{ tradeNegotiating ? "协商中…" : "协商" }}
               </button>
             </div>
             <div class="chips">
@@ -614,15 +686,28 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         <!-- 战斗：回合制（按速度轮流行动，玩家行动后队友与敌人自动结算） -->
         <section v-if="actionTab === 'act'" class="action-group combat-panel">
           <h3><Crosshair :size="14" /> 战斗</h3>
+          <label for="battle-mode">交锋性质</label>
+          <select id="battle-mode" v-model="battleMode" class="select">
+            <option value="world">遵循世界规则</option>
+            <option value="lethal">生死战</option>
+            <option value="sparring">点到为止的比试</option>
+          </select>
+          <label><input v-model="battleIncludeAllies" type="checkbox" /> 同地点队友参战</label>
+          <p class="hint">比试可以选择队友作为对手，被击倒者不会致死，结束后恢复行动，不产生战利品；生死战可能导致角色死亡。</p>
           <div class="chips">
             <button
-              v-for="npc in game.npcsHere.filter((c) => !game.partyMembers.some((m) => m.id === c.id))"
+              v-for="npc in availableOpponents"
               :key="npc.id"
               class="btn btn-sm"
               :disabled="game.submitting"
               @click="startFight(npc.id)"
             >与 {{ npc.name }} 开战</button>
-            <span v-if="game.npcsHere.filter((c) => !game.partyMembers.some((m) => m.id === c.id)).length === 0" class="hint">此地没有可交战的对手</span>
+            <span v-if="availableOpponents.length === 0" class="hint">此地没有可交战的对手</span>
+          </div>
+          <div v-if="availableOpponents.length > 1">
+            <p class="hint">多人交锋：勾选对手后开始。</p>
+            <label v-for="npc in availableOpponents" :key="npc.id"><input v-model="battleTargets" type="checkbox" :value="npc.id" /> {{ npc.name }} </label>
+            <button class="btn btn-sm" :disabled="game.submitting || battleTargets.length === 0" @click="startFight(battleTargets)">与所选对手交锋</button>
           </div>
           <p class="hint">进入独立战斗页面后才能下达战术指令；探索行动会在战斗结束后恢复。</p>
         </section>
@@ -676,6 +761,12 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </select>
           <textarea v-model="freeformIntent" class="textarea" rows="3" maxlength="1000" placeholder="例如：我先不接委托，去酒馆找人打听昨晚的船。" @keydown.ctrl.enter.prevent="submitIntent" />
           <button class="btn btn-primary btn-sm" :disabled="!freeformIntent.trim() || game.submitting" @click="submitIntent">尝试行动</button>
+          <div class="private-scene-controls">
+            <label for="private-room-name" class="field-label">一起去附近的场所</label>
+            <p class="hint">选择上方在场人物并确认同行；其他人在原处等候。离开后场所恢复开放。</p>
+            <input id="private-room-name" v-model="privateRoomName" class="input" maxlength="30" placeholder="例如：隔壁房间" />
+            <button class="btn btn-sm" :disabled="!privateRoomName.trim() || !game.npcsHere.some(npc => npc.id === intentTargetId) || game.submitting" @click="enterPrivateScene">确认单独前往</button>
+          </div>
         </section>
 
         <section v-if="actionTab === 'extensions'" class="action-group">

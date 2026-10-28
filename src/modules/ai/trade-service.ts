@@ -16,7 +16,7 @@ import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
 
-export const TRADE_PROMPT_VERSION = "trade-v2";
+export const TRADE_PROMPT_VERSION = "trade-v3";
 
 export interface TradeItemTerm {
   itemId: string;
@@ -125,7 +125,7 @@ export function buildTradePrompt(
   return {
     system:
       "你是文字冒险游戏里的 NPC 扮演者。你要以这个角色的立场谈一笔交易，只输出 JSON。" +
-      "价格与取舍必须符合世界设定的稀缺程度与该角色的性格；不得无条件赠送，也不得凭空拒绝合理交易。",
+      "价格与取舍必须符合世界设定的稀缺程度与该角色的性格；合理交易优先接受或提出具体可行的还价，不要无故刁难。角色可以因关系、善意或物品价值低而自愿赠送；有真实利益冲突、无权交易或其他具体理由时仍可拒绝。所有条款仍需玩家确认与规则校验。",
     user: [
       "【世界】",
       `时代：${state.world.era || "未设定"}；科技：${state.world.lore.techLevel || "未设定"}`,

@@ -91,6 +91,7 @@ export function builtInActionToolsSection(): string {
     "游戏状态只能通过结构化事件或已登记行动交给本地规则引擎修改；自然语言叙述不是状态写入接口。",
     "需要玩家作决定的后续行动，放入 suggestedChoices；它们只会显示为可选按钮，只有玩家点击后才执行。",
     "可建议的行动：move(toLocationId)、recruit_companion(characterId)、trade(give/receive gold or items)、start_combat(targetIds)、dismiss_companion(characterId)、summon_companion(characterId)。",
+    "玩家提出去附近房间单独交谈，且在场 NPC 已明确同意时，可建议 private_scene：actorId 为玩家 ID，targetIds 为同意同行的在场 NPC ID，parameters 为 {name:房间名}（1–30 字）。只有玩家点击后才实际移动和隔离其他人，之前不得叙述为已进入房间。",
     "NPC 到场使用 NPC_ADDED；NPC 离场/换地点使用 NPC_MOVED；NPC 接受明确的同行邀请时可提议 COMPANION_RECRUITED。所有事件先经本地 Schema、权限与世界状态校验。",
     "start_combat 是玩家确认的行动选项，不是 AI 可直接写入的战斗事件；交易也必须经玩家确认和原子规则结算。",
   ].join("\n");
@@ -193,6 +194,7 @@ export function buildStateSceneText(state: GameState): string {
     if (relations) lines.push(`关系：${relations}`);
   }
   lines.push(`【地点】${location?.name ?? "未知"}——${location?.description ?? ""}`);
+  if (location?.privateScene) lines.push("【私人场景】玩家在此期间仅已在场者可参与，其他人不能擅自进入或插话；玩家离开后场所恢复开放。");
   lines.push(
     `【已知地点】${promptLocationList(state)
       .map((l) => `${l.name}(${l.id})${l.id === player?.locationId ? "·当前" : ""}`)
@@ -275,10 +277,10 @@ export const DIALOGUE_DISCIPLINE = [
   "【台词规则】",
   "1. 只能让本轮资料或【声音卡】中的在场角色开口；不能让玩家说话，不能新增角色。",
   "2. 每人最多一条，总数不超过上限；可以只有一个人开口，也可以没人开口（返回空数组）。",
-  "3. 每句都要有目的：试探、拒绝、交换、催促、隐瞒、转移话题、讨价还价。不要为了填满场面而说话。",
-  "4. 先回答玩家实际问的话；能直说就直说，需要隐瞒才回避。情绪可以直说，不要求每句都有潜台词或反问。",
+  "3. 每句都要有目的：回答、帮助、商量、试探、交换或表达真实顾虑。不要为了填满场面而说话，也不要为了制造冲突而反复拒绝。",
+  "4. 先回答玩家实际问的话；对符合世界、关系和角色意愿的合理请求，优先友好合作或提出可行替代，普通求助不需要额外考验或无故刁难。确有风险、利益冲突或角色不愿意时可以拒绝并说明具体原因。不得把同意说成事情已经办成。",
   "5. 像这个人当面说话：用自然口语和具体词，允许省略主语、停顿、改口、半句话、简单答应或拒绝；按需要说一两句，把答复说清楚，不必故意压成短句。",
-  "6. 回应玩家意图和本轮事实；玩家问及背景时，可以按角色的已知信息解释。传闻和猜测要讲明，不把作者剧本或模型推测当成已知真相。",
+  "6. 根据世界的时代、地理、社会结构、科技、法则与眼前场景塑造说话方式和具体回应；角色只说自己有理由知道的事。传闻和猜测要讲明，不把作者剧本或模型推测当成已知真相。",
   "7. 不写动作、神态与心理，不写「他说：」「她低声道：」，不要引号，不要括号。",
   "8. 依据身份、性格、对玩家的态度和最近交谈调整措辞：熟人可以随意，陌生人可以拘谨；冷淡、热情、紧张或正式都要有各自说法，不必人人热情。",
   "9. 按世界的语言、时代与场合选择口语；正式人物可以严谨克制。方言、粗口、现代网络词或夸张口头禅只在设定和角色确实合适时少量使用。",

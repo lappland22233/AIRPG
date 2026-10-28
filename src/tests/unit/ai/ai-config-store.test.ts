@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { setActivePinia, createPinia } from "pinia";
 import { useAiConfigStore } from "@/app/stores/ai-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -9,6 +9,8 @@ describe("ai-config store", () => {
     setActivePinia(createPinia());
     await resetDatabase();
   });
+
+  afterEach(() => { vi.unstubAllGlobals(); });
 
   it("保存配置后密钥以内存策略生效并可掩码显示", async () => {
     const store = useAiConfigStore();
@@ -101,5 +103,68 @@ describe("ai-config store", () => {
     const result = await store.testConnection(draft);
     expect(result.ok).toBe(false);
     expect(result.message).toContain("API Key");
+  });
+
+  it("校验供应商、模型、URL、超时及数值，错误配置不写入", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    for (const [override, message] of [
+      [{ providerName: "missing" }, /适配器未注册/],
+      [{ modelName: " " }, /模型名称/],
+      [{ apiBaseUrl: "javascript:alert(1)" }, /API Base URL/],
+      [{ apiBaseUrl: "https://user:pass@example.test/v1" }, /API Base URL/],
+      [{ apiBaseUrl: "https://example.test/v1?key=secret" }, /API Base URL/],
+      [{ requestTimeoutMs: 0 }, /请求超时/],
+      [{ requestTimeoutMs: 2147483648 }, /请求超时/],
+      [{ temperature: 3 }, /Temperature/],
+      [{ topP: NaN }, /Top P/],
+      [{ modelProfile: { ...draft.modelProfile, contextWindow: -1 } }, /上下文窗口/],
+    ] as const) {
+      await expect(store.saveConfig({ ...draft, ...override })).rejects.toThrow(message);
+    }
+    expect(store.configs).toHaveLength(0);
+  });
+
+  it("保存时更新修改时间并规范化地址和模型", async () => {
+    const store = useAiConfigStore();
+    const draft = { ...store.createDraft(), updatedAt: 1, apiBaseUrl: "https://example.test/v1/", modelName: " model " };
+    await store.saveConfig(draft);
+    expect(store.getConfig(draft.id)).toMatchObject({ apiBaseUrl: "https://example.test/v1", modelName: "model" });
+    expect(store.getConfig(draft.id)!.updatedAt).toBeGreaterThan(1);
+  });
+
+  it("连接测试携带自定义头与额外参数，并说明测试范围", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    draft.customHeaders = { "X-Test": "header" };
+    draft.extraParams = { custom_option: "enabled" };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: "pong" } }] }), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await store.testConnection(draft, "sk-test");
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain("基础非流式聊天");
+    expect(result.message).toContain("未测试流式");
+    const [, init] = fetchMock.mock.calls[0];
+    expect(init.headers).toMatchObject({ "X-Test": "header", Authorization: "Bearer sk-test" });
+    expect(JSON.parse(init.body)).toMatchObject({ custom_option: "enabled", stream: false });
+  });
+
+  it("未注册的适配器不会静默回退到兼容接口", async () => {
+    const { createAdapter } = await import("@/modules/ai/providers/adapter-registry");
+    const draft = { ...useAiConfigStore().createDraft(), providerName: "missing" };
+    expect(() => createAdapter(draft)).toThrow(/未注册/);
+    expect((await useAiConfigStore().testConnection(draft, "key")).message).toContain("未注册");
+  });
+
+  it("删除当前配置会清除持久化选择", async () => {
+    const { activeGlobalConfigId, setActiveGlobalConfigId } = await import("@/modules/ai/ai-config-resolver");
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    await store.saveConfig(draft);
+    setActiveGlobalConfigId(draft.id);
+    await store.deleteConfig(draft.id);
+    expect(activeGlobalConfigId()).toBeNull();
   });
 });

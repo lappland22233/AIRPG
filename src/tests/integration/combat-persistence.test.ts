@@ -10,7 +10,7 @@ import { resetDatabase, startTemplateWorld, testWorld } from "@/tests/helpers/en
 
 const enemyId = "combat-persistence-enemy";
 const questId = "combat-kill-quest";
-async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; killQuest?: boolean; allowExit?: boolean; statusPotion?: number; vitalitySkill?: boolean; vitalitySelfDamage?: boolean; allySkill?: boolean } = {}) {
+async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: number; enemyHp?: number; enemyAgility?: number; killQuest?: boolean; allowExit?: boolean; statusPotion?: number; vitalitySkill?: boolean; vitalitySelfDamage?: boolean; allySkill?: boolean } = {}) {
   const world = testWorld();
   world.npcs = [];
   world.quests = options.killQuest ? [{
@@ -49,7 +49,7 @@ async function setup(options: { ap?: number; deathEnabled?: boolean; maxHp?: num
   const runtime = await startTemplateWorld(world);
   const playerId = runtime.getPlayer()!.id;
   const enemy = createNpcCharacter(world, runtime.timelineId, {
-    id: enemyId, name: "耐久对手", locationId: runtime.getPlayer()!.locationId, attributeBonus: { agility: -100 },
+    id: enemyId, name: "耐久对手", locationId: runtime.getPlayer()!.locationId, attributeBonus: { agility: options.enemyAgility ?? -100 },
   });
   if (options.enemyHp !== undefined) enemy.hp = options.enemyHp;
   await runtime.spawnCharacter(enemy);
@@ -64,6 +64,40 @@ function combatEffects(events: Array<{ type: string; payload: Record<string, unk
 describe("战斗真实提交、恢复与事务", () => {
   beforeEach(async () => { await resetDatabase(); vi.spyOn(Date, "now").mockReturnValue(1); });
   afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { mode: "sparring" as const, worldDeath: true, dies: false },
+    { mode: "lethal" as const, worldDeath: false, dies: true },
+  ])("逐场模式 $mode 覆盖世界规则，结果和任务在刷新后保留", async ({ mode, worldDeath, dies }) => {
+    const { runtime, playerId } = await setup({ deathEnabled: worldDeath, killQuest: true, enemyHp: 1 });
+    await runtime.submit({ type: "accept_quest", actorId: playerId, parameters: { questId } });
+    await runtime.startCombat([enemyId], { mode, includeAllies: false });
+    const reloaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(reloaded.getCombat()?.mode).toBe(mode);
+    for (let i = 0; i < 3 && reloaded.getCombat()?.status === "active"; i++) {
+      await reloaded.combatAct({ actorId: playerId, kind: "attack", targetId: enemyId });
+    }
+    const events = await eventsRepository.byTimeline(reloaded.timelineId);
+    expect(events.some(event => event.type === "CHARACTER_DIED" && event.payload.characterId === enemyId)).toBe(dies);
+    expect(events.some(event => event.type === "CHARACTER_INCAPACITATED" && event.payload.characterId === enemyId)).toBe(!dies);
+    if (!dies) expect(events.some(event => ["LOOT_DROPPED", "ITEM_ACQUIRED", "GOLD_CHANGED"].includes(event.type))).toBe(false);
+    expect(reloaded.getState().quests.get(questId)!.objectives[0].current).toBe(dies ? 1 : 0);
+    const replay = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(replay.getCombat()?.mode).toBe(mode);
+    expect(replay.getState().characters.get(enemyId)?.alive).toBe(!dies);
+  });
+
+  it("高速对手开场击倒玩家仍遵从比试模式并在刷新后恢复", async () => {
+    const { runtime } = await setup({ deathEnabled: true, maxHp: 1, enemyAgility: 100 });
+    const result = await runtime.startCombat([enemyId], { mode: "sparring" });
+    expect(result.events.some(event => event.type === "CHARACTER_DIED")).toBe(false);
+    expect(result.events.some(event => event.type === "CHARACTER_INCAPACITATED")).toBe(true);
+    expect(runtime.getCombat()).toMatchObject({ mode: "sparring", status: "lost" });
+    expect(runtime.getPlayer()).toMatchObject({ alive: true, hp: 1 });
+    const loaded = (await GameRuntime.load(runtime.worldId, runtime.timelineId))!;
+    expect(loaded.getCombat()).toMatchObject({ mode: "sparring", status: "lost" });
+    expect(loaded.getPlayer()).toMatchObject({ alive: true, hp: 1 });
+  });
 
   it.each([1, 2])("消耗品状态持续 %s 次后续本人行动：探索和战斗均可刷新恢复", async duration => {
     for (const inCombat of [false, true]) {

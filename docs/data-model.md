@@ -209,7 +209,7 @@ interface CombatRules {
   actionPointsPerTurn: number;
   allowRetreat: boolean;
   allowSurrender: boolean;
-  deathEnabled: boolean;          // 关闭则死亡改为击倒
+  deathEnabled: boolean;          // 默认致死规则，可由本场战斗模式覆盖
   lootRules: "auto" | "manual" | "prompt";
 }
 interface TimeRules {
@@ -253,12 +253,13 @@ interface RetrievalWeights {
 interface SkillDefinition {
   id: EntityId; name: string; description: string;
   type: "active" | "passive";
-  target?: "self" | "ally" | "enemy";
+  target?: "self" | "ally" | "enemy" | "any";
+  trainable?: boolean;            // 作者允许免费逐级训练，旧技能默认关闭
   maxLevel: number;
   cost?: { resource: "mp" | "stamina"; amount: number | string };
   cooldownTurns?: number;
   damageMultiplier?: string;      // 参与伤害公式
-  effects?: RuleEffect[];         // 伤害、治疗、资源、状态及临时属性效果
+  effects?: (RuleEffect & { recipient?: "target" | "self" })[]; // 每项可作用于目标或施法者
   requirements?: RuleCondition[];
 }
 interface ClassDefinition { id: EntityId; name: string; description: string; primaryAttributes: EntityId[]; growthCurve: Record<string, number> }
@@ -270,6 +271,7 @@ interface LocationDefinition {
   dangerLevel: number;            // 0-10
   discoveredByDefault: boolean;
   enterConditions?: RuleCondition[];
+  privateScene?: { originId: EntityId; participantIds: EntityId[] }; // 动态场景，玩家离开后清除
 }
 interface LocationConnection { id: EntityId; fromId: EntityId; toId: EntityId; travelMinutes: number; conditions?: RuleCondition[]; bidirectional: boolean }
 interface FactionDefinition { id: EntityId; name: string; description: string; defaultRelation: number; relationsToOtherFactions: Record<EntityId, number> }

@@ -20,11 +20,12 @@ import { buildTimeAdvanceEvents } from "./time-engine";
 import { resolveAttack, type CombatRollRecord } from "./combat-engine";
 import type { CombatState } from "./combat-engine";
 import { canTransition } from "./quest-transitions";
-import { questDefinitionOf } from "./quest-engine";
+import { evaluateCondition, questDefinitionOf } from "./quest-engine";
 import { SeedableRandom } from "./random-source";
 import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "@/modules/relations/favorability";
 import { freeformAttemptAction, requirePresentNpcTargets } from "./freeform-action";
-import { buildInitialSkillLearningEvents, buildSkillEvents } from "./skill-engine";
+import { privateSceneBlocksEntry } from "./private-scene";
+import { buildInitialSkillLearningEvents, buildSkillEvents, buildSkillTrainingEvents } from "./skill-engine";
 
 /** 招募队友带来的信任提升（与对话同源：关系只能由事件推进；上限共用 DIALOGUE_TRUST_CEILING） */
 const RECRUIT_TRUST_GAIN = 2;
@@ -88,10 +89,37 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
       },
     },
     {
+      type: "train_skill", label: "训练技能", description: "学习或提升世界作者开放自由训练的技能，消耗一次行动",
+      parameterSchema: { type: "object", properties: { skillId: { type: "string", minLength: 1 } }, required: ["skillId"], additionalProperties: false },
+      execute(input, baseCtx): ProposedEvent[] {
+        return buildSkillTrainingEvents(stateOf(baseCtx), input.actorId, requireParam(input.parameters, "skillId"));
+      },
+    },
+    {
       type: "learn_initial_skills", label: "领取初始技能", description: "旧角色领取作者显式配置的初始技能，不推进回合",
       parameterSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
       execute(input, baseCtx): ProposedEvent[] {
         return buildInitialSkillLearningEvents(stateOf(baseCtx), input.actorId);
+      },
+    },
+    {
+      type: "private_scene", label: "一起去附近的私人场所", description: "与一位在场人物进入附近场所，其他人留在原处",
+      parameterSchema: { type: "object", properties: { name: { type: "string", minLength: 1, maxLength: 30 } }, required: ["name"], additionalProperties: false },
+      execute(input, baseCtx): ProposedEvent[] {
+        const state = stateOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor || actor.kind !== "player") throw new Error("只有玩家能发起私人同行");
+        if (input.targetIds.length !== 1) throw new Error("请指定一位在场同行人物");
+        requirePresentNpcTargets(input, state);
+        const name = requireParam(input.parameters, "name").trim();
+        if (!name || name.length > 30) throw new Error("场所名称需为 1–30 字");
+        const newLocationId = `room-${uuid()}`;
+        return [
+          { type: "PRIVATE_SCENE_ENTERED", actorId: actor.id, targetIds: [input.targetIds[0]], payload: {
+            newLocationId, fromLocationId: actor.locationId, participantId: input.targetIds[0], name,
+          }, reason: "玩家确认与人物单独前往附近场所", importance: "B" },
+          ...buildTimeAdvanceEvents(state, 1, "前往附近场所"),
+        ];
       },
     },
     {
@@ -114,11 +142,28 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
           throw new Error(`没有通往 ${to} 的路线（需先建立连接）`);
         }
         const minutes = movementMinutes(state, actor.locationId, to);
+        const privateScene = state.world.locations.find((location) => location.id === actor.locationId)?.privateScene;
+        // 离开私人场景时，只带同处一室的队友；原地等候的队友不会被传送。
+        const followPartyIds = privateScene ? state.party.filter((id) => {
+          const member = state.characters.get(id);
+          return member?.alive && member.locationId === actor.locationId;
+        }) : undefined;
+        const destination = state.world.locations.find((location) => location.id === to);
+        const invited = privateScene && to === privateScene.originId ? privateScene.participantIds
+          .map((id) => state.characters.get(id))
+          .filter((npc) => npc?.kind === "npc" && npc.alive && npc.locationId === actor.locationId && !state.party.includes(npc.id)
+            && (destination?.enterConditions ?? []).every((condition) => evaluateCondition(condition, state, npc.id))) : [];
+        const invitedMoves: ProposedEvent[] = invited.map((npc) => ({
+          type: "NPC_MOVED", actorId: input.actorId, targetIds: [npc!.id],
+          payload: { characterId: npc!.id, fromLocationId: actor.locationId, toLocationId: to, reason: "一同返回" },
+          reason: "一同返回", importance: "B",
+        }));
         return [
+          ...invitedMoves,
           {
             type: "PLAYER_MOVED",
             actorId: input.actorId,
-            payload: { fromLocationId: actor.locationId, toLocationId: to, travelMinutes: minutes },
+            payload: { fromLocationId: actor.locationId, toLocationId: to, travelMinutes: minutes, ...(followPartyIds ? { followPartyIds } : {}) },
             reason: "移动",
             importance: "B",
           },
@@ -505,6 +550,7 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         if (!target.alive) throw new Error(`${target.name} 已死亡，无法响应召唤`);
         if (!state.party.includes(target.id)) throw new Error(`${target.name} 不在队伍中（先招募才能召唤）`);
         if (target.locationId === actor.locationId) throw new Error(`${target.name} 已在你身边`);
+        if (privateSceneBlocksEntry(state, actor.locationId, target.id)) throw new Error("私人场景暂不允许其他人进入；离开后可召唤");
         const minutesRaw = Number(input.parameters.minutes ?? 15);
         const minutes = Number.isFinite(minutesRaw) ? Math.min(240, Math.max(1, Math.floor(minutesRaw))) : 15;
         const mode = String(input.parameters.mode ?? "");

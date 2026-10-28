@@ -165,7 +165,10 @@ export class AiService {
       let messages: ChatMessage[] = [await runtimePrefix(state, role), ...sceneMessages({ scene: compactScene(state), data, corrections, repairFeedback: repair?.roles.includes(role) ? repair.feedback : undefined })];
       // Keep action as data even if presentation text changes in the future.
       const scene = compactScene(state);
-      const visibleScene = role === "dialogue" ? { worldTime: scene.worldTime, player: scene.player && { id: scene.player.id, name: scene.player.name, locationId: scene.player.locationId }, presentCharacters: scene.presentCharacters } : scene;
+      const dialogueLocation = state.world.locations.find(location => location.id === scene.player?.locationId);
+      const visibleScene = role === "dialogue" ? { worldTime: scene.worldTime, player: scene.player && { id: scene.player.id, name: scene.player.name, locationId: scene.player.locationId },
+        location: dialogueLocation ? { id: dialogueLocation.id, name: dialogueLocation.name, description: dialogueLocation.description, type: dialogueLocation.type, privateScene: !!dialogueLocation.privateScene } : undefined,
+        presentCharacters: scene.presentCharacters } : scene;
       messages[1].content = JSON.stringify({ scene: visibleScene, action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters }, data, corrections: role === "dialogue" ? [] : corrections, repairFeedback: repair?.roles.includes(role) ? role === "dialogue" ? "此前对白与权威事实有冲突，请仅依据当前角色可见证据重新回答。" : repair.feedback : undefined });
       const characterIds = agentCharacterId ? [agentCharacterId] : [...state.characters.values()].filter(c => c.kind === "npc" && c.alive && c.locationId === findPlayer(state)?.locationId).map(c => c.id);
       const tools = createWorldTools({ state, role, characterIds, config, budget, signal: request.signal, turnId: action.turnId, reservedIds: reservations,

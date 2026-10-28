@@ -13,7 +13,7 @@ import { buildLootEvents } from "./loot-engine";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import { SeedableRandom } from "./random-source";
 import { buildCombatRecoveryEvents, buildDamageEvents, canFight } from "./combat-events";
-import type { CombatantState, CombatState } from "@/types/combat-session";
+import type { CombatMode, CombatantState, CombatState } from "@/types/combat-session";
 
 export type { CombatantState, CombatState } from "@/types/combat-session";
 
@@ -35,7 +35,7 @@ export function actionPointsPerTurn(state: GameState): number {
 }
 
 /** 开始战斗：行动顺序整场固定，随机先攻与后续攻击共用随机状态。 */
-export function startCombat(state: GameState, partyIds: string[], enemyIds: string[], seed: number): {
+export function startCombat(state: GameState, partyIds: string[], enemyIds: string[], seed: number, mode?: CombatMode): {
   combat: CombatState;
   events: ProposedEvent[];
   randomState: number;
@@ -70,6 +70,7 @@ export function startCombat(state: GameState, partyIds: string[], enemyIds: stri
     currentIndex: 0,
     round: 1,
     status: "active",
+    ...(mode ? { mode } : {}),
     commandSequence: 0,
     seed,
     startedAt: state.worldTime,
@@ -77,8 +78,8 @@ export function startCombat(state: GameState, partyIds: string[], enemyIds: stri
   const events: ProposedEvent[] = [
     {
       type: "COMBAT_STARTED",
-      payload: { combatId: combat.id, participants: participants.map((p) => p.characterId), round: 1 },
-      reason: "战斗开始",
+      payload: { combatId: combat.id, participants: participants.map((p) => p.characterId), round: 1, ...(combat.mode ? { mode: combat.mode } : {}) },
+      reason: combat.mode === "sparring" ? "点到为止的比试开始" : combat.mode === "lethal" ? "生死战开始" : "战斗开始",
       importance: "A",
     },
   ];
@@ -93,7 +94,7 @@ export function resolveAttack(
   skill: SkillDefinition | undefined,
   random: RandomSource,
   rolls: CombatRollRecord[],
-  options: { damageMultiplier?: number } = {},
+  options: { damageMultiplier?: number; hitModifier?: number; combatMode?: CombatMode } = {},
 ): ProposedEvent[] {
   const attacker = state.characters.get(attackerId);
   const defender = state.characters.get(defenderId);
@@ -113,12 +114,12 @@ export function resolveAttack(
     Math.max(20, formulaEvaluator.evaluate(ruleset.formulas.hitChance, {
       attackerAgility: attacker.finalAttributes.agility,
       defenderAgility: defender.finalAttributes.agility,
-    })),
+    }) + (options.hitModifier ?? 0)),
   );
   const hitRoll = random.next();
   rolls.push({ purpose: "hitChance", value: hitRoll, stateBefore: random.snapshot() });
   if (hitRoll * 100 > hitChance) {
-    return buildDamageEvents(state, attackerId, defenderId, 0, { damageType: "miss", reason: "未命中" });
+    return buildDamageEvents(state, attackerId, defenderId, 0, { damageType: "miss", reason: "未命中", combatMode: options.combatMode });
   }
 
   const critRoll = random.next();
@@ -132,7 +133,7 @@ export function resolveAttack(
   const multiplier = options.damageMultiplier ?? 1;
   const damage = Math.max(1, Math.floor(baseDamage * multiplier));
   return buildDamageEvents(state, attackerId, defenderId, damage, {
-    damageType: skill?.name ?? "普通攻击", crit, reason: crit ? `暴击命中（${damage}）` : `命中（${damage}）`,
+    damageType: skill?.name ?? "普通攻击", crit, reason: crit ? `暴击命中（${damage}）` : `命中（${damage}）`, combatMode: options.combatMode,
   });
 }
 
@@ -169,7 +170,7 @@ export function checkCombatEnd(state: GameState, combat: CombatState): CombatEnd
       importance: "A",
     });
     // 胜利掉落：胜者 = 我方存活成员（本引擎队伍即玩家），逐个被击败的敌方成员结算战利品
-    if (outcome === "won") {
+    if (outcome === "won" && combat.mode !== "sparring") {
       const victorId = party.find((p) => canFight(state.characters.get(p.characterId)))?.characterId;
       if (victorId) {
         for (const p of enemies) {

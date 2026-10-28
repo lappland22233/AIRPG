@@ -61,6 +61,19 @@ describe("可配置战斗顺序", () => {
 });
 
 describe("行动点与退出", () => {
+  it("精确与强力攻击改变命中和伤害，结束回合交出剩余行动点", () => {
+    state.world.ruleset.combat.actionPointsPerTurn = 2;
+    const { combat } = startCombat(state, [playerId], [enemyId], 12);
+    const attack = (kind: "precise_attack" | "power_attack") => planCombatTurn(state, combat,
+      { actorId: playerId, kind, targetId: enemyId }, new SeedableRandom(12), [], () => undefined);
+    const precise = attack("precise_attack");
+    const power = attack("power_attack");
+    expect(precise.events.find(e => e.type === "DAMAGE_APPLIED")?.payload.amount).toBe(3);
+    expect(power.events.find(e => e.type === "DAMAGE_APPLIED")?.payload.amount).toBe(6);
+    expect(power.nextCombat.participants[0].actionPoints).toBe(1);
+    const passed = planCombatTurn(state, combat, { actorId: playerId, kind: "wait" }, new SeedableRandom(12), [], () => undefined);
+    expect(passed.events.filter(e => e.type === "COMBAT_ACTION_TAKEN").map(e => e.payload.action)).toEqual(["wait", "attack", "attack"]);
+  });
   it("玩家用完AP前不触发自动行动，自动敌人耗完AP后回到玩家", () => {
     state.world.ruleset.combat.actionPointsPerTurn = 2;
     const { combat } = startCombat(state, [playerId], [enemyId], 12);

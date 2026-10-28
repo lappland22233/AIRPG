@@ -176,7 +176,7 @@ export interface AiProposalRecord {
 export interface SaveFile {
   formatVersion: number;
   exportedAt: number;
-  meta: { engineVersion: string; slotName?: string; turnCount: number };
+  meta: { engineVersion: string; slotName?: string; turnCount: number; allTimelinesIncluded?: boolean };
   world: WorldDefinition;
   timelines: TimelineMeta[];
   activeTimelineId: TimelineId;

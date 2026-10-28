@@ -15,6 +15,7 @@ const definition = (type: string, description: string, payloadSchema: JsonSchema
 
 export const SKILL_EVENT_TYPES: EventTypeDefinition[] = [
   definition("SKILL_LEARNED", "学会作者指定的技能", object({ characterId: str, skillId: str, level: { type: "integer", minimum: 1 } }, ["characterId", "skillId", "level"])),
+  definition("SKILL_TRAINED", "学习或提升作者允许自由训练的技能", object({ characterId: str, skillId: str, level: { type: "integer", minimum: 1 } }, ["characterId", "skillId", "level"])),
   definition("SKILL_USED", "施放技能并记录本人行动冷却", object({ characterId: str, skillId: str, cooldownUntilAction: count }, ["characterId", "skillId", "cooldownUntilAction"])),
   definition("RESOURCE_CONSUMED", "消耗技能魔力或体力", object({ characterId: str, resource: { type: "string", enum: ["mp", "stamina"] }, amount: count }, ["characterId", "resource", "amount"])),
   definition("CHARACTER_ACTION_COMPLETED", "推进本人行动时钟和有限状态持续时间", object({ characterId: str }, ["characterId"])),
@@ -60,7 +61,7 @@ function refreshAttributes(state: GameState, character: CharacterState, previous
 
 /** 由核心归约器在其 switch 之前调用；不产生新事件或外部副作用。 */
 export function applySkillEvent(state: GameState, event: GameEvent): boolean {
-  if (!["SKILL_LEARNED", "SKILL_USED", "RESOURCE_CONSUMED", "CHARACTER_ACTION_COMPLETED", "STATUS_EFFECT_ADDED", "STATUS_EFFECT_REMOVED"].includes(event.type)) return false;
+  if (!["SKILL_LEARNED", "SKILL_TRAINED", "SKILL_USED", "RESOURCE_CONSUMED", "CHARACTER_ACTION_COMPLETED", "STATUS_EFFECT_ADDED", "STATUS_EFFECT_REMOVED"].includes(event.type)) return false;
   const p = event.payload;
   const character = state.characters.get(String(p.characterId));
   if (!character) throw new Error(`技能事件角色不存在：${String(p.characterId)}`);
@@ -69,6 +70,13 @@ export function applySkillEvent(state: GameState, event: GameEvent): boolean {
     const level = Number(p.level);
     if (!skill || !Number.isInteger(level) || level < 1 || level > skill.maxLevel) throw new Error("学习技能定义或等级非法");
     if (!character.skills.some((entry) => entry.skillId === skill.id)) character.skills.push({ skillId: skill.id, level });
+  } else if (event.type === "SKILL_TRAINED") {
+    const definition = state.world.skills.find((entry) => entry.id === p.skillId);
+    const learned = character.skills.find((entry) => entry.skillId === p.skillId);
+    const level = Number(p.level);
+    if (!definition || !Number.isInteger(level) || level !== (learned?.level ?? 0) + 1 || level > definition.maxLevel) throw new Error("技能训练条件或等级非法");
+    if (learned) learned.level = level;
+    else character.skills.push({ skillId: definition.id, level });
   } else if (event.type === "SKILL_USED") {
     const learned = character.skills.find((entry) => entry.skillId === p.skillId);
     const until = Number(p.cooldownUntilAction);

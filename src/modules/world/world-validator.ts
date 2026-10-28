@@ -125,7 +125,8 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
   for (const skill of world.skills) {
     const path = `skills.${skill.id}`;
     if (!Number.isInteger(skill.maxLevel) || skill.maxLevel < 1) err(`${path}.maxLevel`, "技能等级上限必须为正整数");
-    if (skill.target !== undefined && !["self", "ally", "enemy"].includes(skill.target)) err(`${path}.target`, "技能目标只能为 self / ally / enemy");
+    if (skill.target !== undefined && !["self", "ally", "enemy", "any"].includes(skill.target)) err(`${path}.target`, "技能目标只能为 self / ally / enemy / any");
+    if (skill.trainable !== undefined && typeof skill.trainable !== "boolean") err(`${path}.trainable`, "自由学习开关必须为布尔值");
     if (skill.cooldownTurns !== undefined && (!Number.isInteger(skill.cooldownTurns) || skill.cooldownTurns < 0)) err(`${path}.cooldownTurns`, "冷却次数必须为非负整数");
     if (skill.cost) {
       if (!["mp", "stamina"].includes(skill.cost.resource)) err(`${path}.cost.resource`, "技能消耗资源只能为 mp / stamina");
@@ -136,6 +137,7 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
     }
     if (skill.damageMultiplier !== undefined && (typeof skill.damageMultiplier !== "string" || checkFormulaSyntax(skill.damageMultiplier))) err(`${path}.damageMultiplier`, "技能伤害倍率公式不合法");
     for (const [index, effect] of (skill.effects ?? []).entries()) {
+      if (effect.recipient !== undefined && effect.recipient !== "self" && effect.recipient !== "target") err(`${path}.effects.${index}.recipient`, "效果对象只能为施法者或目标");
       if (effect.kind === "attributeBonus" && effect.temporary) {
         if (!attrIds.has(effect.attribute)) err(`${path}.effects.${index}.attribute`, `效果属性不存在：${effect.attribute}`);
         if (effect.durationTurns !== undefined && (!Number.isInteger(effect.durationTurns) || effect.durationTurns < 1)) err(`${path}.effects.${index}.durationTurns`, "临时属性效果持续次数必须为正整数");

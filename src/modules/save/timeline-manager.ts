@@ -86,6 +86,13 @@ export async function rollbackTimeline(
   const memories = await memoriesRepository.byTimeline(timelineId);
   const staleMemories = memories.filter((m) => m.sourceEventIds.some((id) => removedEventIds.has(id)));
   if (staleMemories.length > 0) await memoriesRepository.deleteMany(staleMemories.map((m) => m.id));
+  const staleMemoryIds = new Set(staleMemories.map((m) => m.id));
+  const restoredMemories = memories.filter((memory) => !staleMemoryIds.has(memory.id) && memory.supersededBy && staleMemoryIds.has(memory.supersededBy));
+  for (const memory of restoredMemories) {
+    memory.supersededBy = undefined;
+    if (memory.status === "superseded") { memory.status = "active"; memory.validUntil = undefined; }
+  }
+  if (restoredMemories.length > 0) await memoriesRepository.putMany(restoredMemories);
 
   const summaries = await summariesRepository.byTimeline(timelineId);
   const staleSummaries = summaries.filter(
@@ -174,7 +181,11 @@ export async function createBranch(
     memoryCopies.push({ ...deepClone(m), id: newId, worldId, timelineId: newTimelineId, sourceEventIds: mapped });
   }
   for (const m of memoryCopies) {
-    if (m.supersededBy && memoryIdMap.has(m.supersededBy)) m.supersededBy = memoryIdMap.get(m.supersededBy);
+    if (m.supersededBy) {
+      const successor = memoryIdMap.get(m.supersededBy);
+      m.supersededBy = successor;
+      if (!successor && m.status === "superseded") { m.status = "active"; m.validUntil = undefined; }
+    }
   }
   if (memoryCopies.length > 0) await memoriesRepository.putMany(memoryCopies);
 

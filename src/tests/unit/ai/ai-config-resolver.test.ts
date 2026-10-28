@@ -4,7 +4,7 @@
  */
 
 import { beforeEach, describe, expect, it } from "vitest";
-import { resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig, maxOutputTokensForTask, maxOutputTokensForCombined } from "@/modules/ai/ai-config-resolver";
+import { activeGlobalConfigId, setActiveGlobalConfigId, resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig, maxOutputTokensForTask, maxOutputTokensForCombined } from "@/modules/ai/ai-config-resolver";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { setMemoryKey } from "@/modules/ai/secure-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
@@ -63,6 +63,33 @@ describe("AI 配置解析", () => {
     await aiConfigsRepository.put(config({ id: "cfg-no-key", apiKeyStorage: "local", apiKey: undefined }));
     await aiConfigsRepository.put(config({ id: "cfg-with-key", apiKeyStorage: "local", apiKey: "sk-test-12345678" }));
     expect((await resolveAiConfigForWorld("world-z"))?.id).toBe("cfg-with-key");
+  });
+
+  it("明确选择全局配置后不会因缺少密钥而静默换用其他配置", async () => {
+    await aiConfigsRepository.put(config({ id: "selected", apiKeyStorage: "memory" }));
+    await aiConfigsRepository.put(config({ id: "other", apiKeyStorage: "local", apiKey: "other-secret" }));
+    setActiveGlobalConfigId("selected");
+    expect((await resolveAiConfigForWorld("world-z"))?.id).toBe("selected");
+    await expect(requireAiConfigForWorld("world-z")).rejects.toThrow(/没有可用密钥/);
+    setActiveGlobalConfigId("other");
+    expect((await requireAiConfigForWorld("world-z")).id).toBe("other");
+    expect(activeGlobalConfigId()).toBe("other");
+  });
+
+  it("旧配置使用稳定顺序自动选择；其他世界的专属配置不能作为全局配置", async () => {
+    await aiConfigsRepository.put(config({ id: "global-old", updatedAt: 1, apiKeyStorage: "local", apiKey: "old" }));
+    await aiConfigsRepository.put(config({ id: "global-new", updatedAt: 2, apiKeyStorage: "local", apiKey: "new" }));
+    await aiConfigsRepository.put(config({ id: "scoped", worldId: "world-x", updatedAt: 3 }));
+    expect((await resolveAiConfigForWorld("world-y"))?.id).toBe("global-new");
+    expect(activeGlobalConfigId()).toBe("global-new");
+    expect((await resolveAiConfigForWorld("world-x"))?.id).toBe("scoped");
+    await aiConfigsRepository.delete("global-new");
+    expect(await resolveAiConfigForWorld("world-y")).toBeNull();
+  });
+
+  it("兼容旧版错误保存的缓存能力字符串", () => {
+    expect(normalizeAiConfig(config({ cacheConfig: { supportsCaching: "true" as never } })).cacheConfig.supportsCaching).toBe(true);
+    expect(normalizeAiConfig(config({ cacheConfig: { supportsCaching: "false" as never } })).cacheConfig.supportsCaching).toBe(false);
   });
 
   it("require 版本：缺配置或缺密钥都给出可执行提示", async () => {

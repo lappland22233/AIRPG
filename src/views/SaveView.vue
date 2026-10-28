@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
 import {
   FolderDown,
   Upload,
@@ -26,6 +27,7 @@ interface TimelineRow {
 }
 
 const store = useWorldStore();
+const router = useRouter();
 const { showError, showSuccess } = useToast();
 
 const worlds = computed(() => store.worlds);
@@ -345,6 +347,7 @@ async function confirmImport(): Promise<void> {
             </p>
           </div>
           <div class="detail-actions">
+            <button class="btn btn-primary btn-sm" :disabled="busy || !selectedHead" @click="router.push({ name: 'game', params: { worldId: selectedWorldId }, query: { timeline: selectedTimelineId } })">继续此时间线</button>
             <button class="btn btn-sm" :disabled="busy" @click="doExport"><Download :size="14" /> 导出</button>
             <button class="btn btn-sm" :disabled="busy" @click="doManualSnapshot"><Camera :size="14" /> 快照</button>
             <button class="btn btn-sm" :disabled="busy" @click="doCheckIntegrity"><ShieldCheck :size="14" /> 完整性</button>

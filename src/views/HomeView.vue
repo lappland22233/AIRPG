@@ -99,8 +99,8 @@ async function onFileSelected(event: Event): Promise<void> {
   if (!file) return;
   try {
     const text = await file.text();
-    const { warnings } = await store.importWorldJson(text);
-    showSuccess(`已导入世界${warnings.length ? `（${warnings.join("；")}）` : ""}`);
+    const { count, warnings } = await store.importWorldJson(text);
+    showSuccess(`已导入世界${count > 1 ? `（${count} 个）` : ""}${warnings.length ? `（${warnings.join("；")}）` : ""}`);
   } catch (e) {
     showError(`导入失败：${(e as Error).message}`);
   }

@@ -56,7 +56,11 @@ export function checkStateIntegrity(state: GameState, memories: MemoryRecord[] =
 
   // 任务状态机合法性
   for (const quest of quests) {
-    const def = state.world.quests.find((q) => q.id === quest.definitionId);
+    // Weekly definitions are generated per period and stored in the quest
+    // snapshot, not in the author's world quest list.
+    const def = quest.type === "weekly" && quest.weeklyDefinition?.id === quest.definitionId
+      ? quest.weeklyDefinition
+      : state.world.quests.find((q) => q.id === quest.definitionId);
     if (!def) {
       problems.push({ severity: "error", code: "quest_def_missing", detail: `任务 ${quest.id} 缺少世界定义` });
       continue;

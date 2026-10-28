@@ -8,6 +8,7 @@
 
 import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
+import { checksumOf } from "@/db/checksum";
 import { runInTransaction } from "@/db/indexed-db";
 import type { StoreName } from "@/db/schema";
 import type { GameEvent } from "@/types/events";
@@ -25,6 +26,9 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { countPlayerTurns } from "@/modules/engine/turn-count";
 import { remapEventReferences } from "./event-reference-remap";
+import { applyEvents, createEmptyState, deserializeState } from "@/modules/engine/game-state";
+import { instantiateQuests } from "@/modules/engine/quest-engine";
+import { backfillQuestDeadlines } from "@/modules/engine/quest-deadline";
 
 const STATE_STORES: StoreName[] = ["characters", "quests", "items", "locations", "gameStates"];
 
@@ -79,54 +83,90 @@ export async function rollbackTimeline(
   const removed = events.filter((e) => e.seq > targetSeq);
   const removedEventIds = new Set(removed.map((e) => e.id));
 
-  if (removed.length > 0) await eventsRepository.deleteMany(removed.map((e) => e.id));
-  const removedSnapshots = await snapshotsRepository.deleteAfterSeq(timelineId, targetSeq);
-  await narrativeHistoryRepository.deleteAfterSeq(timelineId, targetSeq);
-
-  const memories = await memoriesRepository.byTimeline(timelineId);
+  const [memories, summaries, snapshots, narrative, proposals, world, head] = await Promise.all([
+    memoriesRepository.byTimeline(timelineId), summariesRepository.byTimeline(timelineId),
+    snapshotsRepository.byTimeline(timelineId), narrativeHistoryRepository.byTimeline(timelineId),
+    aiProposalsRepository.byTimeline(timelineId), worldsRepository.get(worldId),
+    gameStatesRepository.getHead(worldId, timelineId),
+  ]);
+  if (!world) throw new Error("世界不存在，无法回档");
   const staleMemories = memories.filter((m) => m.sourceEventIds.some((id) => removedEventIds.has(id)));
-  if (staleMemories.length > 0) await memoriesRepository.deleteMany(staleMemories.map((m) => m.id));
-
-  const summaries = await summariesRepository.byTimeline(timelineId);
+  const staleMemoryIds = new Set(staleMemories.map((memory) => memory.id));
+  const restoredMemories = memories.filter((memory) => !staleMemoryIds.has(memory.id) && memory.status === "superseded" && memory.supersededBy && staleMemoryIds.has(memory.supersededBy)).map((memory) => ({
+    ...memory, status: "active" as const, supersededBy: undefined, validUntil: undefined,
+  }));
   const staleSummaries = summaries.filter(
     (s) => s.toSeq > targetSeq || s.sourceEventIds.some((id) => removedEventIds.has(id)),
   );
-  if (staleSummaries.length > 0) await summariesRepository.deleteMany(staleSummaries.map((s) => s.id));
-
-  // P1-8：待确认的 AI 提议断言的是「回档点之前那个未来」的状态，回档后必须整批清理。
-  // 否则玩家不做任何行动就能直接确认旧卡片，把它落进已回档的时间线（引用了不存在的事件）。
-  const removedProposals = await aiProposalsRepository.deleteByTimeline(timelineId);
-
   const turnCount = deriveTurnCount(kept);
   const lastSeq = kept.reduce((max, e) => Math.max(max, e.seq), 0);
-  const world = await worldsRepository.get(worldId);
-  const latestSnapshot = await snapshotsRepository.latestAtOrBefore(timelineId, targetSeq);
+  const staleSnapshots = snapshots.filter((s) => s.seq > targetSeq);
+  const staleNarrative = narrative.filter((entry) => entry.seq > targetSeq);
+  const candidates = snapshots.filter((s) => s.seq <= lastSeq).sort((a, b) => b.seq - a.seq);
 
-  const head = await gameStatesRepository.getHead(worldId, timelineId);
-  await gameStatesRepository.putHead({
-    id: GameStatesRepository.headId(worldId, timelineId),
-    worldId,
-    timelineId,
-    turnCount,
-    lastEventSeq: lastSeq,
-    worldTime: head?.worldTime ?? world?.ruleset.time.startWorldTime ?? 0,
-    rulesetVersion: world?.ruleset.version ?? head?.rulesetVersion ?? 1,
-    memoryIndexVersion: 0,
-    lastSnapshotId: latestSnapshot?.id,
-    updatedAt: Date.now(),
-  });
-
-  // 事件溯源重建并落库（含修正后的 turnCount/worldTime）
-  const runtime = await GameRuntime.load(worldId, timelineId);
-  if (runtime) await persistState(runtime);
+  // Prepare the restored state before touching persistent data. All deletes,
+  // cache updates and the state head then commit in one IndexedDB transaction.
+  let state = createEmptyState(world, timelineId);
+  let latestSnapshot: typeof candidates[number] | undefined;
+  for (const candidate of candidates) {
+    try {
+      if (await checksumOf(candidate.state) !== candidate.checksum) continue;
+      state = deserializeState(candidate.state, world, timelineId);
+      latestSnapshot = candidate;
+      break;
+    } catch {
+      // Like GameRuntime.load, skip corrupt snapshots and fall back to replay.
+    }
+  }
+  if (!latestSnapshot) instantiateQuests(state);
+  applyEvents(state, kept.filter((event) => event.seq > (latestSnapshot?.seq ?? 0)));
+  state.lastEventSeq = lastSeq;
+  state.turnCount = turnCount;
+  state = backfillQuestDeadlines(state, kept, true);
+  const stores: StoreName[] = [...STATE_STORES, "events", "snapshots", "narrativeHistory", "memories", "summaries", "aiProposals"];
+  let concurrentCommit = false;
+  try {
+    await runInTransaction(stores, "readwrite", (tx) => {
+    // If another tab has committed since the read, abort instead of truncating
+    // an unobserved future. The transaction rollback includes all queued writes.
+    const headStore = tx.objectStore("gameStates");
+    const currentHead = headStore.get(GameStatesRepository.headId(worldId, timelineId));
+    currentHead.onsuccess = () => {
+      if ((currentHead.result?.lastEventSeq ?? 0) !== (head?.lastEventSeq ?? 0)) {
+        concurrentCommit = true;
+        tx.abort();
+      }
+    };
+    for (const event of removed) tx.objectStore("events").delete(event.id);
+    for (const snapshot of staleSnapshots) tx.objectStore("snapshots").delete(snapshot.id);
+    for (const entry of staleNarrative) tx.objectStore("narrativeHistory").delete(entry.id);
+    for (const memory of staleMemories) tx.objectStore("memories").delete(memory.id);
+    for (const memory of restoredMemories) tx.objectStore("memories").put(deepClone(memory));
+    for (const summary of staleSummaries) tx.objectStore("summaries").delete(summary.id);
+    for (const proposal of proposals) tx.objectStore("aiProposals").delete(proposal.id);
+    for (const c of state.characters.values()) tx.objectStore("characters").put(deepClone(c));
+    for (const q of state.quests.values()) tx.objectStore("quests").put(deepClone(q));
+    for (const i of state.itemInstances.values()) tx.objectStore("items").put(deepClone(i));
+    for (const l of state.locationRuntime.values()) tx.objectStore("locations").put(deepClone(l));
+    headStore.put({
+      id: GameStatesRepository.headId(worldId, timelineId), worldId, timelineId,
+      turnCount, lastEventSeq: lastSeq, worldTime: state.worldTime,
+      rulesetVersion: state.rulesetVersion, memoryIndexVersion: 0,
+      lastSnapshotId: latestSnapshot?.id, updatedAt: Date.now(),
+    });
+    });
+  } catch (error) {
+    if (concurrentCommit) throw new Error("时间线已被其他标签页修改，请刷新后重新回档。");
+    throw error;
+  }
 
   return {
     timelineId,
     restoredSeq: lastSeq,
     removedEvents: removed.length,
-    removedSnapshots,
+    removedSnapshots: staleSnapshots.length,
     removedMemories: staleMemories.length,
-    removedProposals,
+    removedProposals: proposals.length,
     turnCount,
   };
 }
@@ -175,6 +215,11 @@ export async function createBranch(
   }
   for (const m of memoryCopies) {
     if (m.supersededBy && memoryIdMap.has(m.supersededBy)) m.supersededBy = memoryIdMap.get(m.supersededBy);
+    else if (m.status === "superseded" && m.supersededBy) {
+      m.status = "active";
+      m.supersededBy = undefined;
+      m.validUntil = undefined;
+    }
   }
   if (memoryCopies.length > 0) await memoriesRepository.putMany(memoryCopies);
 

@@ -3,12 +3,13 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { MapPin, Navigation } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 
 const route = useRoute();
 const game = useGameStore();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value));
+onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const dynamicIds = computed(() => new Set(game.dynamicLocationIds));
 
@@ -26,7 +27,10 @@ const locationRows = computed(() =>
   }),
 );
 
-const connections = computed(() => game.world?.connections ?? []);
+const connections = computed(() => {
+  const discovered = new Set(locationRows.value.filter((row) => row.discovered).map((row) => row.loc.id));
+  return (game.world?.connections ?? []).filter((connection) => discovered.has(connection.fromId) && discovered.has(connection.toId));
+});
 </script>
 
 <template>
@@ -36,7 +40,7 @@ const connections = computed(() => game.world?.connections ?? []);
       <p class="hint">地点仅在发现后展示连接；未发现地点仍列出但标注未探索。</p>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <section class="panel">

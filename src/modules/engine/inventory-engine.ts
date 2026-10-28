@@ -5,7 +5,7 @@
  */
 
 import { uuid } from "@/db/uuid";
-import type { ItemDefinition, ProposedEvent } from "@/types";
+import type { ItemDefinition, ProposedEvent, WorldDefinition } from "@/types";
 import type { CharacterState, ItemInstance } from "@/types/character";
 import type { GameState } from "./game-state";
 import { formulaEvaluator } from "./formula/formula-evaluator";
@@ -41,17 +41,9 @@ export function countInInventory(character: CharacterState, itemId: string): num
 
 /** 容量/堆叠校验 */
 export function canAcquire(state: GameState, characterId: string, itemId: string, quantity: number): void {
-  const c = characterOf(state, characterId);
-  const def = itemDefOf(state, itemId);
-  if (quantity <= 0) throw new EngineRuleError("数量必须为正");
-  const existing = countInInventory(c, itemId);
-  if (!def.unique && def.maxStack > 0 && existing + quantity > def.maxStack && c.inventory.every((s) => s.itemId !== itemId)) {
-    // 允许新开槽位；仅在没有可堆叠槽位时拒绝
-    const stackable = c.inventory.filter((s) => s.itemId === itemId).reduce((sum, s) => sum + (def.maxStack - s.quantity), 0);
-    if (existing + quantity > stackable + def.maxStack) {
-      throw new EngineRuleError(`背包无法容纳 ${quantity} 个${def.name}`);
-    }
-  }
+  characterOf(state, characterId);
+  itemDefOf(state, itemId);
+  if (!Number.isSafeInteger(quantity) || quantity <= 0 || quantity > 10000) throw new EngineRuleError("数量必须为 1 到 10000 的整数");
 }
 
 export function buildAcquireEvents(
@@ -104,11 +96,12 @@ export function buildUseItemEvents(
   const c = characterOf(state, characterId);
   const def = itemDefOf(state, itemId);
   if (!def.consumable) throw new EngineRuleError(`${def.name} 不是消耗品`);
+  if (!Number.isSafeInteger(quantity) || quantity < 1) throw new EngineRuleError("数量必须为正整数");
   if (countInInventory(c, itemId) < quantity) throw new EngineRuleError(`物品不足：${def.name}`);
   const events: ProposedEvent[] = [];
   for (const effect of def.useEffects ?? []) {
     if (effect.kind === "heal") {
-      const amount = resolveAmount(effect.amount, c);
+      const amount = resolveAmount(effect.amount, c) * quantity;
       events.push({
         type: "CHARACTER_HEALED",
         actorId: characterId,
@@ -117,7 +110,7 @@ export function buildUseItemEvents(
         importance: "B",
       });
     } else if (effect.kind === "restoreMp") {
-      const amount = resolveAmount(effect.amount, c);
+      const amount = resolveAmount(effect.amount, c) * quantity;
       events.push({
         type: "RESOURCE_RESTORED",
         actorId: characterId,
@@ -126,7 +119,7 @@ export function buildUseItemEvents(
         importance: "B",
       });
     } else if (effect.kind === "restoreStamina") {
-      const amount = resolveAmount(effect.amount, c);
+      const amount = resolveAmount(effect.amount, c) * quantity;
       events.push({
         type: "RESOURCE_RESTORED",
         actorId: characterId,
@@ -279,6 +272,8 @@ export function buildTradeEvents(
   options?: { useQuotedPrices?: boolean },
 ): ProposedEvent[] {
   const c = characterOf(state, characterId);
+  const other = counterparty ? state.characters.get(counterparty) : undefined;
+  if (other?.id === characterId) throw new EngineRuleError("不能与自己交易");
   const currencyId = currencyIdOf(state);
   const events: ProposedEvent[] = [];
   // counterparty 传角色 id 时展示角色名（找不到则原样展示，向后兼容直接传名字的调用方）
@@ -298,10 +293,46 @@ export function buildTradeEvents(
     throw new EngineRuleError("货币不足，交易取消（未发生任何变更）");
   }
   for (const item of terms.giveItems ?? []) {
-    if (countInInventory(c, item.itemId) < item.quantity) {
-      throw new EngineRuleError(`物品不足：${item.itemId}，交易取消（未发生任何变更）`);
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) throw new EngineRuleError("交易物品数量必须为正整数");
+    itemDefOf(state, item.itemId);
+  }
+  for (const item of terms.receiveItems ?? []) {
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1) throw new EngineRuleError("交易物品数量必须为正整数");
+    itemDefOf(state, item.itemId);
+  }
+  const totals = (items: Array<{ itemId: string; quantity: number }>) => {
+    const map = new Map<string, number>();
+    for (const item of items) map.set(item.itemId, (map.get(item.itemId) ?? 0) + item.quantity);
+    return map;
+  };
+  for (const [itemId, quantity] of totals(terms.giveItems ?? [])) {
+    if (countInInventory(c, itemId) < quantity) throw new EngineRuleError(`物品不足：${itemId}，交易取消（未发生任何变更）`);
+  }
+  if (other) {
+    if ((other.currencies[currencyId] ?? 0) < receiveGold) throw new EngineRuleError("交易对象货币不足，交易取消（未发生任何变更）");
+    for (const [itemId, quantity] of totals(terms.receiveItems ?? [])) {
+      if (countInInventory(other, itemId) < quantity) throw new EngineRuleError(`交易对象物品不足：${itemId}，交易取消（未发生任何变更）`);
     }
   }
+  const transferItems = (from: CharacterState, to: CharacterState, items: Array<{ itemId: string; quantity: number }>) => {
+    for (const [itemId, quantity] of totals(items)) {
+      const definition = itemDefOf(state, itemId);
+      let remaining = quantity;
+      for (const slot of [...from.inventory].reverse()) {
+        if (remaining === 0) break;
+        if (slot.itemId !== itemId || slot.quantity !== 1 || (!slot.instanceId && !definition.unique && definition.maxStack > 1 && slot.durability === undefined)) continue;
+        const instanceId = slot.instanceId ?? uuid();
+        const importance = definition.unique ? "S" as const : "A" as const;
+        events.push({ type: "ITEM_REMOVED", actorId: from.id, targetIds: [to.id], payload: { itemId, quantity: 1, instanceId, transferTo: to.id, reason: tradeReason }, reason: tradeReason, importance });
+        events.push({ type: "ITEM_ACQUIRED", actorId: to.id, targetIds: [from.id], payload: { itemId, quantity: 1, instanceId, transferFrom: from.id, source: tradeReason }, reason: tradeReason, importance });
+        remaining -= 1;
+      }
+      if (remaining > 0) {
+        events.push(...buildRemoveEvents(state, from.id, itemId, remaining, tradeReason));
+        events.push(...buildAcquireEvents(state, to.id, itemId, remaining, tradeReason));
+      }
+    }
+  };
 
   // ---- 产出事件（同事务提交，要么全部生效要么全部回滚）----
   if (giveGold > 0) {
@@ -313,15 +344,8 @@ export function buildTradeEvents(
       importance: "B",
     });
   }
-  for (const item of terms.giveItems ?? []) {
-    events.push({
-      type: "ITEM_REMOVED",
-      actorId: characterId,
-      payload: { itemId: item.itemId, quantity: item.quantity, reason: tradeReason },
-      reason: tradeReason,
-      importance: "A",
-    });
-  }
+  if (other) transferItems(c, other, terms.giveItems ?? []);
+  else for (const item of terms.giveItems ?? []) events.push(...buildRemoveEvents(state, characterId, item.itemId, item.quantity, tradeReason));
   if (receiveGold > 0) {
     events.push({
       type: "GOLD_CHANGED",
@@ -331,18 +355,35 @@ export function buildTradeEvents(
       importance: "B",
     });
   }
-  for (const item of terms.receiveItems ?? []) {
-    events.push(...buildAcquireEvents(state, characterId, item.itemId, item.quantity, tradeReason));
+  if (other) transferItems(other, c, terms.receiveItems ?? []);
+  else for (const item of terms.receiveItems ?? []) events.push(...buildAcquireEvents(state, characterId, item.itemId, item.quantity, tradeReason));
+  if (other) {
+    if (giveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: giveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold }, reason: tradeReason, importance: "B" });
+    if (receiveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: -receiveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold - receiveGold }, reason: tradeReason, importance: "B" });
   }
   return events;
 }
 
 /** 直接放置物品实例到角色背包（初始化/NPC 生成用） */
-export function grantInitialItems(character: CharacterState, items: Array<{ itemId: string; quantity: number }>): void {
+export function grantInitialItems(character: CharacterState, items: Array<{ itemId: string; quantity: number }>, world?: WorldDefinition): void {
   for (const item of items) {
-    const existing = character.inventory.find((s) => s.itemId === item.itemId && !s.instanceId);
-    if (existing) existing.quantity += item.quantity;
-    else character.inventory.push({ itemId: item.itemId, quantity: item.quantity });
+    if (!Number.isSafeInteger(item.quantity) || item.quantity < 1 || item.quantity > 10000) throw new EngineRuleError("初始物品数量必须为 1 到 10000 的整数");
+    const definition = world?.items.find((entry) => entry.id === item.itemId);
+    if (world && !definition) throw new EngineRuleError(`初始物品不存在：${item.itemId}`);
+    const maxStack = definition?.unique ? 1 : Math.max(1, definition?.maxStack ?? item.quantity);
+    let remaining = item.quantity;
+    for (const slot of character.inventory) {
+      if (slot.itemId !== item.itemId || slot.instanceId || slot.quantity >= maxStack) continue;
+      const amount = Math.min(remaining, maxStack - slot.quantity);
+      slot.quantity += amount;
+      remaining -= amount;
+      if (!remaining) break;
+    }
+    while (remaining > 0) {
+      const amount = Math.min(remaining, maxStack);
+      character.inventory.push({ itemId: item.itemId, quantity: amount });
+      remaining -= amount;
+    }
   }
 }
 

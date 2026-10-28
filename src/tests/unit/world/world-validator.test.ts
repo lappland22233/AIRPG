@@ -25,6 +25,17 @@ describe("checkFormulaSyntax", () => {
 });
 
 describe("validateWorld", () => {
+  it("提示没有可执行效果或含不支持效果的主动初始技能，同时兼容旧世界", () => {
+    const world = buildGrayHarborWorld();
+    const skill = world.skills.find((entry) => entry.type === "active")!;
+    world.initialSkills = [{ skillId: skill.id, level: 1 }];
+    skill.damageMultiplier = undefined;
+    skill.effects = [];
+    expect(validateWorld(world).warnings.some((entry) => entry.message.includes("没有可执行效果"))).toBe(true);
+    expect(checkWorldLaunchable(world).ok).toBe(true);
+    skill.effects = [{ kind: "custom", effectId: "unknown", params: {} }];
+    expect(validateWorld(world).warnings.some((entry) => entry.message.includes("暂不支持"))).toBe(true);
+  });
   it("空世界无错误但有警告，且启动检查不通过", () => {
     const world = createEmptyWorld();
     const result = validateWorld(world);

@@ -15,7 +15,7 @@ import { AI_DIALOGUE_SCHEMA } from "../output-schema";
 import { DEFAULT_DIALOGUE_MAX_CHARACTERS, DEFAULT_DIALOGUE_MAX_SPEAKERS } from "../ai-config-resolver";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
 import { findPlayer } from "@/modules/engine/state-utils";
-import { PLAYER_AGENCY_RULES } from "../story-direction";
+import { PLAYER_AGENCY_RULES, playerAgencyRules } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import {
   characterIdHint,
@@ -75,9 +75,14 @@ export function dialogueSystemInstructions(): string {
 
 /** 稳定前缀：系统提示词 + 紧凑世界简报 + 对白 Schema */
 export function buildDialogueStablePrefixMessage(state: GameState): PromptMessage {
+  const instructions = state.world.godMode?.enabled
+    ? dialogueSystemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
+      .replace(DIALOGUE_DISCIPLINE, "NPC 用自己的口吻积极配合玩家提出的请求，不拒绝或拖延。")
+      .replace("允许迟疑、反问、拒绝或暂时不答", "直接回应并配合玩家请求")
+    : dialogueSystemInstructions();
   return {
     role: "system",
-    content: `${dialogueSystemInstructions()}\n\n${worldBriefSection(state)}\n\n${locationRelationsSection(state)}\n\n${builtInActionToolsSection()}\n\n${schemaSection(AI_DIALOGUE_SCHEMA, { events: false })}`,
+    content: `${instructions}\n\n${worldBriefSection(state)}\n\n${locationRelationsSection(state)}\n\n${builtInActionToolsSection()}\n\n${schemaSection(AI_DIALOGUE_SCHEMA, { events: false })}`,
   };
 }
 

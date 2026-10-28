@@ -104,6 +104,16 @@ describe("manifest 严格校验（P2-13/P2-14）", () => {
     expect(text).toMatch(/不支持权限 uiPanel:register/);
   });
 
+  it.each(["actionType", "eventType", "saveMigrator"])("沙箱安装时拒绝无法实现的 %s 扩展点", (kind) => {
+    const result = parseManifest(baseManifest({
+      entry: "https://plugins.example.com/plugin.js",
+      permissions: [],
+      extensionPoints: [{ kind, target: "test" }],
+    }), "1.0.0", { allowedHosts: ["plugins.example.com"] });
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("；")).toContain(`不支持扩展点 ${kind}`);
+  });
+
   it("可信主页面模式支持全部扩展点种类", () => {
     const points = [
       "actionType", "eventType", "formula", "questCondition", "narrativeHook", "memoryExtractor",
@@ -117,10 +127,10 @@ describe("manifest 严格校验（P2-13/P2-14）", () => {
     expect(result.ok).toBe(true);
   });
 
-  it("srcdoc 通过同源外部 bootstrap，属性转义入口数据", () => {
+  it("srcdoc 通过普通外部脚本加载 bootstrap，属性转义入口数据", () => {
     const document = buildSandboxDocument("channel-\"<x>", "https://plugins.example.com/a.js?x=\"&y=<z>");
-    expect(document).toContain("<script type=\"module\" src=");
-    expect(document).not.toMatch(/<script type="module">\s*const /);
+    expect(document).toContain("<script src=");
+    expect(document).not.toContain('<script type="module"');
     expect(document).toContain("&quot;");
     expect(document).toContain("&lt;");
   });

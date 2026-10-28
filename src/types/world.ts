@@ -446,6 +446,8 @@ export interface WorldDefinition {
   lore: WorldLore;
   /** 固定事实与剧情骨架（老世界缺省时从既有任务推导）。 */
   story?: WorldStory;
+  /** 可选的玩家导演模式；缺省为普通游戏。剧情指引由玩家编辑并随世界持久化。 */
+  godMode?: { enabled: boolean; directives: string };
   ruleset: WorldRuleset;
   attributeDefinitions: AttributeDefinition[];
   skills: SkillDefinition[];

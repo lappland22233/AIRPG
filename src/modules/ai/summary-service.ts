@@ -1,6 +1,6 @@
 /** Optional retrieval-only summaries; canonical key facts and source references stay extractive. */
 
-import type { AiConfig, GameEvent, RequestDiagnostics } from "@/types";
+import type { AiConfig, GameEvent, RequestDiagnostics, TokenUsage } from "@/types";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
@@ -47,6 +47,7 @@ export async function generateAiEventSummary(options: {
   ];
   const diagnostics: RequestDiagnostics = { prompt: messages, responseText: "", localParse: "等待摘要生成" };
   const startedAt = Date.now();
+  let responseUsage: TokenUsage | undefined;
   try {
     const response = await managedChat(createAdapter(config), {
       model: modelName,
@@ -65,6 +66,7 @@ export async function generateAiEventSummary(options: {
       customHeaders: config.customHeaders,
     }, undefined, { maxRetries: 1 });
     diagnostics.responseText = response.content;
+    responseUsage = response.usage;
     const parsed = JSON.parse(extractJsonPayload(response.content)) as Record<string, unknown>;
     const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
     if (summary.length === 0 || summary.length > 1800) throw new Error("AI 摘要长度不符合 1..1800 字限制");
@@ -95,7 +97,7 @@ export async function generateAiEventSummary(options: {
       modelName,
       promptVersion: "event-summary-v1",
       channel: "summary",
-      usage: {},
+      usage: responseUsage ?? {},
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount: 0,

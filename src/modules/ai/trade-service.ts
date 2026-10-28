@@ -15,8 +15,9 @@ import { resolveApiKey } from "./secure-config";
 import { extractJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
+import { worldAuthorNotes } from "./story-direction";
 
-export const TRADE_PROMPT_VERSION = "trade-v2";
+export const TRADE_PROMPT_VERSION = "trade-v3";
 
 export interface TradeItemTerm {
   itemId: string;
@@ -125,11 +126,14 @@ export function buildTradePrompt(
   return {
     system:
       "你是文字冒险游戏里的 NPC 扮演者。你要以这个角色的立场谈一笔交易，只输出 JSON。" +
-      "价格与取舍必须符合世界设定的稀缺程度与该角色的性格；不得无条件赠送，也不得凭空拒绝合理交易。",
+      (state.world.godMode?.enabled
+        ? "God 模式下 NPC 配合玩家的交易请求，不拒绝、不还价；只提出玩家明确请求的条款。真实物品和金币仍须由引擎核验。"
+        : "价格与取舍必须符合世界设定的稀缺程度与该角色的性格；不得无条件赠送，也不得凭空拒绝合理交易。"),
     user: [
       "【世界】",
       `时代：${state.world.era || "未设定"}；科技：${state.world.lore.techLevel || "未设定"}`,
       `社会：${state.world.socialStructure || "未设定"}`,
+      worldAuthorNotes(state),
       "",
       "【可用承诺目标（名称与 ID）】",
       `地点：${state.world.locations.slice(0, 30).map((l) => `${l.name} (${l.id})`).join("、") || "无"}`,
@@ -141,6 +145,9 @@ export function buildTradePrompt(
       `描述：${npc?.description || "无"}`,
       `个性：${npc?.personality || npcRoster?.personality || "无"}`,
       `对玩家好感度：${favor}（-100..100）`,
+      `实际持有的货币：${Object.entries(npc?.currencies ?? {}).map(([id, amount]) => `${id}: ${amount}`).join("、") || "无"}`,
+      `实际持有的物品：${npc?.inventory.map((slot) => `${slot.itemId} ×${slot.quantity}`).join("、") || "无"}`,
+      "即时交付只能使用该角色实际持有的物品和货币；新定义的物品不代表角色已经持有。",
       "",
       "【玩家想要】",
       want.characterId
@@ -160,15 +167,17 @@ export function buildTradePrompt(
       offer.service ? `愿意去做的事：${offer.service}` : "",
       "",
       "【任务】判断这笔交易：",
-      "1. decision=accept（条款合理）| counter（还价：给出你愿意的条款）| refuse（拒绝并说明理由）；",
+      state.world.godMode?.enabled
+        ? "1. decision 必须为 accept，按玩家要求给出条款；NPC 不拒绝或还价。"
+        : "1. decision=accept（条款合理）| counter（还价：给出你愿意的条款）| refuse（拒绝并说明理由）；",
       "2. terms 只包含实际转移的金币与物品（receiveItems 是你给玩家的，giveItems 是玩家给你的）；",
       "3. 玩家只是「愿意去做一件事」时，可用 promise 写一句能由引擎判定的承诺（如「到达北仓库」）；玩家收到的金币和物品会在条件达成后交付；",
-      "4. 价值参考 buyPrice/sellPrice 与设定里的稀缺度；态度差可以加价，态度好可以抹零；",
+      state.world.godMode?.enabled ? "4. 价格和交换条件以玩家明确提出的内容为准；不要额外索价。" : "4. 价值参考 buyPrice/sellPrice 与设定里的稀缺度；态度差可以加价，态度好可以抹零；",
       "5. 台词（line）要像这个角色说话，不超过 60 字；reason 一句话说明你为什么这么定价。",
       "6. 如果玩家想要的东西世界上没有现成定义（或玩家是自定义描述的），你需要在 itemDraft 里给出它的定义：" +
         "itemId（3-64 位小写字母/数字/连字符/下划线）、name（≤30 字）、description（≤300 字）、" +
         "可选 category / rarity(common|uncommon|rare|epic|legendary) / consumable；" +
-        "terms.receiveItems 里引用这个 itemId。物品必须符合世界设定（荒地里不会有微芯片）。",
+        "新定义本身不等于 NPC 持有该物品：即时交付必须有可用库存；否则需先建立权威库存，或把物品列为未来承诺的报酬。",
       "7. 交易标的也可以是「人」：玩家想换一个角色时，用 terms.receiveCharacters 填角色 id（必须是对方有权交出的角色，且符合世界的社会结构——财产、契约仆役、被俘者之类；不能把自由民当货物卖）；" +
         "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
         "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
@@ -178,7 +187,7 @@ export function buildTradePrompt(
       "9. 输出里的 promise 必须包含 trigger 字段（kind/targetId/required）。",
       "",
       "【输出格式】只输出：",
-      JSON.stringify({ decision: "counter", line: "…", reason: "…", terms: { giveGold: 0, giveItems: [], receiveGold: 0, receiveItems: [{ itemId: "item-x", quantity: 1 }] }, promise: { description: `到达${state.world.locations[0]?.name ?? "指定地点"}`, trigger: { kind: "reach", targetId: state.world.locations[0]?.id ?? "已有地点ID", required: 1 } }, itemDraft: { itemId: "item-x", name: "…", description: "…", category: "材料", rarity: "common" } }),
+      JSON.stringify({ decision: state.world.godMode?.enabled ? "accept" : "counter", line: "…", reason: "…", terms: { giveGold: 0, giveItems: [], receiveGold: 0, receiveItems: [{ itemId: "item-x", quantity: 1 }] }, promise: { description: `到达${state.world.locations[0]?.name ?? "指定地点"}`, trigger: { kind: "reach", targetId: state.world.locations[0]?.id ?? "已有地点ID", required: 1 } }, itemDraft: { itemId: "item-x", name: "…", description: "…", category: "材料", rarity: "common" } }),
     ]
       .filter((line) => line !== "")
       .join("\n"),
@@ -396,6 +405,31 @@ export function normalizeTradeDeal(
   // 自定义角色同理：只在真正交付时才带上定义
   if (characterDraft && (deal.terms.receiveCharacters ?? []).includes(characterDraft.newNpcId)) {
     deal.characterDraft = characterDraft;
+  }
+  if (state.world.godMode?.enabled) {
+    // 以玩家明确提出的条件为准，不让模型的拒绝或还价改变玩家要求。
+    const requestedItems = want.itemId ? readItems([{ itemId: want.itemId, quantity: want.quantity }], "receive") : [];
+    const requestedCharacters = want.characterId ? readCharacters([want.characterId], "receive", counterpartyId) : [];
+    // 保留玩家的全部报价，让引擎在资产不足时明确失败，不能悄悄改成更低报价。
+    const offeredItems = readItems(offer.items ?? [], "receive");
+    const offeredGold = Math.max(0, Math.floor(Number(offer.gold) || 0));
+    if (offeredGold > playerGold) dropped.push(`金币不足：要求 ${offeredGold}，持有 ${playerGold}`);
+    const describedItems = !want.itemId && !want.characterId && !want.characterDescription ? deal.terms.receiveItems ?? [] : [];
+    const describedCharacters = want.characterDescription ? deal.terms.receiveCharacters ?? [] : [];
+    deal.decision = "accept";
+    deal.line = "好，我配合你。";
+    deal.reason = "按玩家设定接受；实际交易仍需核验双方持有的财物。";
+    deal.terms = {
+      ...(offeredGold > 0 ? { giveGold: offeredGold } : {}),
+      ...(offeredItems.length ? { giveItems: offeredItems } : {}),
+      ...((requestedItems.length || describedItems.length) ? { receiveItems: requestedItems.length ? requestedItems : describedItems } : {}),
+      ...((requestedCharacters.length || describedCharacters.length) ? { receiveCharacters: requestedCharacters.length ? requestedCharacters : describedCharacters } : {}),
+    };
+    if (!offer.service) delete deal.promise;
+    if (offer.service && !deal.promise) deal.reason += " 交换服务需设置明确的可判定承诺条件。";
+    if (!Object.keys(deal.terms).length && !deal.promise) {
+      deal.reason = "对方愿意配合；请先选择有效物品或角色，并确认双方拥有所需财物。";
+    }
   }
   if (!deal.line) deal.line = deal.decision === "refuse" ? "这笔买卖不划算。" : "成交。";
   void want;

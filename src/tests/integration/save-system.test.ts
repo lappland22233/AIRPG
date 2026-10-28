@@ -2,7 +2,7 @@
  * 阶段 6 验收：快照、回档、分支、完整性、导出导入。
  */
 
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
@@ -11,9 +11,14 @@ import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
+import { timelinesRepository } from "@/db/repositories/timelines-repository";
+import { gameStatesRepository } from "@/db/repositories/game-states-repository";
+import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
+import { createPluginStorage } from "@/modules/plugin/plugin-storage";
 import { checksumOf } from "@/db/checksum";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
+import { extractMemoriesFromEvent } from "@/modules/memory/memory-extractors";
 import {
   attachSnapshotPolicy,
   checkTimelineIntegrity,
@@ -56,6 +61,80 @@ async function setup(turns = 0): Promise<void> {
 describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", () => {
   beforeEach(async () => {
     await setup(0);
+  });
+
+  it.each(["main", "branch"])("导出 %s 时保留所有时间线事件和父分支", async (selected) => {
+    await setup(2);
+    const branch = await createBranch(worldId, timelineId, runtime.getState().lastEventSeq, { label: "分支" });
+    const originalMainEvents = await eventsRepository.byTimeline(timelineId);
+    const originalBranchEvents = await eventsRepository.byTimeline(branch.id);
+    const imported = await importSaveFile(await exportSaveJson(worldId, selected === "main" ? timelineId : branch.id));
+    const timelines = await timelinesRepository.byWorld(imported.worldId);
+    const copiedBranch = timelines.find((item) => item.label === "分支")!;
+    const copiedMain = timelines.find((item) => !item.parentTimelineId)!;
+    expect(copiedBranch.parentTimelineId).toBe(copiedMain.id);
+    expect(imported.timelineId).toBe(selected === "main" ? copiedMain.id : copiedBranch.id);
+    expect((await eventsRepository.byTimeline(copiedMain.id)).length).toBe(originalMainEvents.length);
+    expect((await eventsRepository.byTimeline(copiedBranch.id)).length).toBe(originalBranchEvents.length);
+    expect((await GameRuntime.load(imported.worldId, copiedBranch.id))?.getState().turnCount).toBe(2);
+  });
+
+  it("并发标签页提交同一事件序号时提示刷新并保留已提交记录", async () => {
+    const second = (await GameRuntime.load(worldId, timelineId))!;
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+    await expect(second.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } })).rejects.toThrow("请刷新页面");
+    expect((await GameRuntime.load(worldId, timelineId))?.getState().turnCount).toBe(1);
+  });
+
+  it("回档过程写入失败时事件、快照和状态头均不变", async () => {
+    await setup(2);
+    const target = (await eventsRepository.byTimeline(timelineId))[0].seq;
+    const snapshot = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    const eventsBefore = await eventsRepository.byTimeline(timelineId);
+    const headBefore = await gameStatesRepository.getHead(worldId, timelineId);
+    const originalDelete = IDBObjectStore.prototype.delete;
+    const spy = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (this: IDBObjectStore, key) {
+      if (this.name === "snapshots") throw new Error("模拟快照删除失败");
+      return originalDelete.call(this, key);
+    });
+    try {
+      await expect(rollbackTimeline(worldId, timelineId, target)).rejects.toThrow("模拟快照删除失败");
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await eventsRepository.byTimeline(timelineId)).toEqual(eventsBefore);
+    expect(await gameStatesRepository.getHead(worldId, timelineId)).toEqual(headBefore);
+    expect(await snapshotsRepository.get(snapshot.id)).toBeDefined();
+  });
+
+  it("插件数据含冒号的键可导出后导入", async () => {
+    const storage = createPluginStorage("test.plugin").forWorld(worldId);
+    await storage.set("user:123", { value: "safe" });
+    await storage.set("__proto__", { safe: true });
+    await expect(storage.set("too-large", "x".repeat(65537))).rejects.toThrow("超过大小限制");
+    const imported = await importSaveFile(await exportSaveJson(worldId, timelineId));
+    expect((await pluginDataRepository.get(pluginDataId(imported.worldId, "test.plugin", "user:123")))?.value).toEqual({ value: "safe" });
+    expect((await pluginDataRepository.get(pluginDataId(imported.worldId, "test.plugin", "__proto__")))?.value).toEqual({ safe: true });
+  });
+
+  it("回档或分支删除未来取代者后恢复旧记忆", async () => {
+    await runtime.submit({ type: "attempt", actorId: playerId, parameters: { intent: "查看大门" } });
+    const cutoff = runtime.getState().lastEventSeq;
+    await runtime.submit({ type: "attempt", actorId: playerId, parameters: { intent: "查看走廊" } });
+    const events = (await eventsRepository.byTimeline(timelineId)).filter((event) => event.type === "PLAYER_INTENT_DECLARED");
+    expect(events).toHaveLength(2);
+    const input = extractMemoriesFromEvent(events[0])[0];
+    const base = { ...input, worldId, timelineId, relatedEntityIds: input.relatedEntityIds ?? [], tags: input.tags ?? [],
+      confidence: 1, factKind: input.factKind ?? "certain" as const, createdAt: 1 };
+    await memoriesRepository.put({ ...base, id: "older", status: "superseded", supersededBy: "newer", validUntil: 999, sourceEventIds: [events[0].id] });
+    await memoriesRepository.put({ ...base, id: "newer", status: "active", sourceEventIds: [events[1].id] });
+    const branch = await createBranch(worldId, timelineId, cutoff);
+    const copied = (await memoriesRepository.byTimeline(branch.id)).find((memory) => memory.content === input.content);
+    expect(copied?.status).toBe("active");
+    expect(copied?.supersededBy).toBeUndefined();
+    await rollbackTimeline(worldId, timelineId, cutoff);
+    expect(await memoriesRepository.get("newer")).toBeUndefined();
+    expect(await memoriesRepository.get("older")).toMatchObject({ status: "active", supersededBy: undefined, validUntil: undefined });
   });
 
   it("快照策略：每 25 回合周期性快照 + 手动快照", async () => {

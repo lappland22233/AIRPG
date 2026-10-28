@@ -643,8 +643,9 @@ describe("端到端（Mock API）", () => {
       }), { status: 200, headers: { "Content-Type": "application/json" } }));
     vi.stubGlobal("fetch", fetchMock);
 
-    const result = await generateLocations({ world, config: { ...config(), taskMaxOutputTokens: { worldGen: 12000 } }, count: 2 });
+    const result = await generateLocations({ world, config: { ...config(), reasoningEffort: "low", taskReasoningEffort: { worldGen: "high" }, taskMaxOutputTokens: { worldGen: 12000 } }, count: 2 });
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).max_tokens).toBe(12000);
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body)).reasoning_effort).toBe("high");
     expect(result.locations.map((l) => l.id)).toEqual(["loc-ash-yard", "loc-flood-metro"]);
     // 两条连接：已有地点 → 灰烬堆场，灰烬堆场 → 淹没地铁口
     expect(result.connections).toHaveLength(2);
@@ -663,7 +664,7 @@ describe("端到端（Mock API）", () => {
 
   it("AI 返回非 JSON → 报可重试的错误，并落一条失败日志", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
-      choices: [{ message: { content: "抱歉，我不能这样做。" } }],
+      choices: [{ message: { content: "抱歉，我不能这样做。" } }], usage: { prompt_tokens: 100, completion_tokens: 20 },
     }), { status: 200, headers: { "Content-Type": "application/json" } })));
 
     await expect(generateLocations({ world, config: config(), count: 2 })).rejects.toThrow(/生成地点失败/);
@@ -672,5 +673,6 @@ describe("端到端（Mock API）", () => {
     expect(logs).toHaveLength(1);
     expect(logs[0].status).toBe("error");
     expect(logs[0].turnId).toBe("world-gen");
+    expect(logs[0].usage).toMatchObject({ promptTokens: 100, completionTokens: 20 });
   });
 });

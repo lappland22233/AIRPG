@@ -41,20 +41,24 @@ import { createSnapshot } from "./snapshot-manager";
 import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from "./timeline-manager";
 import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
 import { remapEventReferences, remapSnapshotState } from "./event-reference-remap";
+import { PLUGIN_DATA_LIMITS, pluginDataSize } from "@/modules/plugin/storage-limits";
 
 /** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded·redacted 丢弃） */
 async function collectPluginData(worldId: WorldId): Promise<Record<string, unknown>> {
   const instances = await pluginInstancesRepository.getAll();
   const policy = new Map(instances.map((i) => [i.id, i.manifest.saveData]));
   const records = await pluginDataRepository.byWorld(worldId);
-  const out: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }> = {};
+  const out: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }> = Object.create(null);
   for (const record of records) {
     const policyValue = policy.get(record.pluginId) ?? "included";
     if (policyValue === "excluded" || policyValue === "redacted") continue;
-    const namespace = out[record.pluginId] ??= { dataSchemaVersion: record.dataSchemaVersion ?? 1, values: {} };
+    const namespace = out[record.pluginId] ??= { dataSchemaVersion: record.dataSchemaVersion ?? 1, values: Object.create(null) };
     namespace.dataSchemaVersion = Math.max(namespace.dataSchemaVersion, record.dataSchemaVersion ?? 1);
     namespace.values[record.key] = record.value;
   }
+  // Do not silently produce an export that our importer would reject, including
+  // pre-existing data created before write limits were enforced.
+  collectPluginRecords(out, worldId);
   return out;
 }
 
@@ -63,11 +67,19 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   const world = await worldsRepository.get(worldId);
   if (!world) throw new Error(`世界不存在：${worldId}`);
   const timelines = await timelinesRepository.byWorld(worldId);
-  const events = (await eventsRepository.byTimeline(timelineId)).sort((a, b) => a.seq - b.seq);
-  const memories = await memoriesRepository.byTimeline(timelineId);
-  const summaries = await summariesRepository.byTimeline(timelineId);
-  const snapshots = await snapshotsRepository.byTimeline(timelineId);
-  const narrativeHistory = await narrativeHistoryRepository.byTimeline(timelineId);
+  if (!timelines.some((timeline) => timeline.id === timelineId)) throw new Error("时间线不存在");
+  const batches = await Promise.all(timelines.map(async (timeline) => ({
+    events: await eventsRepository.byTimeline(timeline.id),
+    memories: await memoriesRepository.byTimeline(timeline.id),
+    summaries: await summariesRepository.byTimeline(timeline.id),
+    snapshots: await snapshotsRepository.byTimeline(timeline.id),
+    narrativeHistory: await narrativeHistoryRepository.byTimeline(timeline.id),
+  })));
+  const events = batches.flatMap((batch) => batch.events);
+  const memories = batches.flatMap((batch) => batch.memories);
+  const summaries = batches.flatMap((batch) => batch.summaries);
+  const snapshots = batches.flatMap((batch) => batch.snapshots);
+  const narrativeHistory = batches.flatMap((batch) => batch.narrativeHistory);
 
   const runtime = await GameRuntime.load(worldId, timelineId);
   let gameState: SerializedGameState;
@@ -154,14 +166,6 @@ async function rollbackWritten(written: WrittenRecords): Promise<void> {
 
 /** 插件数据导入限额（P2-12）：防跨插件覆盖、巨量写入撑爆 IndexedDB */
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const PLUGIN_DATA_LIMITS = {
-  maxPlugins: 50,
-  maxKeysPerPlugin: 200,
-  maxTotalKeys: 2000,
-  maxKeyLength: 128,
-  maxValueBytes: 64 * 1024,
-  maxTotalBytes: 2 * 1024 * 1024,
-};
 
 /** 校验并展开插件的命名空间数据（键为主键拼接片段，非法即抛错，导入整体回滚） */
 function collectPluginRecords(
@@ -197,12 +201,11 @@ function collectPluginRecords(
     }
     totalKeys += keys.length;
     for (const key of keys) {
-      // 主键为 `${pluginId}:${key}` 朴素拼接：键内不允许冒号，避免跨插件 / 跨条目覆盖
-      if (!key || key.length > PLUGIN_DATA_LIMITS.maxKeyLength || key.includes(":")) {
-        throw new Error(`插件 ${pluginId} 的键非法：${key || "(空)"}（不允许空、含冒号或超过 ${PLUGIN_DATA_LIMITS.maxKeyLength} 字符）`);
+      // 新的主键为 JSON 编码的元组，键中包含冒号不会导致命名空间碰撞。
+      if (!key || key.length > PLUGIN_DATA_LIMITS.maxKeyLength) {
+        throw new Error(`插件 ${pluginId} 的键非法：${key || "(空)"}（不允许空或超过 ${PLUGIN_DATA_LIMITS.maxKeyLength} 字符）`);
       }
-      const serialized = JSON.stringify(kv[key] ?? null);
-      const bytes = serialized ? serialized.length : 0;
+      const bytes = pluginDataSize(kv[key]);
       if (bytes > PLUGIN_DATA_LIMITS.maxValueBytes) {
         throw new Error(`插件 ${pluginId} 的键 ${key} 数据过大（${bytes} 字节 > ${PLUGIN_DATA_LIMITS.maxValueBytes}）`);
       }
@@ -267,13 +270,16 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     ...deepClone(t),
     id: mapTimeline(t.id),
     worldId: newWorldId,
+    parentTimelineId: t.parentTimelineId ? timelineIdMap.get(t.parentTimelineId) : undefined,
   }));
+  const memoryIdMap = new Map(save.memories.map((m) => [m.id, `mem_${uuid()}`]));
   const memories = save.memories.map((m) => ({
     ...deepClone(m),
-    id: `mem_${uuid()}`,
+    id: memoryIdMap.get(m.id)!,
     worldId: newWorldId,
     timelineId: mapTimeline(m.timelineId),
     sourceEventIds: remapEventIds(m.sourceEventIds),
+    supersededBy: m.supersededBy ? memoryIdMap.get(m.supersededBy) : undefined,
   }));
   const summaries = save.summaries.map((s) => ({
     ...deepClone(s),

@@ -50,7 +50,11 @@ export function useNavigation(router: Router, worldId: () => string) {
         ...item,
         label: item.label ?? String(route?.meta.title ?? item.id),
         title: String(route?.meta.title ?? item.label ?? item.id),
-        to: { name: item.routeName, ...(item.section === 'adventure' ? { params: { worldId: worldId() } } : {}) },
+        to: { name: item.routeName, ...(item.section === 'adventure' ? {
+          params: { worldId: worldId() },
+          ...(router.currentRoute.value.params.worldId === worldId() && typeof router.currentRoute.value.query.timeline === 'string'
+            ? { query: { timeline: router.currentRoute.value.query.timeline } } : {}),
+        } : {}) },
       };
     }));
 }

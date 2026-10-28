@@ -3,6 +3,7 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 import { useToast } from "@/app/composables/useToast";
 import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
@@ -54,7 +55,7 @@ function _unusedFulfill(promiseId: string): void {
 const { goal } = useGoalGuidance();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value));
+onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const grouped = computed(() => {
   const order: Array<{ status: string; label: string }> = [
@@ -127,7 +128,7 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
       <h1><ScrollText :size="22" /> 任务日志</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <!-- 顶部：当前目标卡（与 GameView 左栏同源，含目标跳转链） -->

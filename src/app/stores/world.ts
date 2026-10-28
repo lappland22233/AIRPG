@@ -89,26 +89,36 @@ export const useWorldStore = defineStore("world", () => {
    * 导入世界 JSON。
    * 若 ID 已存在则分配新 ID（作为副本导入），并在 warnings 中说明。
    */
-  async function importWorldJson(json: string): Promise<{ world: WorldDefinition; warnings: string[] }> {
-    const parsed = parseWorldJson(json);
-    if (!parsed.ok || !parsed.world) {
-      throw new Error(parsed.errors.join("；"));
+  async function importWorldJson(json: string): Promise<{ world: WorldDefinition; count: number; warnings: string[] }> {
+    let input: unknown;
+    try { input = JSON.parse(json); } catch { throw new Error("不是有效的 JSON 文件"); }
+    const bundle = input && typeof input === "object" && !Array.isArray(input) &&
+      (input as Record<string, unknown>).format === "worldloom-worlds-bundle";
+    const entries = bundle ? (input as Record<string, unknown>).worlds : [input];
+    if (!Array.isArray(entries) || entries.length === 0) throw new Error("世界包必须包含至少一个世界");
+    const existingIds = new Set((await worldsRepository.getAll()).map((w) => w.id));
+    const imported: WorldDefinition[] = [];
+    const warnings: string[] = [];
+    for (const [index, entry] of entries.entries()) {
+      const parsed = parseWorldJson(JSON.stringify(entry));
+      if (!parsed.ok || !parsed.world) throw new Error(`第 ${index + 1} 个世界：${parsed.errors.join("；")}`);
+      warnings.push(...parsed.warnings);
+      let world = parsed.world;
+      if (existingIds.has(world.id)) {
+        world = { ...deepClone(world), id: uuid() };
+        warnings.push(`《${world.name}》已存在同 ID 世界，已作为副本导入`);
+      }
+      existingIds.add(world.id);
+      const validation = validateWorld(world);
+      if (!validation.ok) throw new Error(`《${world.name}》未通过校验：${validation.errors.map((e) => `${e.path} ${e.message}`).join("；")}`);
+      world.updatedAt = Date.now();
+      imported.push(world);
     }
-    const warnings = [...parsed.warnings];
-    let world = parsed.world;
-    if (getWorld(world.id)) {
-      world = { ...deepClone(world), id: uuid() };
-      warnings.push("已存在同 ID 世界，本次导入已分配新 ID 作为副本");
-    }
-    const validation = validateWorld(world);
-    if (!validation.ok) {
-      throw new Error(`导入的世界未通过校验：${validation.errors.map((e) => `${e.path} ${e.message}`).join("；")}`);
-    }
-    world.updatedAt = Date.now();
-    await worldsRepository.put(world);
-    worlds.value.unshift(world);
+    // 先校验全部条目，再用单事务新增，任何失败均不会留下半个世界包。
+    await worldsRepository.addMany(imported);
+    worlds.value.unshift(...imported);
     worlds.value.sort((a, b) => b.updatedAt - a.updatedAt);
-    return { world, warnings };
+    return { world: imported[0], count: imported.length, warnings };
   }
 
   return {

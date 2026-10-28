@@ -3,12 +3,13 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { Users, Flag } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 
 const route = useRoute();
 const game = useGameStore();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value));
+onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const relationships = computed(() =>
   Object.entries(game.player?.relationships ?? {}).map(([targetId, rel]) => ({
@@ -33,7 +34,7 @@ const factions = computed(() =>
       <h1><Users :size="22" /> 人物关系</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <section class="panel">

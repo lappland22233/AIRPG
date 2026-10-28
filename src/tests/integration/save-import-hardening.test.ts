@@ -12,7 +12,7 @@ import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
-import { pluginDataRepository, legacyPluginDataId } from "@/db/repositories/plugin-data-repository";
+import { pluginDataRepository, legacyPluginDataId, pluginDataId } from "@/db/repositories/plugin-data-repository";
 import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
 import { saveService, validateSaveFile } from "@/modules/save";
 import { computeSaveChecksum } from "@/modules/save/save-validator";
@@ -91,14 +91,15 @@ describe("存档导入加固", () => {
     expect(ok.worldId).not.toBe(worldId);
   });
 
-  it("P2-12：插件数据键含冒号（主键碰撞）被拒，且不写入任何内容", async () => {
+  it("P2-12：插件数据键含冒号可安全导入，隔离不同插件的键", async () => {
     const { json } = await buildSaveJson();
-    const bad = await tampered(json, (save) => {
-      save.pluginData = { "demo-plugin": { "evil:key": 1 } };
+    const input = await tampered(json, (save) => {
+      save.pluginData = { "demo-plugin": { "evil:key": 1 }, "another-plugin": { "evil:key": 2 } };
     });
-    const worldsBefore = (await worldsRepository.getAll()).length;
-    await expect(saveService.importSaveFile(bad)).rejects.toThrow(/键非法/);
-    expect((await worldsRepository.getAll()).length).toBe(worldsBefore);
+    const result = await saveService.importSaveFile(input);
+    expect((await pluginDataRepository.get(pluginDataId(result.worldId, "demo-plugin", "evil:key")))?.value).toBe(1);
+    expect((await pluginDataRepository.get(pluginDataId(result.worldId, "another-plugin", "evil:key")))?.value).toBe(2);
+    expect(pluginDataId(result.worldId, "a", "b:c")).not.toBe(pluginDataId(result.worldId, "a:b", "c"));
   });
 
   it("P2-12：插件数据超限（单值过大 / 非法插件标识）被拒", async () => {

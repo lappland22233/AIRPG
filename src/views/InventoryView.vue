@@ -3,6 +3,7 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { Backpack, Coins, Hand } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 import { useToast } from "@/app/composables/useToast";
 import LootPanel from "@/components/game/LootPanel.vue";
 
@@ -11,7 +12,7 @@ const game = useGameStore();
 const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value));
+onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const items = computed(() =>
   (game.player?.inventory ?? []).map((slot) => ({
@@ -40,7 +41,7 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
       <h1><Backpack :size="22" /> 背包与装备</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <section class="panel currencies">

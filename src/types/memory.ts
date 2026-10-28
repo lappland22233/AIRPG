@@ -107,6 +107,8 @@ export interface RetrievalQuery {
   questIds: EntityId[];
   locationIds: EntityId[];
   currentSeq: number;
+  /** Current world time in minutes; omitted by older callers if unknown. */
+  currentWorldTime?: number;
   topK: number;
 }
 

@@ -17,6 +17,7 @@ import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { applyGodOperation, type GodOperation } from "@/modules/god/god-director";
 import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
@@ -40,7 +41,7 @@ import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
 import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
 import { buildGreetings } from "@/modules/relations/greetings";
-import { negotiateTrade as negotiateTradeWithAi, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
+import { negotiateTrade as negotiateTradeWithAi, normalizeTradeDeal, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
 import { setActivePluginWorld } from "@/modules/plugin/plugin-storage";
@@ -266,7 +267,12 @@ export const useGameStore = defineStore("game", () => {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
     if (inCombat.value) return { ok: false, error: "战斗中无法协商交易" };
     const config = aiConfig ?? (await resolveAiConfigForWorld(worldId.value ?? undefined));
-    if (!config) return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
+    if (!config) {
+      if (!runtime.getState().world.godMode?.enabled) return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
+      if (!want.itemId && !want.characterId) return { ok: false, error: "离线时请先选择已有物品或人物；可在 God 模式中新建设定。" };
+      const result = normalizeTradeDeal({}, runtime.getState(), want, offer, npcId);
+      return { ok: true, deal: result.deal, dropped: result.dropped };
+    }
     try {
       const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config });
       return { ok: true, deal: result.deal, dropped: result.dropped };
@@ -599,22 +605,32 @@ export const useGameStore = defineStore("game", () => {
     await refreshProposals();
   }
 
-  async function ensureGame(id: string): Promise<void> {
-    if (runtime && worldId.value === id) return;
+  async function ensureGame(id: string, requestedTimelineId?: string): Promise<void> {
+    const tl = requestedTimelineId ?? (worldId.value === id ? timelineId.value : null) ?? mainTimelineId(id);
+    if (ready.value && runtime && worldId.value === id && timelineId.value === tl) {
+      // The memory page can load a different timeline into the shared index.
+      // Restore this adventure's scope when returning without recreating runtime.
+      await memoryService.load(id, tl);
+      return;
+    }
     loading.value = true;
     ready.value = false;
     error.value = null;
     try {
       const definition = await worldsRepository.get(id);
       if (!definition) throw new Error(`世界不存在：${id}`);
+      const meta = await timelinesRepository.get(tl);
+      if (tl !== mainTimelineId(id) && (!meta || meta.worldId !== id)) throw new Error("所选时间线不存在或不属于此世界");
+      if (meta && meta.worldId !== id) throw new Error("所选时间线不属于此世界");
+      runtime = null;
       world.value = definition;
       worldId.value = id;
       setActivePluginWorld(id);
-      const tl = mainTimelineId(id);
       timelineId.value = tl;
 
       let loaded = await GameRuntime.load(id, tl);
       if (!loaded) {
+        if (tl !== mainTimelineId(id)) throw new Error("所选时间线没有可恢复的游戏进度");
         loaded = await GameRuntime.startNewGame(definition, {
           name: "旅者",
           startLocationId: definition.locations.find((l) => l.discoveredByDefault)?.id ?? definition.locations[0]?.id,
@@ -1114,6 +1130,33 @@ export const useGameStore = defineStore("game", () => {
     abortController?.abort(new DOMException("用户中止", "AbortError"));
   }
 
+  async function getEditableWorld(): Promise<WorldDefinition> {
+    if (!worldId.value) throw new Error("游戏尚未就绪");
+    const definition = await worldsRepository.get(worldId.value);
+    if (!definition) throw new Error("世界不存在");
+    return deepClone(definition);
+  }
+
+  async function updateWorldDefinition(definition: WorldDefinition): Promise<void> {
+    if (!runtime || !worldId.value) throw new Error("游戏尚未就绪");
+    if (submitting.value || generating.value) throw new Error("请等待当前行动或叙事完成");
+    if (definition.id !== worldId.value) throw new Error("不能更改当前世界的 ID");
+    await runtime.updateWorldDefinition(definition);
+    applySnapshot();
+  }
+
+  async function directWorld(operation: GodOperation): Promise<void> {
+    if (!runtime) throw new Error("游戏尚未就绪");
+    if (submitting.value || generating.value) throw new Error("请等待当前行动或叙事完成");
+    submitting.value = true;
+    try {
+      await applyGodOperation(runtime, operation);
+      applySnapshot();
+    } finally {
+      submitting.value = false;
+    }
+  }
+
   function reset(): void {
     runtime = null;
     aiConfig = null;
@@ -1187,6 +1230,9 @@ export const useGameStore = defineStore("game", () => {
     currentEnding,
     proposals,
     ensureGame,
+    getEditableWorld,
+    updateWorldDefinition,
+    directWorld,
     submitAction,
     confirmProposal,
     rejectProposal,

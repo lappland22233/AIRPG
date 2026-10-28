@@ -3,13 +3,16 @@ import { computed, onMounted } from "vue";
 import { useRoute } from "vue-router";
 import { User, Heart, Sparkles, Zap, Shield, Activity } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
+import { useToast } from "@/app/composables/useToast";
 import SkillPanel from "@/components/game/SkillPanel.vue";
 
 const route = useRoute();
 const game = useGameStore();
+const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value));
+onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const attributes = computed(() =>
   (game.world?.attributeDefinitions ?? []).map((def) => ({
@@ -22,8 +25,15 @@ const attributes = computed(() =>
 const equipment = computed(() =>
   Object.entries(game.player?.equipment ?? {})
     .filter(([, id]) => !!id)
-    .map(([slot, instanceId]) => ({ slot, instanceId })),
+    .map(([slot, instanceId]) => {
+      const item = game.getRuntime()?.getState().itemInstances.get(instanceId!);
+      return { slot, instanceId, name: game.world?.items.find((def) => def.id === item?.itemId)?.name ?? item?.itemId ?? "未知装备" };
+    }),
 );
+async function unequip(slot: string): Promise<void> {
+  const result = await game.submitAction("unequip", { slot });
+  if (!result.ok) showError(result.error ?? "卸下装备失败");
+}
 </script>
 
 <template>
@@ -32,7 +42,7 @@ const equipment = computed(() =>
       <h1><User :size="22" /> 角色状态</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else-if="game.player">
       <section class="panel">
@@ -61,7 +71,7 @@ const equipment = computed(() =>
       <section class="panel">
         <h2>装备</h2>
         <ul class="plain-list">
-          <li v-for="e in equipment" :key="e.slot">{{ e.slot }}：{{ e.instanceId }}</li>
+          <li v-for="e in equipment" :key="e.slot">{{ e.slot }}：{{ e.name }} <button class="btn btn-sm" :disabled="game.submitting" :aria-label="`卸下${e.name}`" @click="unequip(e.slot)">卸下</button></li>
           <li v-if="equipment.length === 0" class="hint">未装备任何物品</li>
         </ul>
       </section>

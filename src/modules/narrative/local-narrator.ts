@@ -44,6 +44,7 @@ const TOPIC_LINES: Record<"close" | "warm" | "neutral" | "distant" | "cold", (to
 
 /** 按好感档位与事件序号确定性地选一条本地台词（刷新可复现） */
 function localLineFor(state: GameState, npcId: string, topic: string, seq: number): string {
+  if (state.world.godMode?.enabled) return topic ? `好，关于${topic}，我配合你。` : "好，我按你的意思来。";
   const player = findPlayerIn(state.characters.values());
   const tier = favorabilityTier(player ? favorabilityOf(state, npcId, player.id) : 0);
   if (topic) return TOPIC_LINES[tier.key](topic);
@@ -94,7 +95,9 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
         break;
       }
       case "PLAYER_INTENT_DECLARED":
-        parts.push(`你尝试：${String(p.intent)}。这次尝试已记录，结果尚未判定。`);
+        parts.push(state.world.godMode?.enabled
+          ? `你的剧情设定：${String(p.intent)}。`
+          : `你尝试：${String(p.intent)}。这次尝试已记录，结果尚未判定。`);
         break;
       case "CHARACTER_TALKED": {
         const npcId = String(p.characterId);
@@ -213,7 +216,7 @@ export function buildLocalDialogue(events: GameEvent[], state: GameState): Dialo
       for (const line of buildGreetings(state, player.locationId, 2)) {
         if (seen.has(line.characterId)) continue;
         seen.add(line.characterId);
-        out.push(line);
+        out.push(state.world.godMode?.enabled ? { ...line, text: "我听着，你说。" } : line);
       }
     }
   }

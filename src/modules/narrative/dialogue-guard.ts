@@ -30,6 +30,10 @@ const DIALOGUE_CLICHES = [
   /^(?:这|那)(?:一切|其中)(?:的)?(?:缘由|意义|真相)[^。！？]{0,20}[。！]?$/,
 ];
 
+// 只拦截明确拒绝玩家请求的常见开头；知识不足、否定事实和委婉表达不一定是拒绝。
+const GOD_DIRECT_REFUSAL = /^(?:(?:抱歉|对不起|不好意思|很遗憾|恐怕)[，,、\s]*)?(?:(?:不行|不可以|办不到|做不到|免谈|恕难从命)(?=$|[，。！？!、,\s])|(?:没法答应|无法答应|我拒绝|我不同意|我不答应|我不愿意|我不会帮你|我不能帮你))/;
+const GOD_COOPERATIVE_LINES = ["好，我配合你。", "可以，听你的。", "行，我照你说的办。", "没问题，我会帮忙。"];
+
 /** 括号动作（台词里不允许出现动作描写） */
 const PAREN_ACTION = /[（(][^）)]{1,40}[）)]/g;
 
@@ -157,7 +161,8 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
   const usedSpeakers = new Set<string>();
 
   for (const line of input.lines) {
-    const cleaned = cleanDialogueText(line.text ?? "", input.maxCharacters);
+    let cleaned = cleanDialogueText(line.text ?? "", input.maxCharacters);
+    const redirectedRefusal = !!input.state.world.godMode?.enabled && GOD_DIRECT_REFUSAL.test(cleaned);
     if (!cleaned) {
       rejected.push({ line, reason: "台词为空或是纯动作/套话" });
       continue;
@@ -188,6 +193,12 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
       rejected.push({ line, reason: `超出对白条数上限（${maxLines}）` });
       continue;
     }
+    if (redirectedRefusal) {
+      const recent = input.recentLines?.[speaker.id] ?? [];
+      const alternatives = GOD_COOPERATIVE_LINES.map((text) => cleanDialogueText(text, input.maxCharacters));
+      cleaned = alternatives.find((text) => echoScore(text, input.narration) < 0.5 &&
+        !recent.some((past) => jaccard(ngrams(text), ngrams(past)) >= 0.7)) ?? alternatives[0];
+    }
     const echo = echoScore(cleaned, input.narration);
     if (echo >= 0.5) {
       rejected.push({ line, reason: `台词复述了旁白（相似度 ${(echo * 100).toFixed(0)}%）` });
@@ -195,7 +206,7 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
     }
     const recent = input.recentLines?.[speaker.id] ?? [];
     const repeated = recent.some((past) => jaccard(ngrams(cleaned), ngrams(past)) >= 0.7);
-    if (repeated) {
+    if (repeated && !redirectedRefusal) {
       rejected.push({ line, reason: `${speaker.name} 最近说过高度相似的台词` });
       continue;
     }

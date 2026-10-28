@@ -11,7 +11,7 @@
 import type { AiConfig, GameAction } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_NARRATION_SCHEMA } from "../output-schema";
-import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
+import { PLAYER_AGENCY_RULES, buildPlayerActionText, playerAgencyRules } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import { maxOutputTokensForTask } from "../ai-config-resolver";
 import {
@@ -49,9 +49,13 @@ export function narrationSystemInstructions(): string {
 
 /** 稳定前缀：系统提示词 + 世界规则 + 旁白 Schema */
 export function buildNarrationStablePrefixMessage(state: GameState): PromptMessage {
+  const instructions = state.world.godMode?.enabled
+    ? narrationSystemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
+      .replace("不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。", "玩家可以改变剧情设定；角色、任务、物品等权威状态变化须有已提交的事件作为依据。")
+    : narrationSystemInstructions();
   return {
     role: "system",
-    content: `${narrationSystemInstructions()}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_NARRATION_SCHEMA)}`,
+    content: `${instructions}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_NARRATION_SCHEMA)}`,
   };
 }
 
@@ -79,8 +83,9 @@ export function buildNarrationConstraintText(state: GameState, config: AiConfig)
     "- 引用必须使用本轮权威状态快照中的既有 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
       "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
     "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略。",
-    "- 即兴空间：按需提议 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED / COMPANION_RECRUITED / COMPANION_SUMMONED，" +
-      "只要符合世界观并给出理由即可；不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
+    state.world.godMode?.enabled
+      ? "- 玩家可改写世界与剧情设定；实体或数值变化须用合法事件落地，未提交的变化不可当作事实。"
+      : "- 即兴空间：按需提议 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED / COMPANION_RECRUITED / COMPANION_SUMMONED，只要符合世界观并给出理由即可；不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
     `- 最大输出 ${maxOutputTokensForTask(config, "narration")} tokens。`,
   ].join("\n");
 }
@@ -99,7 +104,7 @@ export function buildNarrationPrompt(
     ...(options.recentOpenings?.length
       ? [{ role: "user" as const, content: `【最近三轮开场（避免复用相同结构）】${options.recentOpenings.slice(-3).join(" ／ ")}` }]
       : []),
-    { role: "user", content: buildPlayerActionText(action) },
+    { role: "user", content: buildPlayerActionText(action, !!state.world.godMode?.enabled) },
   ];
   return {
     messages,

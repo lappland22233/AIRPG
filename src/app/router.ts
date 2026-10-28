@@ -141,6 +141,15 @@ export const router = createRouter({
   },
 });
 
+// Preserve the selected timeline when navigating between pages of one adventure.
+// Links from the workspace may explicitly choose another timeline.
+router.beforeEach((to, from) => {
+  if (typeof to.params.worldId === "string" && to.params.worldId === from.params.worldId &&
+      typeof from.query.timeline === "string" && to.query.timeline === undefined) {
+    return { path: to.path, query: { ...to.query, timeline: from.query.timeline }, hash: to.hash, replace: true };
+  }
+});
+
 const BASE_TITLE = "Worldloom Engine";
 
 router.afterEach((to) => {

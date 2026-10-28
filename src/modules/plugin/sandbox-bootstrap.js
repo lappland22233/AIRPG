@@ -52,7 +52,7 @@ const api = {
     error: (m, d) => void post({ from: "sandbox", kind: "request", id: ++seq, method: "log", params: { level: "error", message: String(m), detail: d } }),
   },
 };
-const reply = (id, ok, payload) => post(Object.assign({ from: "sandbox", kind: "reply", id, ok }, ok ? { result: payload } : { error: String(payload) }));
+const reply = (id, method, ok, payload) => post(Object.assign({ from: "sandbox", kind: "reply", id, method, ok }, ok ? { result: payload } : { error: String(payload) }));
 window.addEventListener("message", (event) => {
   const data = event.data;
   if (!data || data.protocol !== PROTOCOL || data.channel !== CHANNEL || data.from !== "host") return;
@@ -89,6 +89,6 @@ window.addEventListener("message", (event) => {
     }
     throw new Error("未知方法：" + data.method);
   };
-  run().then((result) => reply(data.id, true, result === undefined ? null : result), (error) => reply(data.id, false, error && error.message ? error.message : error));
+  run().then((result) => reply(data.id, data.method, true, result === undefined ? null : result), (error) => reply(data.id, data.method, false, error && error.message ? error.message : error));
 });
 post({ from: "sandbox", kind: "event", id: 0, method: "ready" });

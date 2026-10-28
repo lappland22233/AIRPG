@@ -60,6 +60,8 @@ import { characterActionCompletedEvent } from "./skill-events";
 import { canFight, normalizeDamageEvents } from "./combat-events";
 import { buildResolveLootEvents } from "./loot-engine";
 import type { ResolveLootInput } from "@/types/loot";
+import { validateWorld } from "@/modules/world/world-validator";
+import { stableStringify } from "@/utils/stable-stringify";
 
 export class ActionRejectedError extends Error {
   constructor(
@@ -92,6 +94,8 @@ export interface SubmitProposalsInput {
   events: ProposedEvent[];
   expectedSeq?: number;
   preparedId?: string;
+  /** 玩家直接导演事件；仅 God 模式可用，不计入探索回合。 */
+  director?: boolean;
 }
 
 /** 批次主要 actor：出现最多的 actorId（提案可能跨角色），全空则退回 ""（与系统伪行动同语义） */
@@ -140,7 +144,10 @@ interface ResolvedDraft {
  * 其余错误保持原样（调用方负责展示）。
  */
 function describeCommitError(error: unknown): Error {
-  const err = error as { name?: string; message?: string };
+  let err = error as { name?: string; message?: string; cause?: unknown } | undefined;
+  while (err && err.name !== "ConstraintError" && err.cause && err.cause !== err) {
+    err = err.cause as typeof err;
+  }
   if (err?.name === "ConstraintError") {
     return new Error(
       `本地数据库写入冲突（事件序号唯一索引）：通常由多标签页同时提交同一时间线导致。请刷新页面重建运行时后重试。${err.message ? `（${err.message}）` : ""}`,
@@ -193,6 +200,55 @@ export class GameRuntime {
       () => undefined,
     );
     return run;
+  }
+
+  /** 保存玩家编辑的世界设定，保留当前时间线的运行时实体和动态定义。 */
+  async updateWorldDefinition(world: WorldDefinition): Promise<void> {
+    return this.enqueue(async () => {
+      if (world.id !== this.state.worldId) throw new Error("不能把游戏切换到另一个世界");
+      const revised = deepClone(world);
+      const stored = await worldsRepository.get(this.state.worldId);
+      if (!stored) throw new Error("世界不存在，无法保存设定");
+      // 历史事件和快照引用这些定义；随意改写会使已有进度无法重放。
+      const protectedFields: Array<keyof WorldDefinition> = [
+        "ruleset", "attributeDefinitions", "skills", "initialSkills", "classes", "races",
+        "locations", "connections", "factions", "items", "currencies", "quests", "endings",
+        "npcs", "intro", "weeklyQuestPool", "narrativeConfig", "memoryConfig", "aiConfigId", "schemaVersion", "createdAt",
+      ];
+      for (const field of protectedFields) {
+        if (stableStringify(revised[field]) !== stableStringify(stored[field])) {
+          throw new Error(`游戏中不能直接修改 ${field}：请仅编辑世界文字、世界观与剧情设定，实体和规则须通过游戏事件修改`);
+        }
+      }
+      const validation = validateWorld(revised);
+      if (!validation.ok) throw new Error(`世界设定无效：${validation.errors.map(issue => `${issue.path}: ${issue.message}`).join("；")}`);
+      GameRuntime.assertConditionsRegistered(revised);
+      const appendMissing = <T extends { id: string }>(base: T[], overlay: T[]): T[] => {
+        const ids = new Set(base.map(item => item.id));
+        return [...base, ...overlay.filter(item => !ids.has(item.id)).map(item => deepClone(item))];
+      };
+      const merged = {
+        ...revised,
+        locations: appendMissing(revised.locations, this.state.dynamicLocations),
+        connections: appendMissing(revised.connections, this.state.dynamicConnections),
+        items: appendMissing(revised.items, this.state.dynamicItems),
+      };
+      const locationIds = new Set(merged.locations.map(item => item.id));
+      if ([...this.state.characters.values()].some(character => character.locationId && !locationIds.has(character.locationId))) {
+        throw new Error("不能移除当前角色所在地点；请先将角色移走");
+      }
+      // 写入成功后才更换内存状态，避免数据库失败造成两份设定不一致。
+      // 动态定义本来由事件和快照持久化，不将其意外合并到作者原始世界文档。
+      const persistent = { ...revised };
+      for (const field of protectedFields) {
+        (persistent as unknown as Record<string, unknown>)[field] = deepClone(stored[field]);
+      }
+      await worldsRepository.put(persistent);
+      const updated = { ...this.state, world: merged };
+      this.state = updated;
+      this.transaction.swapState(updated);
+      this.preparedProposals.clear();
+    });
   }
 
   /**
@@ -803,6 +859,8 @@ export class GameRuntime {
 
   private async submitProposalsLocked(input: SubmitProposalsInput): Promise<CommitResult> {
     const actionId = input.actionId;
+    if (input.director && !this.state.world.godMode?.enabled) throw new ActionRejectedError("precondition_failed", "请先开启 God 模式");
+    if (input.director && input.preparedId) throw new ActionRejectedError("invalid_parameters", "导演操作不使用 AI 预演草稿");
     if (this.combat?.status === "active" && !String(actionId).startsWith("combat-")) {
       throw new ActionRejectedError("precondition_failed", "战斗进行中，不能在战斗页面外结算状态提议");
     }
@@ -816,11 +874,11 @@ export class GameRuntime {
     const action: GameAction = {
       id: actionId,
       turnId: input.turnId,
-      type: "ai_proposal_batch",
+      type: input.director ? "god_director" : "ai_proposal_batch",
       actorId: mainActorOf(input.events),
       targetIds: [],
       parameters: {},
-      source: "ai_proposal",
+      source: input.director ? "player" : "ai_proposal",
       createdAt: Date.now(),
       rulesetVersion: this.state.rulesetVersion,
     };
@@ -835,7 +893,7 @@ export class GameRuntime {
         }
         resolved = prepared.resolved;
         this.preparedProposals.delete(input.preparedId);
-      } else resolved = this.resolveDraft(action, input.events, { strictDerive: true, tolerantReduction: true });
+      } else resolved = this.resolveDraft(action, input.events, { strictDerive: true, tolerantReduction: !input.director });
     } catch (error) {
       // 整批丢弃：草稿销毁（未 swapState、未 commit），内存权威状态与事件日志均不变
       if (error instanceof ActionRejectedError) throw error;
@@ -1055,7 +1113,7 @@ export class GameRuntime {
       payload: proposed.payload,
       occurredAt,
       sourceActionId: action.id,
-      countsAsPlayerTurn: !["spawn_character", "system_batch", "ai_proposal_batch", "start_combat", "derive", "learn_initial_skills"].includes(action.type),
+      countsAsPlayerTurn: !["spawn_character", "system_batch", "ai_proposal_batch", "god_director", "start_combat", "derive", "learn_initial_skills"].includes(action.type),
       rulesetVersion: action.rulesetVersion,
       importance: proposed.importance,
     };

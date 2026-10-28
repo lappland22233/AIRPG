@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryService } from "@/modules/memory/memory-service";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
+import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { generateAiEventSummary } from "@/modules/ai/summary-service";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
 import type { AiConfig, GameEvent } from "@/types";
@@ -36,6 +37,13 @@ const events: GameEvent[] = [{
 describe("AI 记忆摘要", () => {
   beforeEach(async () => { await resetDatabase(); });
   afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("收到用量后解析失败仍记录供应商已报告的 token", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: "invalid" } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }), { status: 200 })));
+    await expect(generateAiEventSummary({ config, worldId: "w1", timelineId: "w1:main", events })).rejects.toThrow();
+    const logs = await requestLogsRepository.recent("w1", 10);
+    expect(logs[0].usage).toMatchObject({ promptTokens: 100, completionTokens: 20 });
+  });
 
   it("使用摘要任务模型写摘要，同时保留本地关键事实与事件引用", async () => {
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({

@@ -78,11 +78,11 @@ describe("记忆索引与版本化", () => {
       { id: "e1", timelineId: "main", turnId: "t", seq: 1, type: "FACTION_REPUTATION_CHANGED", targetIds: [], payload: { factionId: "f1", delta: 10, valueAfter: 10 }, occurredAt: 0, sourceActionId: "a", rulesetVersion: 1, importance: "A" },
     ]))[0];
     index.add(base);
-    index.supersede(base.id, "mem-new");
+    index.supersede(base.id, "mem-new", 30);
     const old = index.get(base.id)!;
     expect(old.status).toBe("superseded");
     expect(old.supersededBy).toBe("mem-new");
-    expect(old.validUntil).toBeDefined();
+    expect(old.validUntil).toBe(30);
   });
 
   it("S 级记忆永远在候选集中", () => {

@@ -50,7 +50,6 @@ onBeforeUnmount(() => controller?.abort());
 
 async function startGeneration(): Promise<void> {
   if (!brief.value.trim() || generating.value) return;
-  candidate.value = null;
   generating.value = true;
   stageIndex.value = 0;
   controller = new AbortController();
@@ -73,6 +72,9 @@ async function startGeneration(): Promise<void> {
         else if (stage.includes("任务")) stageIndex.value = 3;
       },
     });
+    // Even if a provider completes concurrently with cancellation, retain the
+    // previously reviewed draft rather than replacing it with a cancelled run.
+    if (controller.signal.aborted) return;
     candidate.value = result;
     stageIndex.value = stages.length - 1;
     showSuccess("世界草稿已生成，可以检查属性与内容后保存");

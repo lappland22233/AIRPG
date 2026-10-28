@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GameEvent, ProposedEvent, SkillDefinition } from "@/types";
 import { createEmptyState, applyEvents, deserializeState, serializeState } from "@/modules/engine/game-state";
 import { createPlayerCharacter, createNpcCharacter } from "@/modules/engine/character-factory";
-import { buildSkillEvents, buildInitialSkillLearningEvents, evaluateSkillAmount, previewSkill } from "@/modules/engine/skill-engine";
+import { buildSkillEvents, buildInitialSkillLearningEvents, buildSkillTrainingEvents, evaluateSkillAmount, previewSkill } from "@/modules/engine/skill-engine";
 import { characterActionCompletedEvent } from "@/modules/engine/skill-events";
 import { SeedableRandom } from "@/modules/engine/random-source";
 import { startCombat } from "@/modules/engine/combat-engine";
@@ -186,6 +186,27 @@ describe("主动技能统一结算", () => {
     expect(previewSkill(f.state, f.player.id, f.skill.id, f.combat).cooldownRemaining).toBe(1);
   });
 
+  it.each([false, true])("倍率攻击命中=%s 时只在命中后应用目标效果，但始终应用施法者效果", (hit) => {
+    const f = fixture({ target: "enemy", cost: undefined, damageMultiplier: "1", effects: [
+      { kind: "damage", amount: 4 },
+      { kind: "addStatus", effectId: "marked", recipient: "target" },
+      { kind: "heal", amount: 3, recipient: "self" },
+      { kind: "restoreMp", amount: 3, recipient: "self" },
+      { kind: "addStatus", effectId: "focus", recipient: "self" },
+    ] });
+    f.world.ruleset.formulas.damage = "1";
+    f.random.next = () => hit ? 0 : 0.999;
+    f.player.mp = 1;
+    const originalHp = f.enemy.hp;
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat);
+    expect(events.some(event => event.type === "STATUS_EFFECT_ADDED" && event.payload.effectId === "marked")).toBe(hit);
+    expect(events.some(event => event.type === "STATUS_EFFECT_ADDED" && event.payload.effectId === "focus")).toBe(true);
+    f.apply(events);
+    expect(f.enemy.hp).toBe(hit ? originalHp - 5 : originalHp);
+    expect(f.player.hp).toBe(13);
+    expect(f.player.mp).toBe(4);
+  });
+
   it("直接伤害遵循防御及非致死击倒，并留下明确击败事件", () => {
     const f = fixture({ target: "enemy", cost: undefined, effects: [{ kind: "damage", amount: 1000 }] });
     f.world.ruleset.combat.deathEnabled = false; f.combat.participants[1].guarding = true;
@@ -206,6 +227,78 @@ describe("主动技能统一结算", () => {
       },
     };
     expect(() => attack.execute({ actorId: f.player.id, targetIds: [f.enemy.id], parameters: { skillId: f.skill.id } }, context)).toThrow(/尚未学会/);
+  });
+
+  it.each([
+    ["sparring", true, "CHARACTER_INCAPACITATED"],
+    ["lethal", false, "CHARACTER_DIED"],
+  ] as const)("技能伤害服从本场战斗模式 %s 而非世界默认", (mode, worldDeathEnabled, expected) => {
+    const f = fixture({ target: "enemy", cost: undefined, effects: [{ kind: "damage", amount: 1000 }] });
+    f.world.ruleset.combat.deathEnabled = worldDeathEnabled;
+    f.combat.mode = mode;
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat);
+    expect(events.some((event) => event.type === expected)).toBe(true);
+    expect(events.find((event) => event.type === "DAMAGE_APPLIED")?.payload.defeatMode).toBe(mode === "lethal" ? "death" : "incapacitated");
+  });
+
+  it.each(["sparring", "lethal"] as const)("攻击倍率技能预演遵从 %s 结果", (mode) => {
+    const f = fixture({ target: "enemy", cost: undefined, effects: [], damageMultiplier: "1" });
+    f.world.ruleset.combat.deathEnabled = mode === "sparring";
+    f.world.ruleset.formulas.damage = "1000";
+    f.combat.mode = mode; f.random.next = () => 0;
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat);
+    expect(events.some((event) => event.type === (mode === "sparring" ? "CHARACTER_INCAPACITATED" : "CHARACTER_DIED"))).toBe(true);
+  });
+
+  it("任意目标可对同地点 NPC 使用援助，效果可分别作用于目标与施法者", () => {
+    const f = fixture({ target: "any", cost: undefined, cooldownTurns: 0, effects: [
+      { kind: "heal", amount: 5 }, { kind: "restoreMp", amount: 3, recipient: "self" },
+      { kind: "addStatus", effectId: "focus", durationTurns: 2, recipient: "self" },
+    ] });
+    f.enemy.hp = 10; f.player.mp = 1;
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, []);
+    f.apply([...events, characterActionCompletedEvent(f.player.id)]);
+    expect(f.enemy.hp).toBe(15);
+    expect(f.player.mp).toBe(4);
+    expect(f.player.statusEffects.find((status) => status.effectId === "focus")?.remainingTurns).toBe(2);
+    expect(f.enemy.statusEffects).toEqual([]);
+    f.enemy.locationId = "elsewhere";
+    expect(() => buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [])).toThrow(/地点/);
+  });
+
+  it("伤害敌人的技能可同时恢复施法者资源，按双方分别结算", () => {
+    const f = fixture({ target: "enemy", cost: undefined, effects: [
+      { kind: "damage", amount: 4 }, { kind: "heal", amount: 3, recipient: "self" },
+    ] });
+    const enemyHp = f.enemy.hp;
+    const events = buildSkillEvents(f.state, f.player.id, f.skill.id, f.enemy.id, f.random, [], f.combat);
+    f.apply(events);
+    expect(f.enemy.hp).toBe(enemyHp - 4);
+    expect(f.player.hp).toBe(13);
+  });
+
+  it("自由训练必须由作者开启，仅逐级提升，达到上限后拒绝", () => {
+    const f = fixture({ trainable: true, maxLevel: 3 });
+    f.player.skills = [];
+    f.apply(buildSkillTrainingEvents(f.state, f.player.id, f.skill.id));
+    f.apply(buildSkillTrainingEvents(f.state, f.player.id, f.skill.id));
+    f.apply(buildSkillTrainingEvents(f.state, f.player.id, f.skill.id));
+    expect(f.player.skills[0].level).toBe(3);
+    expect(() => buildSkillTrainingEvents(f.state, f.player.id, f.skill.id)).toThrow(/上限/);
+    expect(() => f.apply([{ type: "SKILL_TRAINED", actorId: f.player.id, payload: { characterId: f.player.id, skillId: f.skill.id, level: 4 }, reason: "损坏的事件", importance: "B" }])).toThrow(/等级非法/);
+    f.skill.trainable = false;
+    expect(() => buildSkillTrainingEvents(f.state, f.player.id, f.skill.id)).toThrow(/未开放/);
+  });
+
+  it("真实行动训练计入回合，刷新后保存等级与技能效果", async () => {
+    await resetDatabase();
+    const f = fixture({ trainable: true }); f.world.initialSkills = [];
+    const runtime = await startTemplateWorld(f.world); const actorId = runtime.getPlayer()!.id;
+    await runtime.submit({ type: "train_skill", actorId, parameters: { skillId: f.skill.id } });
+    await runtime.submit({ type: "train_skill", actorId, parameters: { skillId: f.skill.id } });
+    const loaded = await GameRuntime.load(f.world.id, runtime.timelineId);
+    expect(loaded!.getPlayer()!.skills.find((entry) => entry.skillId === f.skill.id)?.level).toBe(2);
+    expect(loaded!.getState().turnCount).toBe(2);
   });
 
   it("合法公式保留技能等级，并按用途取整", () => {

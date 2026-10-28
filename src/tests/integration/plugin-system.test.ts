@@ -46,6 +46,7 @@ describe("插件子系统", () => {
     delete BUILTIN_PLUGIN_MODULES["test-throwing"];
     delete BUILTIN_PLUGIN_MODULES["test-needs-permission"];
     delete BUILTIN_PLUGIN_MODULES["test-recoverable"];
+    delete BUILTIN_PLUGIN_MODULES["test-upgrade"];
     setActivePluginWorld(undefined);
   });
 
@@ -79,6 +80,37 @@ describe("插件子系统", () => {
     expect(eventTypeRegistry.has("PLUGIN:ELIXIR_BREWED")).toBe(false);
     expect(getPluginEventReducer("PLUGIN:ELIXIR_BREWED")).toBeUndefined();
     await expect(runtime.submit({ type: "brew_elixir", actorId: playerId, parameters: { potency: 1 } })).rejects.toThrow(/未登记的行动类型/);
+  });
+
+  it("通过安装入口升级已启用插件时先卸载旧扩展，再启用新版本并重置敏感权限", async () => {
+    let teardownCount = 0;
+    const makeModule = (version: string, action: string): PluginModule => ({
+      manifest: {
+        id: "test.upgrade", name: "升级测试", version, engineRange: ">=0.1.0", schemaVersion: 1,
+        entry: "builtin:test-upgrade", permissions: ["actionType:register", "uiPanel:register"],
+        extensionPoints: [{ kind: "actionType", target: action }], saveData: "included",
+      },
+      setup(api) {
+        api.registerActionType({ type: action, label: action, description: "", parameterSchema: { type: "object" }, execute: () => [] });
+      },
+      teardown() { teardownCount += 1; },
+    });
+    const oldModule = makeModule("1.0.0", "old_upgrade_action");
+    BUILTIN_PLUGIN_MODULES["test-upgrade"] = oldModule;
+    await manager.install(oldModule.manifest);
+    await manager.setPermission("test.upgrade", "uiPanel:register", true);
+    await manager.enable("test.upgrade");
+    expect(actionTypeRegistry.has("old_upgrade_action")).toBe(true);
+    const newModule = makeModule("2.0.0", "new_upgrade_action");
+    BUILTIN_PLUGIN_MODULES["test-upgrade"] = newModule;
+    const upgraded = await manager.install(newModule.manifest);
+    expect(teardownCount).toBe(1);
+    expect(actionTypeRegistry.has("old_upgrade_action")).toBe(false);
+    expect(actionTypeRegistry.has("new_upgrade_action")).toBe(true);
+    expect(upgraded.status).toBe("enabled");
+    expect(upgraded.manifest.version).toBe("2.0.0");
+    expect(upgraded.grantedPermissions).not.toContain("uiPanel:register");
+    expect((await pluginInstancesRepository.get("test.upgrade"))?.status).toBe("enabled");
   });
 
   it("应用刷新后按持久化的 enabled 意图重新注册扩展点", async () => {

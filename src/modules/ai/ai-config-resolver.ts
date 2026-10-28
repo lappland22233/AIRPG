@@ -51,6 +51,13 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
   })) as AiConfig["taskMaxOutputTokens"];
   return {
     ...config,
+    // 旧版界面将 select 的布尔值存成字符串，读取时修复而不丢弃其他缓存设置。
+    cacheConfig: {
+      ...config.cacheConfig,
+      supportsCaching: (config.cacheConfig?.supportsCaching as unknown) === "true" ? true
+        : (config.cacheConfig?.supportsCaching as unknown) === "false" ? false
+        : config.cacheConfig?.supportsCaching ?? "unknown",
+    },
     narrativeMode: "agent",
     reasoningEffort: REASONING_EFFORTS.has(config.reasoningEffort ?? "") ? config.reasoningEffort : undefined,
     taskReasoningEffort,
@@ -94,16 +101,40 @@ export function reasoningEffortForCombined(config: AiConfig): AiConfig["reasonin
   return efforts.filter((value): value is NonNullable<typeof value> => !!value).sort((a, b) => rank[b] - rank[a])[0];
 }
 
-/** 按优先级取配置：世界专属（最新的优先）→ 全局 → 任意；无配置返回 null */
+const ACTIVE_GLOBAL_CONFIG_KEY = "worldloom:active-ai-config";
+let sessionSelection: string | null = null;
+
+/** 只保存配置标识，不保存密钥；浏览器禁用存储时退回当前页面会话。 */
+export function activeGlobalConfigId(): string | null {
+  try { return localStorage.getItem(ACTIVE_GLOBAL_CONFIG_KEY); } catch { return sessionSelection; }
+}
+
+export function setActiveGlobalConfigId(id: string | null): void {
+  sessionSelection = id;
+  try {
+    if (id) localStorage.setItem(ACTIVE_GLOBAL_CONFIG_KEY, id);
+    else localStorage.removeItem(ACTIVE_GLOBAL_CONFIG_KEY);
+  } catch { /* session-only selection */ }
+}
+
+function sortedConfigs(configs: AiConfig[]): AiConfig[] {
+  return [...configs].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || a.id.localeCompare(b.id));
+}
+
+/** 世界专属优先；全局选定后即使密钥暂不可用也不静默换到其他配置。 */
 export async function resolveAiConfigForWorld(worldId?: string): Promise<AiConfig | null> {
-  const scoped = worldId ? await aiConfigsRepository.listForWorld(worldId) : [];
-  const globals = await aiConfigsRepository.globalConfigs();
-  const candidates = [...scoped, ...globals];
-  if (candidates.length === 0) candidates.push(...(await aiConfigsRepository.getAll()));
-  if (candidates.length === 0) return null;
-  // 多个候选时优先「有可用密钥」的那个：否则用户会遇到「明明配了能用的，却挑了没密钥的」
-  const usable = candidates.find((config) => !!resolveApiKey(config));
-  return normalizeAiConfig(usable ?? candidates[0]);
+  const scoped = sortedConfigs(worldId ? await aiConfigsRepository.listForWorld(worldId) : []);
+  if (scoped.length) return normalizeAiConfig(scoped.find((config) => !!resolveApiKey(config)) ?? scoped[0]);
+  const globals = sortedConfigs(await aiConfigsRepository.globalConfigs());
+  const selectedId = activeGlobalConfigId();
+  if (selectedId) {
+    const selected = globals.find((config) => config.id === selectedId);
+    return selected ? normalizeAiConfig(selected) : null;
+  }
+  const initial = globals.find((config) => !!resolveApiKey(config)) ?? globals[0];
+  if (!initial) return null;
+  setActiveGlobalConfigId(initial.id);
+  return normalizeAiConfig(initial);
 }
 
 /** 需要真正可用的配置时使用（如世界生成）：缺配置或缺密钥都抛出可执行提示 */

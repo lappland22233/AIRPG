@@ -187,13 +187,17 @@ export class PluginManager {
       if (this.instances.has(conflict)) throw new Error(`与已安装插件冲突：${conflict}`);
     }
 
+    // Installing a new version through the UI is an upgrade, not a second
+    // installation. Tear down active registrations before replacing it.
+    if (existing) return this.upgrade(manifest, { ...options, executionMode });
+
     const granted = manifest.permissions.filter((p) => !SENSITIVE_PERMISSIONS.has(p));
     const instance: PluginInstance = {
       id: manifest.id,
       manifest,
       status: "installed",
       grantedPermissions: granted,
-      installedAt: existing?.installedAt ?? Date.now(),
+      installedAt: Date.now(),
       updatedAt: Date.now(),
       source: manifest.entry.startsWith("builtin:") ? "builtin" : "external",
       executionMode: isExternal ? executionMode : undefined,

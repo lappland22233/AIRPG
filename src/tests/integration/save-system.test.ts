@@ -11,6 +11,7 @@ import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
+import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { checksumOf } from "@/db/checksum";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { memoryService } from "@/modules/memory/memory-service";
@@ -26,8 +27,9 @@ import {
   saveService,
   validateSaveFile,
 } from "@/modules/save";
-import type { SummaryRecord, WorldDefinition } from "@/types";
+import type { MemoryRecord, SaveFile, SummaryRecord, WorldDefinition } from "@/types";
 import type { AiConfig } from "@/types/ai";
+import { computeSaveChecksum } from "@/modules/save/save-validator";
 
 let world: WorldDefinition;
 let runtime: GameRuntime;
@@ -325,6 +327,75 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     expect(importedRuntime.getPlayer()!.currencies[gold()]).toBe(runtime.getPlayer()!.currencies[gold()]);
     const importedMemories = await memoriesRepository.byTimeline(imported.timelineId);
     expect(importedMemories.length).toBeGreaterThan(0);
+  });
+
+  it("导出和导入完整保留所有时间线及重映射的父子关系", async () => {
+    await setup(3);
+    const branch = await createBranch(worldId, timelineId, runtime.getState().lastEventSeq, { label: "分支" });
+    const branchRuntime = (await GameRuntime.load(worldId, branch.id))!;
+    await branchRuntime.submit({ type: "rest", actorId: playerId, parameters: { hours: 2 } });
+
+    const exported = JSON.parse(await exportSaveJson(worldId, branch.id)) as SaveFile;
+    expect(exported.meta.allTimelinesIncluded).toBe(true);
+    expect(exported.events.filter((event) => event.timelineId === timelineId)).toHaveLength((await eventsRepository.byTimeline(timelineId)).length);
+    expect((await validateSaveFile(exported)).validation.ok).toBe(true);
+    const imported = await importSaveFile(exported);
+    const importedTimelines = await timelinesRepository.byWorld(imported.worldId);
+    expect(importedTimelines).toHaveLength(2);
+    const importedBranch = importedTimelines.find((timeline) => timeline.id === imported.timelineId)!;
+    const importedParent = importedTimelines.find((timeline) => timeline.id !== imported.timelineId)!;
+    expect(importedBranch.parentTimelineId).toBe(importedParent.id);
+    expect((await GameRuntime.load(imported.worldId, importedParent.id))!.getState().turnCount).toBe(3);
+    expect((await GameRuntime.load(imported.worldId, importedBranch.id))!.getState().turnCount).toBe(4);
+  });
+
+  it("旧存档的其他时间线空元数据不会导入成伪造的空历史", async () => {
+    await setup(2);
+    const branch = await createBranch(worldId, timelineId, runtime.getState().lastEventSeq);
+    const save = JSON.parse(await exportSaveJson(worldId, branch.id)) as SaveFile;
+    save.formatVersion = 3;
+    delete save.meta.allTimelinesIncluded;
+    save.events = save.events.filter((record) => record.timelineId === branch.id);
+    save.memories = save.memories.filter((record) => record.timelineId === branch.id);
+    save.summaries = save.summaries.filter((record) => record.timelineId === branch.id);
+    save.snapshots = save.snapshots.filter((record) => record.timelineId === branch.id);
+    save.narrativeHistory = save.narrativeHistory.filter((record) => record.timelineId === branch.id);
+    save.checksum = await computeSaveChecksum(save);
+    const imported = await importSaveFile(save);
+    const importedTimelines = await timelinesRepository.byWorld(imported.worldId);
+    expect(importedTimelines).toHaveLength(1);
+    expect(importedTimelines[0].parentTimelineId).toBeUndefined();
+    expect(imported.warnings.join("；")).toContain("旧版存档未包含");
+  });
+
+  it("导入、分支与回档正确处理记忆的取代链", async () => {
+    await setup(2);
+    const events = (await eventsRepository.byTimeline(timelineId)).sort((a, b) => a.seq - b.seq);
+    const first = events[0];
+    const last = events[events.length - 1];
+    const old: MemoryRecord = {
+      id: "old-memory", worldId, timelineId, category: "test", subjectIds: [], relatedEntityIds: [],
+      content: "旧记忆", sourceEventIds: [first.id], confidence: 1, importance: 0.5, importanceLevel: "A",
+      factKind: "certain", createdAt: 1, validFrom: 0, validUntil: 2, status: "superseded", supersededBy: "new-memory", tags: [],
+    };
+    const next: MemoryRecord = { ...old, id: "new-memory", content: "新记忆", sourceEventIds: [last.id], createdAt: 2, status: "active", supersededBy: undefined, validUntil: undefined };
+    await memoriesRepository.putMany([old, next]);
+
+    const imported = await importSaveFile(await exportSaveJson(worldId, timelineId));
+    const importedMemories = await memoriesRepository.byTimeline(imported.timelineId);
+    const importedOld = importedMemories.find((memory) => memory.content === old.content)!;
+    const importedNew = importedMemories.find((memory) => memory.content === next.content)!;
+    expect(importedOld.supersededBy).toBe(importedNew.id);
+    expect(importedOld.supersededBy).not.toBe(next.id);
+
+    const branch = await createBranch(worldId, timelineId, first.seq);
+    const branchMemories = await memoriesRepository.byTimeline(branch.id);
+    expect(branchMemories).toHaveLength(1);
+    expect(branchMemories[0]).toMatchObject({ content: old.content, status: "active", supersededBy: undefined, validUntil: undefined });
+    await rollbackTimeline(worldId, timelineId, first.seq);
+    const retained = await memoriesRepository.byTimeline(timelineId);
+    expect(retained).toHaveLength(1);
+    expect(retained[0]).toMatchObject({ content: old.content, status: "active", supersededBy: undefined, validUntil: undefined });
   });
 
   it("完整性校验与修复：seq 断裂被定位并截断到连续前缀", async () => {

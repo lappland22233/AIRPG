@@ -10,6 +10,10 @@ const game = useGameStore();
 const { showError } = useToast();
 const prefix = useId();
 const targets = reactive<Record<string, string>>({});
+const trainableSkills = computed(() => (game.world?.skills ?? []).filter((skill) => {
+  const level = game.player?.skills.find((learned) => learned.skillId === skill.id)?.level ?? 0;
+  return skill.trainable && skill.type === "active" && level < skill.maxLevel;
+}));
 const busy = computed(() => game.submitting || game.generating);
 const canActInCombat = computed(() => game.inCombat && game.combatActor?.id === game.player?.id
   && (game.combat?.participants.find((participant) => participant.characterId === game.player?.id)?.actionPoints ?? 0) > 0);
@@ -34,6 +38,10 @@ async function useSkill(skillId: string): Promise<void> {
     : await game.submitAction("use_skill", { skillId }, targetId ? [targetId] : []);
   if (!result.ok) showError(result.error ?? "技能使用失败");
 }
+async function trainSkill(skillId: string): Promise<void> {
+  const result = await game.submitAction("train_skill", { skillId });
+  if (!result.ok) showError(result.error ?? "技能训练失败");
+}
 async function claimInitialSkills(): Promise<void> {
   const result = await game.submitAction("learn_initial_skills");
   if (!result.ok) showError(result.error ?? "技能领取失败");
@@ -45,6 +53,12 @@ async function claimInitialSkills(): Promise<void> {
     <h2><Sparkles :size="17" /> 技能</h2>
     <p class="hint">冷却按本人成功行动推进。冷却 1 表示施放后还需完成一次其他行动。</p>
     <button v-if="!combat && game.learnableInitialSkills.length" class="btn btn-sm" :disabled="busy || game.inCombat" @click="claimInitialSkills">领取初始技能（{{ game.learnableInitialSkills.length }}）</button>
+    <section v-if="!combat && trainableSkills.length" class="training">
+      <p class="hint">自由训练由世界作者开放；每次消耗一次行动，不消耗资源。</p>
+      <button v-for="skill in trainableSkills" :key="skill.id" class="btn btn-sm" :disabled="busy || game.inCombat" @click="trainSkill(skill.id)">
+        {{ game.player?.skills.some((learned) => learned.skillId === skill.id) ? '提升' : '学习' }} {{ skill.name }}
+      </button>
+    </section>
     <article v-for="skill in game.playerSkills" :key="skill.definition.id" class="skill-card">
       <header><strong>{{ skill.definition.name }}</strong><span class="chip">Lv{{ skill.learned.level }}</span></header>
       <p>{{ skill.definition.description }}</p>
@@ -65,5 +79,5 @@ async function claimInitialSkills(): Promise<void> {
 </template>
 
 <style scoped>
-.skill-panel{display:grid;gap:12px}.skill-panel h2,.skill-card header{display:flex;align-items:center;gap:8px}.skill-panel h2{font-size:var(--text-lg)}.skill-card{display:grid;gap:10px;padding:14px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--bg-inset)}.skill-card p{font-size:var(--text-sm);line-height:1.65}.skill-meta{display:flex;flex-wrap:wrap;gap:12px;font-size:var(--text-xs);color:var(--text-secondary)}.target-label{display:grid;gap:6px;font-size:var(--text-xs)}.skill-card .btn{justify-self:start}
+.skill-panel{display:grid;gap:12px}.training{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.skill-panel h2,.skill-card header{display:flex;align-items:center;gap:8px}.skill-panel h2{font-size:var(--text-lg)}.skill-card{display:grid;gap:10px;padding:14px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--bg-inset)}.skill-card p{font-size:var(--text-sm);line-height:1.65}.skill-meta{display:flex;flex-wrap:wrap;gap:12px;font-size:var(--text-xs);color:var(--text-secondary)}.target-label{display:grid;gap:6px;font-size:var(--text-xs)}.skill-card .btn{justify-self:start}
 </style>

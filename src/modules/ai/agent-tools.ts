@@ -217,7 +217,10 @@ function memoryView(m: MemoryRecord, offset = 0, limit = 4000) {
 }
 export function compactScene(state: GameState) {
   const player = findPlayer(state);
-  return { worldTime: state.worldTime, player: player ? { id: player.id, name: player.name, alive: player.alive, locationId: player.locationId,
+  const location = state.world.locations.find((item) => item.id === player?.locationId);
+  return { worldTime: state.worldTime, location: location ? { id: location.id, name: location.name, description: location.description,
+    privateScene: location.privateScene ? { active: true, originId: location.privateScene.originId, participantIds: location.privateScene.participantIds } : undefined } : null,
+    player: player ? { id: player.id, name: player.name, alive: player.alive, locationId: player.locationId,
     hp: player.hp, mp: player.mp, stamina: player.stamina } : null,
     presentCharacters: [...state.characters.values()].filter(c => c.locationId === player?.locationId).map(c => ({ id: c.id, name: c.name, alive: c.alive })),
     party: state.party, activeQuests: [...state.quests.values()].filter(q => q.status === "active").map(q => ({ id: q.id, title: q.title, stage: q.stage })) };

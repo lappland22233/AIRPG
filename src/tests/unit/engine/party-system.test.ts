@@ -154,6 +154,32 @@ describe("队伍跟随与战斗参战", () => {
     expect(participants).toContain(playerId);
     expect(participants).toContain(ally.id);
   });
+
+  it("可以独自对阵多个在场对手，队伍成员不被隐式带入", async () => {
+    const ally = await spawnNpc("护卫", homeId);
+    await runtime.submit({ type: "recruit_companion", actorId: playerId, parameters: { characterId: ally.id } });
+    const first = await spawnNpc("对手一", homeId);
+    const second = await spawnNpc("对手二", homeId);
+    await runtime.startCombat([first.id, second.id], { mode: "sparring", includeAllies: false });
+    const combat = runtime.getCombat()!;
+    expect(combat.participants.filter(p => p.side === "party").map(p => p.characterId)).toEqual([playerId]);
+    expect(combat.participants.filter(p => p.side === "enemy").map(p => p.characterId)).toEqual([first.id, second.id]);
+    expect(combat.mode).toBe("sparring");
+    expect((await GameRuntime.load(world.id, runtime.timelineId))!.getCombat()?.participants).toEqual(combat.participants);
+  });
+
+  it("可以与队友比试，队友只属于对方阵营；不能对队友发起生死战", async () => {
+    const ally = await spawnNpc("护卫", homeId);
+    await runtime.submit({ type: "recruit_companion", actorId: playerId, parameters: { characterId: ally.id } });
+    await expect(runtime.startCombat([ally.id], { mode: "lethal" })).rejects.toThrow(/只有点到为止/);
+    await runtime.startCombat([ally.id], { mode: "sparring" });
+    const combat = runtime.getCombat()!;
+    expect(combat.participants.filter(p => p.characterId === ally.id)).toEqual([expect.objectContaining({ side: "enemy" })]);
+    expect(runtime.getState().party).toContain(ally.id);
+    const reloaded = (await GameRuntime.load(world.id, runtime.timelineId))!;
+    expect(reloaded.getCombat()?.participants).toEqual(combat.participants);
+    expect(reloaded.getState().party).toContain(ally.id);
+  });
 });
 
 describe("AI 提议守卫与持久化", () => {

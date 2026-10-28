@@ -43,8 +43,8 @@ describe("存档格式迁移链", () => {
     const outcome = migrateSave(source);
 
     expect(outcome.ok).toBe(true);
-    expect(outcome.applied).toEqual(["builtin:2-3-core-gameplay"]);
-    expect(outcome.save?.formatVersion).toBe(3);
+    expect(outcome.applied).toEqual(["builtin:2-3-core-gameplay", "builtin:3-4-complete-timelines"]);
+    expect(outcome.save?.formatVersion).toBe(SAVE_FORMAT_VERSION);
     expect(outcome.save?.snapshots).toBe(snapshots);
     expect(outcome.save?.events).toBe(events);
     expect(outcome.save?.gameState).toEqual({ turnCount: 7 });

@@ -6,7 +6,7 @@
  */
 
 export const ENGINE_VERSION = "0.1.0";
-export const SAVE_FORMAT_VERSION = 3;
+export const SAVE_FORMAT_VERSION = 4;
 
 export interface SaveMigrationStep {
   id: string;
@@ -86,6 +86,17 @@ registerSaveMigration({
   description: "支持精确任务期限、技能冷却与待领取战利品，保留旧快照原文",
   migrate(save) {
     return { ...save, formatVersion: 3 };
+  },
+});
+
+/** v4 records whether all timeline data is present; older exports omitted it. */
+registerSaveMigration({
+  id: "builtin:3-4-complete-timelines",
+  fromVersion: 3,
+  toVersion: 4,
+  description: "支持完整导出所有时间线，旧文件保留其单时间线数据范围",
+  migrate(save) {
+    return { ...save, formatVersion: 4 };
   },
 });
 

@@ -443,7 +443,7 @@ export function suggestionToAction(choice: NonNullable<AIStoryResponse["suggeste
 }
 
 const PLAYER_CHOICE_TYPES = new Set([
-  "move", "recruit_companion", "dismiss_companion", "summon_companion", "trade", "start_combat",
+  "move", "private_scene", "recruit_companion", "dismiss_companion", "summon_companion", "trade", "start_combat",
 ]);
 
 /** Keep only concrete, currently plausible built-in choices; execution still goes through the engine. */
@@ -477,6 +477,10 @@ export function sanitizeActionChoices(choices: unknown, state: GameState): AiAct
         (connection.bidirectional && connection.fromId === destination && connection.toId === player.locationId),
       );
       if (!connected || !state.world.locations.some((location) => location.id === destination)) continue;
+    } else if (type === "private_scene") {
+      const name = typeof parameters.name === "string" ? parameters.name.trim() : "";
+      if (targetIds.length !== 1 || !presentNpc(targetIds[0]) || !name || name.length > 30) continue;
+      parameters.name = name;
     } else if (type === "recruit_companion") {
       const characterId = String(parameters.characterId ?? targetIds[0] ?? "");
       const target = state.characters.get(characterId);

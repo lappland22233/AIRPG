@@ -317,7 +317,7 @@ function exportJson(): void {
           <span v-if="s.key === 'validate' && validation && !validation.ok" class="nav-badge">!</span>
         </button>
         <p class="hint nav-note">
-          物品、技能、势力、任务与结局的完整编辑将随阶段 2 引擎数据模型一同开放；模板已包含可直接游玩的初始内容。
+          可在各分区配置世界背景、地点、人物、技能与战斗规则；模板包含可直接游玩的初始内容。
         </p>
       </nav>
 

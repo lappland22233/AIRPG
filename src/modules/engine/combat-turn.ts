@@ -10,7 +10,7 @@ import { buildCombatRecoveryEvents, canFight } from "./combat-events";
 import { characterActionCompletedEvent } from "./skill-events";
 import { buildSkillEvents } from "./skill-engine";
 
-export type CombatActionKind = "attack" | "skill" | "defend" | "item" | "flee" | "surrender";
+export type CombatActionKind = "attack" | "precise_attack" | "power_attack" | "wait" | "skill" | "defend" | "item" | "flee" | "surrender";
 
 export interface CombatActionInput {
   actorId: string;
@@ -30,7 +30,7 @@ export interface CombatTurnPlan {
 }
 
 const ACTION_LABEL: Record<CombatActionKind, string> = {
-  attack: "攻击", skill: "使用技能", defend: "防御", item: "使用物品", flee: "撤退", surrender: "投降",
+  attack: "攻击", precise_attack: "精确攻击", power_attack: "强力攻击", wait: "结束回合", skill: "使用技能", defend: "防御", item: "使用物品", flee: "撤退", surrender: "投降",
 };
 
 function actionEvent(combat: CombatState, actorId: string, kind: CombatActionKind, targetId?: string): ProposedEvent {
@@ -61,8 +61,11 @@ export function planCombatTurn(
   _skillOf: (skillId: string | undefined) => SkillDefinition | undefined,
   stopAtActorId = input.actorId,
 ): CombatTurnPlan {
+  if (!Object.hasOwn(ACTION_LABEL, input.kind)) throw new Error("未知战斗指令");
   const draft = cloneGameState(state);
   const next = structuredClone(combat);
+  // Opening automatic turns also need the chosen mode before the first checkpoint.
+  draft.combatSession = next;
   const ap = actionPointsPerTurn(state);
   next.commandSequence = (next.commandSequence ?? 0) + 1;
   for (const participant of next.participants) {
@@ -99,10 +102,10 @@ export function planCombatTurn(
   const act = (action: CombatActionInput): void => {
     const actor = next.participants.find((p) => p.characterId === action.actorId)!;
     if (action.kind === "flee" || action.kind === "surrender") { exit(action.actorId, action.kind); return; }
-    if (action.kind === "defend") {
-      actor.guarding = true;
+    if (action.kind === "defend" || action.kind === "wait") {
+      if (action.kind === "defend") actor.guarding = true;
       actor.actionPoints = 0;
-      record([actionEvent(next, action.actorId, "defend"), characterActionCompletedEvent(action.actorId)]);
+      record([actionEvent(next, action.actorId, action.kind), characterActionCompletedEvent(action.actorId)]);
       finish();
       return;
     }
@@ -120,8 +123,13 @@ export function planCombatTurn(
       if (!target || target.side === actor.side) throw new Error("只能攻击本场战斗中的敌方目标");
       if (!canFight(draft.characters.get(target.characterId))) throw new Error("目标已倒下，请选择其它目标");
       action = { ...action, targetId };
+      const tactic = action.kind === "precise_attack" ? { hitModifier: 15, damageMultiplier: 0.75 }
+        : action.kind === "power_attack" ? { hitModifier: -15, damageMultiplier: 1.5 }
+        : { hitModifier: 0, damageMultiplier: 1 };
       effects = resolveAttack(draft, action.actorId, target.characterId, undefined, random, rolls, {
-        damageMultiplier: target.guarding ? GUARD_DAMAGE_MULTIPLIER : 1,
+        hitModifier: tactic.hitModifier,
+        damageMultiplier: tactic.damageMultiplier * (target.guarding ? GUARD_DAMAGE_MULTIPLIER : 1),
+        combatMode: next.mode,
       });
     }
     record([actionEvent(next, action.actorId, action.kind, action.targetId), ...effects, characterActionCompletedEvent(action.actorId)]);

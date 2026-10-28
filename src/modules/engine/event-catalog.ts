@@ -43,9 +43,16 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "restricted",
   },
   {
+    type: "PRIVATE_SCENE_ENTERED",
+    description: "玩家确认后与受邀 NPC 进入附近私人场景；其他人留在原处。玩家离开后不再限制进入。",
+    payloadSchema: object({ newLocationId: idStr, fromLocationId: idStr, name: { type: "string", minLength: 1, maxLength: 30 }, participantId: idStr }, ["newLocationId", "fromLocationId", "name", "participantId"]),
+    importance: "B",
+    defaultTier: "restricted",
+  },
+  {
     type: "PLAYER_MOVED",
     description: "角色移动",
-    payloadSchema: object({ fromLocationId: idStr, toLocationId: idStr, travelMinutes: num }, ["fromLocationId", "toLocationId"]),
+    payloadSchema: object({ fromLocationId: idStr, toLocationId: idStr, travelMinutes: num, followPartyIds: idArray }, ["fromLocationId", "toLocationId"]),
     importance: "B",
     defaultTier: "auto",
   },
@@ -224,7 +231,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
     type: "COMBAT_STARTED",
     description: "战斗开始（由引擎在进入回合制战斗时发出，AI 不得提议）",
-    payloadSchema: object({ combatId: idStr, participants: idArray, round: num }, ["participants"]),
+    payloadSchema: object({ combatId: idStr, participants: idArray, round: num, mode: str }, ["participants"]),
     importance: "A",
     defaultTier: "restricted",
   },

@@ -1,6 +1,6 @@
 /** 战斗伤害与击败事实。新事件固定结算方式，重放不读取后来修改的世界规则。 */
 import type { CharacterState, GameEvent, ProposedEvent } from "@/types";
-import type { CombatState } from "@/types/combat-session";
+import type { CombatMode, CombatState } from "@/types/combat-session";
 import type { GameState } from "./game-state";
 import { applyEvent, cloneGameState } from "./game-state";
 
@@ -8,17 +8,25 @@ export function canFight(character: CharacterState | undefined): boolean {
   return !!character && character.alive && character.hp > 0 && character.actionState !== "incapacitated" && character.actionState !== "dead";
 }
 
+/** Resolve legacy sessions using the original world rule. */
+export function combatDefeatMode(state: GameState, mode?: CombatMode): "death" | "incapacitated" {
+  const activeMode = mode ?? (state.combatSession?.status === "active" ? state.combatSession.mode : undefined);
+  if (activeMode === "sparring") return "incapacitated";
+  if (activeMode === "lethal") return "death";
+  return state.world.ruleset.combat.deathEnabled === false ? "incapacitated" : "death";
+}
+
 export function buildDamageEvents(
   state: GameState,
   actorId: string | undefined,
   targetId: string,
   amount: number,
-  options: { damageType: string; crit?: boolean; reason?: string },
+  options: { damageType: string; crit?: boolean; reason?: string; combatMode?: CombatMode },
 ): ProposedEvent[] {
   const target = state.characters.get(targetId);
   if (!target) throw new Error(`伤害目标不存在：${targetId}`);
   const damage = Math.max(0, Math.floor(amount));
-  const defeatMode = state.world.ruleset.combat.deathEnabled === false ? "incapacitated" : "death";
+  const defeatMode = combatDefeatMode(state, options.combatMode);
   const reason = options.reason ?? options.damageType;
   const events: ProposedEvent[] = [{
     type: "DAMAGE_APPLIED", actorId, targetIds: [targetId],
@@ -38,7 +46,7 @@ export function buildDamageEvents(
 }
 
 /** 仅用于新提交；为 AI/插件及旧攻击入口补齐权威伤害模式与击败事实。 */
-export function normalizeDamageEvents(state: GameState, proposed: ProposedEvent[]): ProposedEvent[] {
+export function normalizeDamageEvents(state: GameState, proposed: ProposedEvent[], combatMode?: CombatMode): ProposedEvent[] {
   if (!proposed.some((event) => event.type === "DAMAGE_APPLIED")) return proposed;
   let shadow = cloneGameState(state);
   const result: ProposedEvent[] = [];
@@ -57,11 +65,11 @@ export function normalizeDamageEvents(state: GameState, proposed: ProposedEvent[
       const targetId = String(event.payload.targetId ?? "");
       const target = shadow.characters.get(targetId);
       if (!target || !Number.isFinite(Number(event.payload.amount))) {
-        result.push({ ...event, payload: { ...event.payload, defeatMode: state.world.ruleset.combat.deathEnabled === false ? "incapacitated" : "death" } });
+        result.push({ ...event, payload: { ...event.payload, defeatMode: combatDefeatMode(shadow, combatMode) } });
         continue;
       }
       const normalized = buildDamageEvents(shadow, event.actorId, targetId, Number(event.payload.amount), {
-        damageType: String(event.payload.damageType ?? "伤害"), crit: event.payload.crit === true, reason: event.reason,
+        damageType: String(event.payload.damageType ?? "伤害"), crit: event.payload.crit === true, reason: event.reason, combatMode,
       });
       result.push({ ...event, payload: { ...event.payload, ...normalized[0].payload } });
       target.hp = Number(normalized[0].payload.hpAfter);

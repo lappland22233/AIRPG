@@ -16,8 +16,9 @@ import {
   setMemoryKey,
   stripSecrets,
 } from "@/modules/ai/secure-config";
-import { createAdapter } from "@/modules/ai/providers/adapter-registry";
-import { AI_TEXT_TASKS, MAX_DIALOGUE_CHARACTERS, MAX_DIALOGUE_SPEAKERS, isValidOutputTokenLimit, normalizeAiConfig } from "@/modules/ai/ai-config-resolver";
+import { createAdapter, hasAdapter } from "@/modules/ai/providers/adapter-registry";
+import { toAiError } from "@/modules/ai/error-classifier";
+import { AI_TEXT_TASKS, MAX_DIALOGUE_CHARACTERS, MAX_DIALOGUE_SPEAKERS, activeGlobalConfigId, isValidOutputTokenLimit, normalizeAiConfig, setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 import { AGENT_LIMIT_KEYS, isValidAgentLimit } from "@/modules/ai/agent-limits";
 import type { AiConfig } from "@/types";
 
@@ -25,6 +26,28 @@ export interface ConnectionTestResult {
   ok: boolean;
   message: string;
   latencyMs: number;
+}
+
+/** 在保存和测试时校验，不能依赖非 form 提交的浏览器控件校验。 */
+function validateConfig(config: AiConfig): void {
+  if (!config.providerName?.trim() || !hasAdapter(config.providerName)) {
+    throw new Error("AI 适配器未注册，请选择已注册的适配器或启用对应插件");
+  }
+  if (!config.modelName?.trim()) throw new Error("模型名称不能为空");
+  let url: URL;
+  try { url = new URL(config.apiBaseUrl); } catch { throw new Error("API Base URL 必须是有效的 HTTP 或 HTTPS 地址"); }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash) {
+    throw new Error("API Base URL 必须是无凭证、查询参数或片段的 HTTP 或 HTTPS 地址");
+  }
+  if (!Number.isSafeInteger(config.requestTimeoutMs) || config.requestTimeoutMs < 1000 || config.requestTimeoutMs > 2147483647) {
+    throw new Error("请求超时必须是 1000–2147483647 毫秒之间的整数");
+  }
+  if (!Number.isFinite(config.temperature) || config.temperature < 0 || config.temperature > 2) throw new Error("Temperature 必须在 0–2 之间");
+  if (!Number.isFinite(config.topP) || config.topP < 0 || config.topP > 1) throw new Error("Top P 必须在 0–1 之间");
+  const contextWindow: unknown = config.modelProfile?.contextWindow;
+  if (contextWindow !== undefined && contextWindow !== null && contextWindow !== "" && !isValidOutputTokenLimit(contextWindow)) {
+    throw new Error("上下文窗口必须留空或填写大于 0 的整数");
+  }
 }
 
 export const useAiConfigStore = defineStore("ai-config", () => {
@@ -93,6 +116,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
 
   /** 保存配置（密钥按策略处理：local = 写入本记录（IndexedDB）；memory = 仅会话内存） */
   async function saveConfig(config: AiConfig, keyInput?: string, storeLocally = false): Promise<void> {
+    validateConfig(config);
     if (!isValidOutputTokenLimit(config.maxOutputTokens)) throw new Error("通用输出 Token 上限必须是大于 0 的整数");
     if ((config.dialogueMaxSpeakers !== undefined && (!isValidOutputTokenLimit(config.dialogueMaxSpeakers) || config.dialogueMaxSpeakers > MAX_DIALOGUE_SPEAKERS)) ||
       (config.dialogueMaxCharacters !== undefined && (!isValidOutputTokenLimit(config.dialogueMaxCharacters) || config.dialogueMaxCharacters > MAX_DIALOGUE_CHARACTERS))) {
@@ -105,6 +129,11 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       throw new Error("Agent 回合额度必须留空或填写有效的正整数，耗时不得超过 2147483647 毫秒");
     }
     const toSave = stripSecrets(config);
+    toSave.providerName = toSave.providerName.trim();
+    toSave.modelName = toSave.modelName.trim();
+    toSave.apiBaseUrl = toSave.apiBaseUrl.trim().replace(/\/+$/, "");
+    toSave.updatedAt = Date.now();
+    if ((toSave.modelProfile.contextWindow as unknown) === "" || toSave.modelProfile.contextWindow === null) delete toSave.modelProfile.contextWindow;
     // 表单允许空 key 表示「不更改」。读取当前 store/IDB 的配置，避免在
     // 尚未 loadConfigs 的编辑路径中丢失本地密钥。
     const existing = configs.value.find((item) => item.id === config.id)
@@ -126,6 +155,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
 
   async function deleteConfig(id: string): Promise<void> {
     await aiConfigsRepository.delete(id);
+    if (activeGlobalConfigId() === id) setActiveGlobalConfigId(null);
     clearKeyEverywhere(id);
     configs.value = configs.value.filter((c) => c.id !== id);
   }
@@ -143,25 +173,31 @@ export const useAiConfigStore = defineStore("ai-config", () => {
   /** 连接测试：发送最小请求验证配置 */
   async function testConnection(config: AiConfig, keyInput?: string): Promise<ConnectionTestResult> {
     const started = Date.now();
+    try { validateConfig(config); } catch (error) {
+      return { ok: false, message: (error as Error).message, latencyMs: 0 };
+    }
     try {
       const key = keyInput || effectiveKey(config);
       if (!key) return { ok: false, message: "尚未设置 API Key", latencyMs: 0 };
-      const adapter = createAdapter({ ...config, apiKey: key });
+      const baseUrl = config.apiBaseUrl.trim().replace(/\/+$/, "");
+      const adapter = createAdapter({ ...config, apiBaseUrl: baseUrl, apiKey: key });
       const result = await adapter.chat({
-        model: config.modelName,
+        model: config.modelName.trim(),
         messages: [{ role: "user", content: "ping" }],
         maxTokens: 16,
         jsonMode: false,
         stream: false,
         apiKey: key,
-        baseUrl: config.apiBaseUrl,
+        baseUrl,
         timeoutMs: Math.min(config.requestTimeoutMs, 20000),
+        customHeaders: config.customHeaders,
+        extraParams: config.extraParams,
       });
       const latency = Date.now() - started;
-      if (result.content) return { ok: true, message: "连接成功", latencyMs: latency };
+      if (result.content) return { ok: true, message: "基础非流式聊天连接成功（未测试流式、JSON、任务模型或向量能力）", latencyMs: latency };
       return { ok: false, message: "服务商返回空内容", latencyMs: latency };
     } catch (e) {
-      return { ok: false, message: (e as Error).message, latencyMs: Date.now() - started };
+      return { ok: false, message: toAiError(e, keyInput || effectiveKey(config)).message, latencyMs: Date.now() - started };
     }
   }
 

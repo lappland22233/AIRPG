@@ -49,9 +49,12 @@ const BUILTIN_ENTRY_RE = /^builtin:[a-z0-9-]+$/;
  * - uiPanel / debugTab：需要传递活 Vue 组件，跨 realm 无法承载；
  * - memoryExtractor / questCondition：回调需要宿主状态读取器（函数），无法只靠 JSON 往返；
  * - aiProvider：适配器工厂会拿到含明文 API Key 的 AiConfig，等同于密钥外泄通道；
- * - saveMigrator 之外的 `eventType.reduce`：归约需要就地改权威状态，跨 realm 无法安全表达。
+ * - actionType / eventType / saveMigrator：需要同步执行或就地修改权威状态，跨 realm 无法安全表达。
  */
 export const EXTERNAL_UNSUPPORTED_KINDS: ReadonlySet<string> = new Set([
+  "actionType",
+  "eventType",
+  "saveMigrator",
   "uiPanel",
   "debugTab",
   "memoryExtractor",
@@ -60,6 +63,9 @@ export const EXTERNAL_UNSUPPORTED_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 export const EXTERNAL_UNSUPPORTED_PERMISSIONS: ReadonlySet<string> = new Set([
+  "actionType:register",
+  "eventType:register",
+  "saveMigrator:register",
   "uiPanel:register",
   "debugTab:register",
   "memoryExtractor:register",
@@ -69,12 +75,9 @@ export const EXTERNAL_UNSUPPORTED_PERMISSIONS: ReadonlySet<string> = new Set([
 
 /** 外链插件允许的扩展点 / 权限（可跨 realm 以声明式数据 + RPC 表达） */
 export const EXTERNAL_SUPPORTED_KINDS: ReadonlySet<string> = new Set([
-  "actionType",
-  "eventType",
   "formula",
   "narrativeHook",
   "worldTemplate",
-  "saveMigrator",
 ]);
 
 export interface EntryCheck {

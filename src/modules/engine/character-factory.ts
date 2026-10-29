@@ -78,7 +78,7 @@ export function createPlayerCharacter(world: WorldDefinition, options: PlayerOpt
     alive: true,
     updatedAt: Date.now(),
   };
-  if (options.startingItems?.length) grantInitialItems(character, options.startingItems);
+  if (options.startingItems?.length) grantInitialItems(character, options.startingItems, world);
   return character;
 }
 

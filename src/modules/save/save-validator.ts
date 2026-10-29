@@ -198,8 +198,8 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
         for (const timeline of save.timelines) {
           const replayState = createEmptyState(save.world, timeline.id);
           instantiateQuests(replayState);
-          const timelineEvents = events.filter((event) => event.timelineId === timeline.id).sort((a, b) => a.seq - b.seq);
-          applyEvents(replayState, timelineEvents);
+          applyEvents(replayState, (byTimeline.get(timeline.id) ?? []).sort((a, b) => a.seq - b.seq));
+          if (!byTimeline.has(timeline.id) && save.meta?.allTimelinesIncluded !== true) warnings.push(`时间线 ${timeline.id} 没有事件；旧版导出可能遗漏了其历史`);
         }
       } catch (error) {
         errors.push(`事件重放失败（导入后该世界将无法打开）：${(error as Error).message}`);

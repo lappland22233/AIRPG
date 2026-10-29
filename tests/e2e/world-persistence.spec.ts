@@ -80,4 +80,28 @@ test.describe("世界创建与本地持久化", () => {
     await page.reload();
     await expect(page.locator(".world-card", { hasText: "导入导出测试世界" })).toBeVisible();
   });
+
+  test("未保存编辑受保护，批量导出的世界包可导入", async ({ page }) => {
+    await page.goto("/");
+    await page.locator(".template-card", { hasText: "灰鸦港的迷雾" }).getByRole("button", { name: "使用此模板" }).click();
+    await expect(page.locator(".editor-title .chip")).toHaveText("已保存");
+    await page.getByRole("button", { name: "NPC 名册" }).click();
+    await expect(page.locator(".editor-title .chip")).toHaveText("已保存");
+    await page.getByRole("button", { name: "基本", exact: true }).click();
+    await page.locator("#world-name").fill("尚未保存的名字");
+    page.once("dialog", (dialog) => dialog.dismiss());
+    await page.getByTitle("返回首页").click();
+    await expect(page.locator("#world-name")).toHaveValue("尚未保存的名字");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.locator(".editor-title .chip")).toHaveText("已保存");
+    await page.getByTitle("返回首页").click();
+    await page.getByRole("link", { name: "设置", exact: true }).first().click();
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "导出全部世界" }).click();
+    const download = await downloadPromise;
+    await page.getByRole("link", { name: "首页", exact: true }).first().click();
+    await page.locator('input[type="file"]').setInputFiles((await download.path())!);
+    await expect(page.locator(".toast")).toContainText("已导入世界");
+    await expect(page.locator(".world-card", { hasText: "尚未保存的名字" })).toHaveCount(2);
+  });
 });

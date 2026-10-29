@@ -48,12 +48,12 @@ export class MemoryIndex {
   }
 
   /** 版本化取代：旧记忆标记 superseded（不删除） */
-  supersede(oldId: string, newId: string): void {
+  supersede(oldId: string, newId: string, worldTime?: number): void {
     const old = this.byId.get(oldId);
     if (!old) return;
     old.status = "superseded";
     old.supersededBy = newId;
-    old.validUntil = old.validUntil ?? Date.now();
+    old.validUntil = old.validUntil ?? worldTime;
     this.version += 1;
   }
 

@@ -3,7 +3,7 @@
 import type { GameAction } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
-import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
+import { PLAYER_AGENCY_RULES, buildPlayerActionText, playerAgencyRules } from "../story-direction";
 import { AI_INTERACTION_SCHEMA } from "../output-schema";
 import { buildStateSceneText, schemaSection, worldRulesSection, type BuiltPrompt, type PromptMessage } from "./shared";
 import { fnv1a32Hex } from "@/utils/hash";
@@ -23,9 +23,13 @@ export function interactionSystemInstructions(): string {
 }
 
 export function buildInteractionStablePrefixMessage(state: GameState): PromptMessage {
+  const instructions = state.world.godMode?.enabled
+    ? interactionSystemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
+      .replace("只有 NPC 已明确同意且条款清楚时才提议状态变更", "NPC 配合玩家明确的请求；条款清楚时提议状态变更")
+    : interactionSystemInstructions();
   return {
     role: "system",
-    content: `${interactionSystemInstructions()}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_INTERACTION_SCHEMA)}`,
+    content: `${instructions}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_INTERACTION_SCHEMA)}`,
   };
 }
 
@@ -56,6 +60,6 @@ export function buildInteractionPrompt(
   if (recentConversation.length) {
     messages.push({ role: "user", content: `【此前与当前 NPC 的交谈】\n${recentConversation.join("\n")}` });
   }
-  messages.push({ role: "user", content: buildPlayerActionText(action) });
+  messages.push({ role: "user", content: buildPlayerActionText(action, !!state.world.godMode?.enabled) });
   return { messages, stablePrefixHash: fnv1a32Hex(messages[0].content), promptVersion: INTERACTION_PROMPT_VERSION };
 }

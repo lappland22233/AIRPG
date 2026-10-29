@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Swords, Shield, Heart, Backpack, Flag, ArrowLeft } from '@lucide/vue';
 import { useGameStore } from '@/app/stores/game';
+import { routeTimeline } from '@/app/timeline-route';
 import { useToast } from '@/app/composables/useToast';
 import SkillPanel from '@/components/game/SkillPanel.vue';
 import LootPanel from '@/components/game/LootPanel.vue';
@@ -25,7 +26,7 @@ const outcome = computed(() => ({ won: '战斗胜利', lost: '战斗失利', fle
 const remainingAp = computed(() => game.combat?.participants.find(p => p.characterId === game.player?.id)?.actionPoints ?? 0);
 const isSparring = computed(() => game.combat?.mode === 'sparring' || (!game.combat?.mode && game.world?.ruleset.combat.deathEnabled === false));
 watch(() => game.combatEnemies.map(e => e.id), ids => { if (!ids.includes(selectedTarget.value)) selectedTarget.value = ids[0] ?? ''; }, { immediate: true });
-onMounted(() => game.ensureGame(String(route.params.worldId)));
+onMounted(() => game.ensureGame(String(route.params.worldId), routeTimeline(route, String(route.params.worldId))));
 async function act(kind: 'attack' | 'precise_attack' | 'power_attack' | 'wait' | 'defend' | 'item' | 'flee' | 'surrender', payload: { targetId?: string; itemId?: string } = {}) {
   if (!canAct.value) return;
   const result = await game.combatAct(kind, payload);
@@ -50,7 +51,7 @@ function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, h
       <div><span class="eyebrow">{{ game.combat?.mode === 'sparring' ? '点到为止的比试' : game.combat?.mode === 'lethal' ? '生死战' : '遵循世界规则' }} · {{ game.playerLocation?.name ?? '战场' }}</span><h1 id="battle-title"><Swords :size="25" /> {{ outcome }}</h1></div>
       <div class="round-badge" v-if="game.combat">第 {{ game.combat.round }} 轮<span>{{ game.inCombat ? `${game.combatActor?.name ?? '—'}的回合` : '结算完成' }}</span></div>
     </header>
-    <div v-if="!game.isReady" class="empty-state" role="status">正在恢复战斗…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在恢复战斗…" }}</div>
     <template v-else-if="game.combat">
       <section class="initiative" aria-label="行动顺序">
         <span class="initiative-label">行动顺序</span>

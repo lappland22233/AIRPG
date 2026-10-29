@@ -25,7 +25,7 @@ import type {
   WorldStory,
 } from "@/types";
 import { DEFAULT_ATTRIBUTES } from "@/modules/world/world-schema";
-import { maxOutputTokensForTask, modelNameForTask, requireAiConfigForWorld } from "./ai-config-resolver";
+import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask, requireAiConfigForWorld } from "./ai-config-resolver";
 import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
@@ -466,6 +466,7 @@ async function callGenerationModel(
   ];
   let responseText = "";
   let localParse = "尚未收到模型响应";
+  let responseUsage: TokenUsage | undefined;
   try {
     const response = await managedChat(
       adapter,
@@ -474,7 +475,7 @@ async function callGenerationModel(
         messages,
         temperature: Math.min(GENERATION_TEMPERATURE, config.temperature ?? GENERATION_TEMPERATURE),
         topP: config.topP,
-        reasoningEffort: config.reasoningEffort,
+        reasoningEffort: reasoningEffortForTask(config, "worldGen"),
         maxTokens: maxOutputTokensForTask(config, "worldGen"),
         jsonMode: true,
         stream: false,
@@ -489,6 +490,7 @@ async function callGenerationModel(
       { maxRetries: 2 },
     );
     responseText = response.content;
+    responseUsage = response.usage;
 
     // 先解析再记成功日志：否则「返回不可解析内容」会同时留下成功与失败两条日志（同一次调用记两笔）
     let payload: unknown;
@@ -527,7 +529,7 @@ async function callGenerationModel(
       modelName: modelNameForTask(config, "worldGen"),
       promptVersion: WORLD_GEN_PROMPT_VERSION,
       channel: "world-gen",
-      usage: {},
+      usage: responseUsage ?? {},
       durationMs: Date.now() - startedAt,
       status: aiError.type === "aborted" ? "aborted" : aiError.type === "timeout" ? "timeout" : "error",
       retryCount: 0,

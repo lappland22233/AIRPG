@@ -110,6 +110,7 @@ function runRetrieval(): void {
     questIds: [],
     locationIds: [],
     currentSeq: game.lastEventSeq,
+    currentWorldTime: game.worldTime,
     topK: 20,
   });
   retrievalHits.value = result.hits;

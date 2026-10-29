@@ -12,7 +12,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
 import { favorabilityOf, favorabilityTier } from "@/modules/relations/favorability";
 import { findPlayer } from "@/modules/engine/state-utils";
-import { buildStoryBaseline, buildStoryProgress } from "../story-direction";
+import { buildStoryBaseline, buildStoryProgress, playerAgencyRules, worldAuthorNotes } from "../story-direction";
 
 export type PromptMessage = import("@/types/ai").ChatMessage;
 
@@ -69,6 +69,8 @@ export function worldRulesSection(state: GameState): string {
     "",
     buildStoryBaseline(state),
     "",
+    playerAgencyRules(state),
+    worldAuthorNotes(state),
     `【叙事配置】语言 ${world.narrativeConfig.language}；长度 ${narrationLengthTarget(state)} 字；节奏 ${world.narrativeConfig.pacing}；冲突强度 ${world.narrativeConfig.conflictIntensity}`,
   ];
   return lines.join("\n");
@@ -108,6 +110,8 @@ export function worldBriefSection(state: GameState): string {
     world.description,
     `时代：${world.era || "未设定"}；地理：${world.geography || "未设定"}；社会结构：${world.socialStructure || "未设定"}`,
     `科技：${world.lore.techLevel || "未设定"}；语言：${world.narrativeConfig.language}`,
+    playerAgencyRules(state),
+    worldAuthorNotes(state),
     world.lore.naturalLaws.length > 0 ? `法则：${world.lore.naturalLaws.slice(0, 4).join("；")}` : "",
     world.lore.supernaturalRules.length > 0
       ? `超自然：${world.lore.supernaturalRules.slice(0, 4).join("；")}`
@@ -304,9 +308,9 @@ export function referenceRules(state: GameState): string[] {
     "- 引用必须使用本轮权威状态快照中的既有 **id**（地点/角色/物品/任务），不要写名字或自造 id；" +
       "要给世界添新东西时，先用 LOCATION_ADDED / NPC_ADDED / ITEM_ADDED 把它落地，再在后续事件里引用它的 id。",
     "- 数值字段直接写数字（`\"amount\": 25` 而不是 `\"25\"`）；载荷里多写的字段会被忽略，不必为此担心。",
-    "- 即兴空间：按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、ITEM_ADDED（新物品）、" +
-      "COMPANION_RECRUITED（招募）、COMPANION_SUMMONED（召唤）——只要符合世界观并给出理由即可；" +
-      "同时不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
+    state.world.godMode?.enabled
+      ? "- 玩家可以改写世界观与剧情；新实体或实际状态变化仍须通过合法事件，不可将未提交的变化当作既成事实。"
+      : "- 即兴空间：按需提议 LOCATION_ADDED（新地点）、NPC_ADDED（新角色）、ITEM_ADDED（新物品）、COMPANION_RECRUITED（招募）、COMPANION_SUMMONED（召唤）——只要符合世界观并给出理由即可；同时不要凭空改写已有设定（已死的人不会复活、没有魔法的世界不会突然出现法术）。",
   ];
 }
 

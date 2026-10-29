@@ -59,14 +59,14 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   {
     type: "ITEM_ACQUIRED",
     description: "获得物品",
-    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, source: str }, ["itemId", "quantity"]),
+    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, source: str, transferFrom: idStr }, ["itemId", "quantity"]),
     importance: "A",
     defaultTier: "conditional",
   },
   {
     type: "ITEM_REMOVED",
     description: "失去物品",
-    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, reason: str }, ["itemId", "quantity"]),
+    payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, reason: str, transferTo: idStr }, ["itemId", "quantity"]),
     importance: "A",
     defaultTier: "conditional",
   },

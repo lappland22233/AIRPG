@@ -240,6 +240,7 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
   switch (event.type) {
     case "ITEM_ACQUIRED":
     case "ITEM_REMOVED": {
+      if (p.transferFrom !== undefined || p.transferTo !== undefined) return fail("物品实例转移只允许由交易引擎生成");
       const itemId = String(p.itemId ?? "");
       const def = state.world.items.find((i) => i.id === itemId);
       if (!def) return fail(`物品不存在：${itemId}`);

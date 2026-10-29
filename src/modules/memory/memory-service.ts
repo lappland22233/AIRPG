@@ -25,6 +25,29 @@ export interface MemoryCommitResult {
   superseded: Array<{ oldId: string; newId: string }>;
 }
 
+/** Only replace another version of the same fact, never unrelated history. */
+function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
+  if (old.category !== input.category || old.factKind !== (input.factKind ?? "certain")) return false;
+  const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
+  switch (input.category) {
+    case "death":
+    case "quest":
+    case "promise":
+    case "item":
+      return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds);
+    case "faction":
+    case "knowledge":
+      return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds)
+        && sameIds(old.relatedEntityIds, input.relatedEntityIds ?? []);
+    case "relationship":
+      return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds)
+        && old.tags[1] === input.tags?.[1];
+    default:
+      // Story and unknown plugin categories do not define a stable fact key.
+      return false;
+  }
+}
+
 export class MemoryService {
   readonly index = new MemoryIndex();
   private activeScope: { worldId: string; timelineId: string } | null = null;
@@ -45,7 +68,7 @@ export class MemoryService {
 
   /**
    * 提交后抽取：从新事件生成记忆并持久化。
-   * 冲突处理：同主体+同类别的 active 记忆 → 旧记忆 superseded（保留历史来源）。
+   * 冲突处理：具有相同事实身份的 active 记忆 → 旧记忆 superseded（保留历史来源）。
    */
   async onEventsCommitted(
     worldId: string,
@@ -63,12 +86,9 @@ export class MemoryService {
       .filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId);
 
     for (const input of inputs) {
-      // 冲突检测：同主体 + 同类别 + 同 factKind 的 active 记忆视为旧事实
+      // 只取代同一事实的旧版本，不能因为共有一个主体就覆盖不同事件。
       const conflicting = timelineMemories.filter(
-        (m) =>
-          m.status === "active" &&
-          m.category === input.category &&
-          m.subjectIds.some((s) => input.subjectIds.includes(s)),
+        (m) => m.status === "active" && sameFact(m, input),
       );
 
       const record: MemoryRecord = {
@@ -90,12 +110,11 @@ export class MemoryService {
 
       for (const old of conflicting) {
         if (old.id === record.id) continue;
+        old.status = "superseded";
+        old.supersededBy = record.id;
+        old.validUntil = old.validUntil ?? record.validFrom;
         if (this.isActiveScope(worldId, timelineId)) {
-          this.index.supersede(old.id, record.id);
-        } else {
-          old.status = "superseded";
-          old.supersededBy = record.id;
-          old.validUntil = old.validUntil ?? Date.now();
+          this.index.supersede(old.id, record.id, record.validFrom);
         }
         await memoriesRepository.put(old);
         superseded.push({ oldId: old.id, newId: record.id });
@@ -149,10 +168,9 @@ export class MemoryService {
       const queryMagnitude = magnitude(vector);
       if (queryMagnitude === 0) return lexical;
 
-      const vectorIds = new Set(vectorMemories.map((memory) => memory.id));
       const hits: RetrievalHit[] = vectorMemories.flatMap((memory) => {
         const embedding = memory.embedding!;
-        if (embedding.length !== vector.length || (memory.validUntil !== undefined && memory.validUntil <= query.currentSeq)) return [];
+        if (embedding.length !== vector.length || (query.currentWorldTime !== undefined && memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime)) return [];
         const denominator = queryMagnitude * magnitude(embedding);
         if (denominator === 0) return [];
         const semanticRelevance = Math.max(0, Math.min(1, dot(vector, embedding) / denominator));
@@ -164,6 +182,7 @@ export class MemoryService {
           breakdown: { ...(prior?.breakdown ?? { relevance: 0, importance: memory.importance, recency: 0, causalRelevance: 0, entityMatch: 0 }), semanticRelevance },
         }];
       });
+      const vectorIds = new Set(hits.map((hit) => hit.memory.id));
       for (const hit of lexical.hits) if (!vectorIds.has(hit.memory.id)) hits.push(hit);
       hits.sort((left, right) => right.score - left.score);
       return {

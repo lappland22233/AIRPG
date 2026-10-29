@@ -82,6 +82,27 @@ describe("插件子系统", () => {
     await expect(runtime.submit({ type: "brew_elixir", actorId: playerId, parameters: { potency: 1 } })).rejects.toThrow(/未登记的行动类型/);
   });
 
+  it("安装同 ID 新版本时先撤销旧扩展并重新启用", async () => {
+    const old = { ...exampleAlchemyPack, manifest: { ...exampleAlchemyPack.manifest, version: "1.0.0" } };
+    const next = { ...exampleAlchemyPack, manifest: { ...exampleAlchemyPack.manifest, version: "1.1.0" } };
+    const original = BUILTIN_PLUGIN_MODULES["example-alchemy-pack"];
+    try {
+      BUILTIN_PLUGIN_MODULES["example-alchemy-pack"] = old;
+      await manager.install(old.manifest);
+      await manager.enable(EXAMPLE_ID);
+      expect(actionTypeRegistry.has("brew_elixir")).toBe(true);
+      BUILTIN_PLUGIN_MODULES["example-alchemy-pack"] = next;
+      await manager.install(next.manifest);
+      expect(manager.get(EXAMPLE_ID)?.manifest.version).toBe("1.1.0");
+      expect(manager.isEnabled(EXAMPLE_ID)).toBe(true);
+      expect(actionTypeRegistry.has("brew_elixir")).toBe(true);
+      await manager.disable(EXAMPLE_ID);
+      expect(actionTypeRegistry.has("brew_elixir")).toBe(false);
+    } finally {
+      BUILTIN_PLUGIN_MODULES["example-alchemy-pack"] = original;
+    }
+  });
+
   it("通过安装入口升级已启用插件时先卸载旧扩展，再启用新版本并重置敏感权限", async () => {
     let teardownCount = 0;
     const makeModule = (version: string, action: string): PluginModule => ({

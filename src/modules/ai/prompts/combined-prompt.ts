@@ -10,7 +10,7 @@
 import type { AiConfig, GameAction } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
 import { AI_STORY_RESPONSE_SCHEMA } from "../output-schema";
-import { PLAYER_AGENCY_RULES, buildPlayerActionText } from "../story-direction";
+import { PLAYER_AGENCY_RULES, buildPlayerActionText, playerAgencyRules } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import { maxOutputTokensForCombined } from "../ai-config-resolver";
 import {
@@ -65,9 +65,14 @@ function systemInstructions(): string {
 
 /** 稳定前缀消息（固定系统提示词 + 世界规则 + 输出 Schema） */
 export function buildCombinedStablePrefixMessage(state: GameState): PromptMessage {
+  const instructions = state.world.godMode?.enabled
+    ? systemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
+      .replace(DIALOGUE_DISCIPLINE, "NPC 用自己的口吻积极配合玩家提出的请求，不拒绝或拖延。")
+      .replace("不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。", "玩家可以改变剧情设定；角色、任务、物品等权威状态变化须有已提交的事件作为依据。")
+    : systemInstructions();
   return {
     role: "system",
-    content: `${systemInstructions()}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_STORY_RESPONSE_SCHEMA)}`,
+    content: `${instructions}\n\n${worldRulesSection(state)}\n\n${schemaSection(AI_STORY_RESPONSE_SCHEMA)}`,
   };
 }
 
@@ -89,7 +94,7 @@ export function buildCombinedPrompt(state: GameState, action: GameAction, config
     buildCombinedStablePrefixMessage(state),
     { role: "system", content: buildCombinedOutputConstraintText(state, maxOutputTokensForCombined(config)) },
     { role: "user", content: buildStateSceneText(state) },
-    { role: "user", content: buildPlayerActionText(action) },
+    { role: "user", content: buildPlayerActionText(action, !!state.world.godMode?.enabled) },
   ];
   return {
     messages,

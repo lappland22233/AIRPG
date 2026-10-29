@@ -34,9 +34,9 @@ export function scoreMemory(
   // 重要性：连续值
   const importance = Math.min(1, Math.max(0, memory.importance));
 
-  // 新近度：以 validFrom 相对当前 seq 的时间距离（世界时间为分钟）
-  const age = Math.max(0, query.currentSeq - memory.validFrom);
-  const recency = 1 - normalize01(age, 0, 60 * 24 * 30); // 30 天世界时间衰减
+  // validFrom 与 currentWorldTime 均为世界时间（分钟）。旧调用者未提供时使用中性分数。
+  const recency = query.currentWorldTime === undefined ? 0.5
+    : 1 - normalize01(Math.max(0, query.currentWorldTime - memory.validFrom), 0, 60 * 24 * 30);
 
   // 因果相关：与当前场景实体/任务的关联（同主体或同任务）
   const sceneIds = new Set([...query.entityIds, ...query.questIds, ...query.locationIds]);
@@ -69,7 +69,7 @@ export function retrieve(
       excluded.push({ memoryId: memory.id, reason: `状态为 ${memory.status}` });
       continue;
     }
-    if (memory.validUntil !== undefined && memory.validUntil <= query.currentSeq) {
+    if (query.currentWorldTime !== undefined && memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime) {
       excluded.push({ memoryId: memory.id, reason: "已过有效期" });
       continue;
     }

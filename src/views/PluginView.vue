@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { Puzzle, Power, PowerOff, Trash2, RefreshCw, ShieldCheck, ShieldAlert, Download, Activity } from "@lucide/vue";
 import { useToast } from "@/app/composables/useToast";
 import { BUILTIN_PLUGIN_MODULES } from "@/modules/plugin/builtin";
@@ -28,6 +28,39 @@ const manifestUrl = ref("");
 const externalExecutionMode = ref<"sandbox" | "trusted-main">("sandbox");
 /** 待确认的外链插件安装（完全信任） */
 const pendingTrust = ref<{ manifest: Record<string, unknown>; name: string; entry: string; version: string; executionMode: "sandbox" | "trusted-main" } | null>(null);
+const trustDialog = ref<HTMLElement | null>(null);
+let trustTrigger: HTMLElement | null = null;
+
+watch(pendingTrust, async (pending) => {
+  if (pending) {
+    trustTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    await nextTick();
+    trustDialog.value?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+  } else {
+    await nextTick();
+    trustTrigger?.focus();
+    trustTrigger = null;
+  }
+});
+
+function onTrustDialogKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape" && !busy.value) {
+    event.preventDefault();
+    pendingTrust.value = null;
+    return;
+  }
+  if (event.key !== "Tab" || !trustDialog.value) return;
+  const focusable = [...trustDialog.value.querySelectorAll<HTMLElement>('button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])')];
+  if (!focusable.length) { event.preventDefault(); return; }
+  const current = focusable.indexOf(document.activeElement as HTMLElement);
+  if (event.shiftKey && current <= 0) {
+    event.preventDefault();
+    focusable[focusable.length - 1].focus();
+  } else if (!event.shiftKey && (current === -1 || current === focusable.length - 1)) {
+    event.preventDefault();
+    focusable[0].focus();
+  }
+}
 
 const installedIds = computed(() => new Set(instances.value.map((i) => i.id)));
 const installableBuiltins = computed(() =>
@@ -336,8 +369,8 @@ async function confirmTrustInstall(): Promise<void> {
 
     <transition name="fade">
       <div v-if="pendingTrust" class="modal-mask" @click.self="pendingTrust = null">
-        <div class="modal panel" role="dialog" aria-modal="true">
-          <h3>外链插件信任确认</h3>
+        <div ref="trustDialog" class="modal panel" role="dialog" aria-modal="true" aria-labelledby="plugin-trust-title" @keydown="onTrustDialogKeydown">
+          <h3 id="plugin-trust-title">外链插件信任确认</h3>
           <p>
             即将安装外链插件 <strong>{{ pendingTrust.name }}</strong>，入口：
             <code>{{ pendingTrust.entry }}</code> · v{{ pendingTrust.version }} · {{ pendingTrust.executionMode === 'trusted-main' ? '可信主页面执行' : 'iframe 沙箱' }}

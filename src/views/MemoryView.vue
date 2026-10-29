@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
+import { useRoute } from "vue-router";
 import { Search, Brain, ShieldCheck, Filter, Info, Sparkles, Eye, Tag, Link2, Trash2 } from "@lucide/vue";
 import { memoryService } from "@/modules/memory/memory-service";
 import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
@@ -7,6 +8,7 @@ import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { useWorldStore } from "@/app/stores/world";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { mainTimelineId } from "@/modules/save/save-query";
+import { routeTimeline } from "@/app/timeline-route";
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
 import { useToast } from "@/app/composables/useToast";
 import { EventStore } from "@/modules/engine/event-store";
@@ -28,6 +30,7 @@ import { formatDateTime } from "@/utils/format";
 type NarrativeConflictDiagnostic = NonNullable<NonNullable<RequestLog["diagnostics"]>["narrativeConflicts"]>[number];
 
 const worldStore = useWorldStore();
+const route = useRoute();
 const { showError, showSuccess } = useToast();
 const keywordInput = ref("");
 const entityFilter = ref("");
@@ -65,14 +68,17 @@ function reflectionFor(report: RequestLog, conflictId: string) {
   return report.diagnostics?.narrativeConflictReflections?.find((item) => item.conflictId === conflictId);
 }
 
-async function loadSelectedWorld(worldId: string): Promise<void> {
+async function loadSelectedWorld(worldId: string, timelineId = mainTimelineId(worldId)): Promise<void> {
   const selected = worldStore.worlds.find((item) => item.id === worldId);
   if (!selected) return;
   activeWorldId.value = selected.id;
-  activeTimelineId.value = mainTimelineId(selected.id);
+  activeTimelineId.value = timelineId;
   loading.value = true;
   try {
-    const runtime = await GameRuntime.load(selected.id, mainTimelineId(selected.id));
+    const meta = await timelinesRepository.get(timelineId);
+    if (meta && meta.worldId !== selected.id) throw new Error("所选时间线不属于此世界");
+    if (!meta && timelineId !== mainTimelineId(selected.id)) throw new Error("所选时间线不存在");
+    const runtime = await GameRuntime.load(selected.id, timelineId);
     if (runtime) {
       activeTimelineId.value = runtime.timelineId;
       await memoryService.load(selected.id, runtime.timelineId);
@@ -94,8 +100,9 @@ async function loadSelectedWorld(worldId: string): Promise<void> {
 
 onMounted(async () => {
   await worldStore.loadWorlds();
-  const world = worldStore.worlds[0];
-  if (world) await loadSelectedWorld(world.id);
+  const routeWorldId = typeof route.params.worldId === "string" ? route.params.worldId : undefined;
+  const world = worldStore.worlds.find(item => item.id === routeWorldId) ?? worldStore.worlds[0];
+  if (world) await loadSelectedWorld(world.id, routeWorldId === world.id ? routeTimeline(route, world.id) : mainTimelineId(world.id));
 });
 
 async function refreshCorrectionState(): Promise<void> {
@@ -177,6 +184,7 @@ async function runSearch(): Promise<void> {
     questIds: [...state.quests.values()].filter((q) => q.status === "active").map((q) => q.id),
     locationIds: [],
     currentSeq: state.lastEventSeq,
+    currentWorldTime: state.worldTime,
     topK: 20,
   });
   hits.value = result.hits;

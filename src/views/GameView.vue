@@ -21,6 +21,7 @@ import {
   Compass,
 } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 import type { TradeDeal } from "@/modules/ai/trade-service";
 import type { CombatMode } from "@/types/combat-session";
 import { useTutorialStore } from "@/app/stores/tutorial";
@@ -29,6 +30,7 @@ import { useToast } from "@/app/composables/useToast";
 import PluginPanelHost from "@/components/plugin/PluginPanelHost.vue";
 import TokenUsagePanel from "@/components/game/TokenUsagePanel.vue";
 import LootPanel from "@/components/game/LootPanel.vue";
+import GodModePanel from "@/components/game/GodModePanel.vue";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
 import RecommendedActions from "@/components/guidance/RecommendedActions.vue";
@@ -130,19 +132,14 @@ async function keepCombatInDedicatedView(): Promise<void> {
   }
 }
 
-onMounted(async () => {
-  await game.ensureGame(worldId.value);
-  await keepCombatInDedicatedView();
-});
-
 watch(() => game.inCombat, () => void keepCombatInDedicatedView(), { flush: "post" });
 
-watch(worldId, async (id) => {
+watch([worldId, () => route.query.timeline], async ([id]) => {
   if (id) {
-    await game.ensureGame(id);
+    await game.ensureGame(id, routeTimeline(route, id));
     await keepCombatInDedicatedView();
   }
-});
+}, { immediate: true });
 
 const consumables = computed(() =>
   (game.player?.inventory ?? [])
@@ -448,6 +445,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <li v-for="q in game.activeQuests" :key="q.id">{{ q.title }}</li>
           <li v-if="game.activeQuests.length === 0" class="hint">暂无</li>
         </ul>
+        <GodModePanel />
       </aside>
 
       <!-- 中栏：叙事流 -->
@@ -651,32 +649,32 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </template>
           <template v-else>
             <div class="chips">
-              <select v-model="tradeNpcId" class="select">
+              <select v-model="tradeNpcId" class="select" aria-label="交易对象">
                 <option :value="null">选择 NPC</option>
                 <option v-for="n in game.npcsHere" :key="`t-${n.id}`" :value="n.id">{{ n.name }}</option>
               </select>
-              <select v-model="tradeWantId" class="select">
+              <select v-model="tradeWantId" class="select" aria-label="想要的物品">
                 <option :value="null">我想要的物品</option>
                 <option v-for="i in game.world?.items ?? []" :key="`w-${i.id}`" :value="i.id">{{ i.name }}</option>
               </select>
-              <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" />
-              <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" />
-              <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" />
+              <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" aria-label="想要的物品数量" />
+              <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" aria-label="愿意支付的金币" />
+              <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" aria-label="愿意提供的服务" />
               <button class="btn btn-sm" :disabled="!tradeNpcId || game.submitting || tradeNegotiating" @click="negotiate">
                 <Sparkles :size="13" /> {{ tradeNegotiating ? "协商中…" : "协商" }}
               </button>
             </div>
             <div class="chips">
-              <input v-model="tradeWantText" class="input" placeholder="想要的物品（可直接打字，如「半截麻绳」）" />
+              <input v-model="tradeWantText" class="input" placeholder="想要的物品（可直接打字，如「半截麻绳」）" aria-label="描述想要的物品" />
             </div>
             <div class="chips">
-              <select v-model="tradeWantNpcId" class="select">
+              <select v-model="tradeWantNpcId" class="select" aria-label="想要同行的人">
                 <option :value="null">或者，想要一个人（选在场的人）</option>
                 <option v-for="n in game.npcsHere.filter((x) => x.id !== tradeNpcId)" :key="`tn-${n.id}`" :value="n.id">
                   {{ n.name }}
                 </option>
               </select>
-              <input v-model="tradeWantCharDesc" class="input" placeholder="或描述这个人（如「你们这儿的猫娘」）" />
+              <input v-model="tradeWantCharDesc" class="input" placeholder="或描述这个人（如「你们这儿的猫娘」）" aria-label="描述想要同行的人" />
             </div>
             <p v-if="tradeError" class="error-text"><AlertTriangle :size="13" /> {{ tradeError }}</p>
             <p class="hint">AI 会按世界观与对方性格接受、还价或拒绝；条款里的物权转移仍由引擎校验（物品/金币必须真实持有）。</p>

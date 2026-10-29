@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText, ListOrdered } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
+import { routeTimeline } from "@/app/timeline-route";
 import { loadTimelineEvents } from "@/modules/save/save-query";
 import type { GameEvent } from "@/types";
 
@@ -13,7 +14,7 @@ const events = ref<GameEvent[]>([]);
 const tab = ref<"narrative" | "events">("narrative");
 
 async function loadEvents(): Promise<void> {
-  await game.ensureGame(worldId.value);
+  await game.ensureGame(worldId.value, routeTimeline(route, worldId.value));
   if (game.timelineId) {
     events.value = (await loadTimelineEvents(game.timelineId)).sort((a, b) => b.seq - a.seq);
   }
@@ -36,7 +37,7 @@ watch(() => game.revision, () => {
       </div>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state">正在加载…</div>
+    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <section v-if="tab === 'narrative'" class="panel">

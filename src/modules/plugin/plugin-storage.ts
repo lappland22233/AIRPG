@@ -5,6 +5,10 @@
 
 import type { PluginStorage } from "@/types";
 import type { WorldId } from "@/types/common";
+import type { PluginDataRecord } from "@/types/plugin";
+import { requestToPromise, runInTransaction } from "@/db/indexed-db";
+import { deepClone } from "@/db/clone";
+import { PLUGIN_DATA_LIMITS, pluginDataSize } from "./storage-limits";
 import {
   pluginDataRepository,
   pluginDataId,
@@ -29,7 +33,9 @@ function scopedStorage(pluginId: string, worldId: WorldId): PluginStorage {
       return record?.value as T | undefined;
     },
     async set<T = unknown>(key: string, value: T): Promise<void> {
-      await pluginDataRepository.put({
+      if (!key || key.length > PLUGIN_DATA_LIMITS.maxKeyLength) throw new Error("插件数据键为空或过长");
+      if (pluginDataSize(value) > PLUGIN_DATA_LIMITS.maxValueBytes) throw new Error("插件数据值超过大小限制");
+      const record: PluginDataRecord = {
         id: id(key),
         pluginId,
         key,
@@ -37,6 +43,18 @@ function scopedStorage(pluginId: string, worldId: WorldId): PluginStorage {
         dataSchemaVersion: 1,
         value,
         updatedAt: Date.now(),
+      };
+      await runInTransaction(["pluginData"], "readwrite", async (tx) => {
+        const store = tx.objectStore("pluginData");
+        const records = await requestToPromise(store.index("worldId").getAll(worldId) as IDBRequest<PluginDataRecord[]>);
+        const next = [...records.filter((old) => old.id !== record.id), record];
+        if (new Set(next.map((item) => item.pluginId)).size > PLUGIN_DATA_LIMITS.maxPlugins ||
+            next.length > PLUGIN_DATA_LIMITS.maxTotalKeys ||
+            next.filter((item) => item.pluginId === pluginId).length > PLUGIN_DATA_LIMITS.maxKeysPerPlugin ||
+            next.reduce((sum, item) => sum + pluginDataSize(item.value), 0) > PLUGIN_DATA_LIMITS.maxTotalBytes) {
+          throw new Error("插件数据超过存档导入限额");
+        }
+        store.put(deepClone(record));
       });
     },
     async delete(key: string): Promise<void> {

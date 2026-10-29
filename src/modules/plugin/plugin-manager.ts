@@ -187,8 +187,7 @@ export class PluginManager {
       if (this.instances.has(conflict)) throw new Error(`与已安装插件冲突：${conflict}`);
     }
 
-    // Installing a new version through the UI is an upgrade, not a second
-    // installation. Tear down active registrations before replacing it.
+    // 重装其他版本必须走升级生命周期，先撤销旧扩展再启用新版本。
     if (existing) return this.upgrade(manifest, { ...options, executionMode });
 
     const granted = manifest.permissions.filter((p) => !SENSITIVE_PERMISSIONS.has(p));

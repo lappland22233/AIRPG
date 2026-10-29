@@ -153,6 +153,10 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
         if (!entry || typeof entry !== "object") { err(path, "初始技能必须为对象"); continue; }
         const skill = world.skills.find((candidate) => candidate.id === entry.skillId);
         if (!skill) err(`${path}.skillId`, `初始技能不存在：${entry.skillId}`);
+        if (skill?.type === "active") {
+          if (skill.damageMultiplier === undefined && !(skill.effects?.length)) warn(`${path}.skillId`, `初始技能 ${skill.name} 没有可执行效果，请修改效果或取消设为初始技能`);
+          if (skill.effects?.some((effect) => effect.kind === "custom" || (effect.kind === "attributeBonus" && !effect.temporary))) warn(`${path}.skillId`, `初始技能 ${skill.name} 包含暂不支持的效果，请修改效果或取消设为初始技能`);
+        }
         if (learned.has(entry.skillId)) err(`${path}.skillId`, "初始技能重复");
         learned.add(entry.skillId);
         if (!Number.isInteger(entry.level) || entry.level < 1 || (skill && entry.level > skill.maxLevel)) err(`${path}.level`, "初始技能等级须为技能等级上限内的正整数");

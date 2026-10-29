@@ -21,6 +21,10 @@ function removeSkill(skillId: string): void {
 function isInitial(skillId: string): boolean {
   return model.value.initialSkills?.some((entry) => entry.skillId === skillId) ?? false;
 }
+function unsupportedInitial(skill: SkillDefinition): boolean {
+  return skill.type !== "active" || (skill.damageMultiplier === undefined && !(skill.effects?.length)) ||
+    !!skill.effects?.some((effect) => effect.kind === "custom" || effect.kind === "attributeBonus" && !effect.temporary);
+}
 function setInitial(skill: SkillDefinition, checked: boolean): void {
   model.value.initialSkills ??= [];
   model.value.initialSkills = model.value.initialSkills.filter((entry) => entry.skillId !== skill.id);
@@ -73,7 +77,8 @@ function setTarget(skill: SkillDefinition, event: Event): void {
       </div>
       <label>说明<textarea v-model="skill.description" class="input" rows="2" /></label>
       <p v-if="skill.type === 'passive'" class="hint">此技能为被动类型，目前只保留定义，不能主动施放。</p>
-      <label class="check"><input type="checkbox" :checked="isInitial(skill.id)" :disabled="skill.type !== 'active'" @change="setInitial(skill, ($event.target as HTMLInputElement).checked)" />开局学会（1 级）</label>
+      <label class="check"><input type="checkbox" :checked="isInitial(skill.id)" :disabled="unsupportedInitial(skill) && !isInitial(skill.id)" @change="setInitial(skill, ($event.target as HTMLInputElement).checked)" />开局学会（1 级）</label>
+      <p v-if="unsupportedInitial(skill)" class="hint">请先配置可执行的主动技能效果，才能设为初始技能。</p>
       <label class="check"><input v-model="skill.trainable" type="checkbox" :disabled="skill.type !== 'active'" />允许自由学习和逐级提升（无资源消耗，每次消耗一次行动）</label>
       <label class="check"><input type="checkbox" :checked="!!skill.cost" @change="toggleCost(skill, ($event.target as HTMLInputElement).checked)" />消耗资源</label>
       <div v-if="skill.cost" class="field-grid">

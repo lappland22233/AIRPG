@@ -470,18 +470,46 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const c = requireCharacter(state, ownerId);
       const itemId = String(p.itemId);
       const quantity = Number(p.quantity);
+      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10000) throw new Error("applyEvents: 物品数量必须为 1 到 10000 的整数");
       const def = state.world.items.find((i) => i.id === itemId);
       const maxStack = def?.maxStack ?? 99;
       const instanceId = String(p.instanceId ?? uuid());
+      if (typeof p.transferFrom === "string") {
+        const instance = state.itemInstances.get(instanceId);
+        if (quantity !== 1 || !instance || instance.itemId !== itemId || instance.ownerId !== null) throw new Error("applyEvents: 转移物品实例不存在或不匹配");
+        instance.ownerId = ownerId;
+        instance.history.push({ eventId: event.id, note: `从 ${p.transferFrom} 接收`, at: state.worldTime });
+        c.inventory.push({ itemId, instanceId, quantity: 1, ...(instance.durability === undefined ? {} : { durability: instance.durability }) });
+        break;
+      }
       const stackable = !def?.unique && maxStack > 1;
-      const existing = stackable ? c.inventory.find((s) => s.itemId === itemId && !s.instanceId && s.quantity < maxStack) : undefined;
-      if (existing) {
-        existing.quantity += quantity;
+      if (stackable) {
+        let remaining = quantity;
+        for (const slot of c.inventory) {
+          if (slot.itemId !== itemId || slot.instanceId || slot.quantity >= maxStack) continue;
+          const added = Math.min(remaining, maxStack - slot.quantity);
+          slot.quantity += added;
+          remaining -= added;
+          if (remaining <= 0) break;
+        }
+        while (remaining > 0) {
+          const added = Math.min(remaining, maxStack);
+          c.inventory.push({ itemId, quantity: added });
+          remaining -= added;
+        }
       } else {
-        // 不可堆叠/唯一物品：槽位携带 instanceId，可追溯
-        c.inventory.push({ itemId, instanceId: stackable ? undefined : instanceId, quantity });
+        // One independently equippable instance per non-stackable item. The first ID
+        // remains the one recorded in the event; subsequent IDs are replay-stable.
+        for (let i = 0; i < quantity; i++) {
+          const id = i === 0 ? instanceId : `${instanceId}:item:${i}`;
+          c.inventory.push({ itemId, instanceId: id, quantity: 1 });
+          state.itemInstances.set(id, { id, itemId, worldId: state.worldId, timelineId: state.timelineId,
+            ownerId, quantity: 1, sourceEventId: event.id, acquiredAt: state.worldTime,
+            history: [{ eventId: event.id, note: "获得", at: state.worldTime }] });
+        }
       }
       // 始终登记实例记录（装备卸下、唯一物品追踪依赖它）
+      if (!stackable) break;
       const inst = state.itemInstances.get(instanceId);
       if (inst) {
         inst.quantity += quantity;
@@ -508,22 +536,52 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const c = requireCharacter(state, ownerId);
       const itemId = String(p.itemId);
       const quantity = Number(p.quantity ?? 1);
+      if (typeof p.transferTo === "string") {
+        const instanceId = String(p.instanceId ?? "");
+        if (!instanceId || quantity !== 1 || !state.characters.has(p.transferTo)) throw new Error("applyEvents: 物品转移参数非法");
+        let slotIndex = c.inventory.findIndex((slot) => slot.itemId === itemId && slot.instanceId === instanceId && slot.quantity === 1);
+        if (slotIndex < 0 && !state.itemInstances.has(instanceId)) slotIndex = c.inventory.findIndex((slot) => slot.itemId === itemId && !slot.instanceId && slot.quantity === 1);
+        if (slotIndex < 0) throw new Error(`applyEvents: 转移物品不在背包中 ${itemId}`);
+        const [slot] = c.inventory.splice(slotIndex, 1);
+        let instance = state.itemInstances.get(instanceId);
+        if (instance && (instance.ownerId !== ownerId || instance.itemId !== itemId || instance.quantity !== 1)) throw new Error("applyEvents: 转移物品实例与持有者不匹配");
+        if (!instance) {
+          instance = { id: instanceId, itemId, worldId: state.worldId, timelineId: state.timelineId, ownerId,
+            quantity: 1, sourceEventId: event.id, acquiredAt: state.worldTime,
+            history: [{ eventId: event.id, note: "旧库存实例化", at: state.worldTime }] };
+          state.itemInstances.set(instanceId, instance);
+        }
+        if (instance.durability === undefined && slot.durability !== undefined) instance.durability = slot.durability;
+        instance.ownerId = null;
+        instance.history.push({ eventId: event.id, note: `转交 ${p.transferTo}`, at: state.worldTime });
+        break;
+      }
       let remaining = quantity;
+      let stackedRemoved = 0;
       for (let i = c.inventory.length - 1; i >= 0 && remaining > 0; i--) {
         const slot = c.inventory[i];
         if (slot.itemId !== itemId) continue;
         const take = Math.min(slot.quantity, remaining);
         slot.quantity -= take;
         remaining -= take;
+        if (!slot.instanceId) stackedRemoved += take;
+        else {
+          const instance = state.itemInstances.get(slot.instanceId);
+          if (instance) {
+            instance.quantity -= take;
+            if (instance.quantity <= 0) state.itemInstances.delete(instance.id);
+          }
+        }
         if (slot.quantity <= 0) {
-          if (slot.instanceId) state.itemInstances.delete(slot.instanceId);
           c.inventory.splice(i, 1);
         }
       }
       if (remaining > 0) throw new Error(`applyEvents: 物品数量不足 ${itemId}`);
       // 同步递减实例记录（按 itemId 找最后登记的实例）
-      let toDecrement = quantity;
-      const instances = [...state.itemInstances.values()].filter((i) => i.itemId === itemId && i.ownerId === ownerId);
+      let toDecrement = stackedRemoved;
+      const instanceSlots = new Set(c.inventory.map((s) => s.instanceId).filter(Boolean));
+      const equipped = new Set(Object.values(c.equipment).filter(Boolean));
+      const instances = [...state.itemInstances.values()].filter((i) => i.itemId === itemId && i.ownerId === ownerId && !instanceSlots.has(i.id) && !equipped.has(i.id));
       for (let i = instances.length - 1; i >= 0 && toDecrement > 0; i--) {
         const inst = instances[i];
         const take = Math.min(inst.quantity, toDecrement);
@@ -539,6 +597,24 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       const slot = String(p.slot);
       const previous = c.equipment[slot];
       if (previous) c.inventory.push({ itemId: String(p.itemId), instanceId: previous, quantity: 1 });
+      if (!state.itemInstances.has(instanceId)) {
+        // Initial and legacy inventories may contain an equipment stack without
+        // instance IDs. Materialize exactly one item using the event's stable ID.
+        const itemId = String(p.itemId);
+        const stack = c.inventory.find((s) => s.itemId === itemId && !s.instanceId && s.quantity > 0);
+        if (!stack) throw new Error(`applyEvents: 装备不在背包中 ${itemId}`);
+        stack.quantity -= 1;
+        if (stack.quantity === 0) c.inventory.splice(c.inventory.indexOf(stack), 1);
+        const assigned = new Set([...c.inventory.map((s) => s.instanceId), ...Object.values(c.equipment)]);
+        const tracked = [...state.itemInstances.values()].find((i) => i.itemId === itemId && i.ownerId === c.id && i.quantity > 0 && !assigned.has(i.id));
+        if (tracked) {
+          tracked.quantity -= 1;
+          if (tracked.quantity === 0) state.itemInstances.delete(tracked.id);
+        }
+        state.itemInstances.set(instanceId, { id: instanceId, itemId, worldId: state.worldId,
+          timelineId: state.timelineId, ownerId: c.id, quantity: 1, sourceEventId: event.id,
+          acquiredAt: state.worldTime, history: [{ eventId: event.id, note: "装备", at: state.worldTime }] });
+      }
       c.equipment[slot] = instanceId;
       c.inventory = c.inventory.filter((s) => s.instanceId !== instanceId);
       recalc(state, c);

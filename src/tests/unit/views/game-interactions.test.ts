@@ -23,7 +23,7 @@ function button(root: Element, text: string): HTMLButtonElement { return [...roo
 function entry(id: string) { return { id, dialogue: [], narration: "长篇剧情", suggestedChoices: [] }; }
 
 function mountGame() {
-  mocks.route = reactive({ name: "game", params: { worldId: "world-1" } });
+  mocks.route = reactive({ name: "game", params: { worldId: "world-1" }, query: {} });
   mocks.game = reactive({
     isReady: true, loading: false, error: null, world: { locations: [], items: [], intro: null },
     player: { id: "player", locationId: "location-1", inventory: [], hp: 1, maxHp: 1, mp: 1, maxMp: 1, stamina: 1, maxStamina: 1, level: 1 },

@@ -35,10 +35,14 @@ function addNpc(): void {
   });
 }
 
-/** 改初始关系前先确保对象存在（避免 undefined 赋值后编辑器报错） */
-function ensureRelation(npc: NpcDefinition): NpcDefinition["initialRelationship"] {
-  if (!npc.initialRelationship) npc.initialRelationship = {};
-  return npc.initialRelationship;
+function setRelation(npc: NpcDefinition, key: "trust" | "hostility" | "respect" | "favorability", event: Event): void {
+  const value = (event.target as HTMLInputElement).value;
+  if (value === "") {
+    if (npc.initialRelationship) delete npc.initialRelationship[key];
+    return;
+  }
+  npc.initialRelationship ??= {};
+  npc.initialRelationship[key] = Number(value);
 }
 
 function removeNpc(id: string): void {
@@ -115,7 +119,8 @@ const companionCount = (): number => (model.value.npcs ?? []).filter((n) => n.is
           <label v-for="f in relationFields" :key="f.key" class="field narrow" :title="f.hint">
             <span class="label">{{ f.label }}</span>
             <input
-              v-model.number="ensureRelation(npc)![f.key]"
+              :value="npc.initialRelationship?.[f.key] ?? ''"
+              @input="setRelation(npc, f.key, $event)"
               class="input"
               type="number"
               min="-100"

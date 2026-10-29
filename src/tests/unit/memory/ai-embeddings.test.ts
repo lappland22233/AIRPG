@@ -88,4 +88,16 @@ describe("记忆语义向量", () => {
     expect((await memoriesRepository.get(oldWorldMemory.id))?.embeddingModelName).toBe("embed-model");
     expect(service.index.all().map((item) => item.id)).toEqual([currentWorldMemory.id]);
   });
+
+  it("零向量与维度不匹配的记录保留关键词检索结果", async () => {
+    const service = new MemoryService();
+    await memoriesRepository.putMany([
+      { ...memory("zero", "observatory zero"), embeddingModelName: "embed-model", embedding: [0, 0] },
+      { ...memory("dimension", "observatory dimension"), embeddingModelName: "embed-model", embedding: [1, 0, 0] },
+    ]);
+    await service.load("w1", "w1:main");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data: [{ embedding: [1, 0] }] }), { status: 200 })));
+    const result = await service.searchWithEmbeddings({ worldId: "w1", timelineId: "w1:main", entityIds: [], keywords: ["observatory"], questIds: [], locationIds: [], currentSeq: 10, currentWorldTime: 10, topK: 10 }, config);
+    expect(result.hits.map(hit => hit.memory.id).sort()).toEqual(["dimension", "zero"]);
+  });
 });

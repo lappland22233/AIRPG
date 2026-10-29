@@ -87,7 +87,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
         </nav>
         <div v-else class="combat-mode"><Swords :size="17" /><strong>战斗模式</strong><span>第 {{ game.combat?.round ?? 1 }} 回合</span></div>
         <div class="topbar-actions">
-          <RouterLink v-if="isGameSubPage" :to="`/game/${gameWorldId}`" class="btn btn-ghost btn-sm back-to-game"><ArrowLeft :size="15" /> 返回冒险</RouterLink>
+          <RouterLink v-if="isGameSubPage" :to="{ name: 'game', params: { worldId: gameWorldId }, query: typeof route.query.timeline === 'string' ? { timeline: route.query.timeline } : {} }" class="btn btn-ghost btn-sm back-to-game"><ArrowLeft :size="15" /> 返回冒险</RouterLink>
           <button class="btn btn-ghost btn-icon" :aria-label="settings.theme === 'dark' ? '切换到浅色主题' : '切换到暗色主题'" @click="settings.toggleTheme()"><Sun v-if="settings.theme === 'dark'" :size="18" /><Moon v-else :size="18" /></button>
           <button v-if="!combatLocked" ref="menuButton" class="btn btn-ghost btn-icon mobile-menu-button" aria-label="打开菜单" aria-controls="mobile-navigation" :aria-expanded="mobileNavOpen" @click="mobileNavOpen = true"><Menu :size="21" /></button>
         </div>

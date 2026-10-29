@@ -62,7 +62,7 @@ export function openDatabase(): Promise<IDBDatabase> {
   }
   if (dbPromise) return dbPromise;
 
-  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
     let settled = false;
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
@@ -88,6 +88,12 @@ export function openDatabase(): Promise<IDBDatabase> {
 
     request.onsuccess = () => {
       const db = request.result;
+      // A blocked request may eventually succeed after its caller has already
+      // retried. Close that abandoned connection so it cannot block upgrades.
+      if (settled) {
+        db.close();
+        return;
+      }
       // 多标签页：其他标签请求新版本时关闭连接，避免阻塞
       db.onversionchange = () => {
         db.close();
@@ -96,16 +102,19 @@ export function openDatabase(): Promise<IDBDatabase> {
       db.onclose = () => {
         dbPromise = null;
       };
-      if (!settled) resolve(db);
+      settled = true;
+      resolve(db);
     };
 
     request.onerror = () => {
-      dbPromise = null;
+      if (dbPromise === opening) dbPromise = null;
       if (!settled) reject(classifyError(request.error));
     };
 
     request.onblocked = () => {
       if (!settled) {
+        settled = true;
+        if (dbPromise === opening) dbPromise = null;
         reject(
           new DbError(
             "blocked",
@@ -115,7 +124,7 @@ export function openDatabase(): Promise<IDBDatabase> {
       }
     };
   });
-
+  dbPromise = opening;
   return dbPromise;
 }
 
@@ -148,7 +157,10 @@ export async function runInTransaction<T>(
       finished = true;
       resolve();
     };
-    tx.onerror = () => reject(classifyError(tx.error));
+    tx.onerror = (event) => {
+      const request = event.target as IDBRequest | null;
+      reject(classifyError(request?.error ?? tx.error));
+    };
     tx.onabort = () => {
       finished = true;
       reject(classifyError(tx.error ?? new Error("事务中止")));
@@ -177,9 +189,9 @@ export async function runInTransaction<T>(
   try {
     await completion;
   } catch (error) {
-    throw failed ? classifyError(workError) : error;
+    throw failed ? (workError instanceof Error ? workError : classifyError(workError)) : error;
   }
-  if (failed) throw classifyError(workError);
+  if (failed) throw workError instanceof Error ? workError : classifyError(workError);
   return result as T;
 }
 

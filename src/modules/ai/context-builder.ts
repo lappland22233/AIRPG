@@ -101,7 +101,7 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
   // 状态/地点比逐轮对话和玩家行动更少变化，先放在动态上下文里。
   // 行动与约束单独计入预算，但稳定约束会在消息序列中靠前，行动永远放末尾。
   let stateScene = stateSceneText;
-  const actionText = buildPlayerActionText(action);
+  const actionText = buildPlayerActionText(action, !!state.world.godMode?.enabled);
   const constraintText = input.constraintText?.trim() ?? "";
   const stateSceneTokens = (): number => estimateTokens(stateScene) + estimateTokens(actionText) + estimateTokens(constraintText);
   report.used.stateScene = stateSceneTokens();

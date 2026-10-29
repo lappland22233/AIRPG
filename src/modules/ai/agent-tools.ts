@@ -137,7 +137,7 @@ export function createWorldTools(input: {
           const query = { worldId: state.worldId, timelineId: state.timelineId,
             entityIds: Array.isArray(args.entityIds) ? args.entityIds as string[] : [],
             keywords: String(args.query ?? "").split(/\s+/).filter(Boolean), questIds: [], locationIds: [],
-            currentSeq: state.lastEventSeq, topK: 100 };
+            currentSeq: state.lastEventSeq, currentWorldTime: state.worldTime, topK: 100 };
           const result = input.config?.aiEmbeddings && args.semantic !== false
             ? await memoryService.searchWithEmbeddings(query, input.config, input.turnId, { budget: input.budget, signal: input.signal })
             : memoryService.search(query);

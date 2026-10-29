@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { useRoute, useRouter } from "vue-router";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
 import { Bot, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
@@ -52,8 +52,15 @@ type SectionKey = (typeof sections)[number]["key"];
 
 const activeSection = ref<SectionKey>("basic");
 const draft = ref<WorldDefinition | null>(null);
-const loaded = ref(false);
-const dirty = ref(false);
+const savedDraft = ref("");
+const dirty = computed(() => !!draft.value && !!savedDraft.value && JSON.stringify(draft.value) !== savedDraft.value);
+function markSaved(): void { savedDraft.value = JSON.stringify(draft.value); }
+function beforeUnload(event: BeforeUnloadEvent): void {
+  if (dirty.value) { event.preventDefault(); event.returnValue = ""; }
+}
+onBeforeRouteLeave(() => !dirty.value || window.confirm("世界有未保存的修改，确定离开吗？"));
+onMounted(() => window.addEventListener("beforeunload", beforeUnload));
+onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 
 // ---- AI 生成（快捷建世界 / 地点 / NPC）----
 const locationCount = ref(DEFAULT_LOCATION_COUNT);
@@ -102,7 +109,7 @@ async function saveAndEnter(): Promise<void> {
   if (!draft.value || !launchable.value?.ok) return;
   try {
     await store.saveWorld(draft.value);
-    dirty.value = false;
+    markSaved();
     await router.push(`/game/${draft.value.id}`);
   } catch (error) { showError((error as Error).message); }
 }
@@ -238,20 +245,16 @@ onMounted(async () => {
       return;
     }
   }
-  loaded.value = true;
+  markSaved();
   // AI 配置探测：没有配置时在「AI 生成」页给出可执行提示（而不是点了按钮才失败）
   await detectConfig();
 });
-
-watch(draft, () => {
-  if (loaded.value) dirty.value = true;
-}, { deep: true });
 
 async function save(): Promise<void> {
   if (!draft.value) return;
   try {
     await store.saveWorld(draft.value);
-    dirty.value = false;
+    markSaved();
     showSuccess("世界已保存");
   } catch (e) {
     showError((e as Error).message);
@@ -317,7 +320,7 @@ function exportJson(): void {
           <span v-if="s.key === 'validate' && validation && !validation.ok" class="nav-badge">!</span>
         </button>
         <p class="hint nav-note">
-          可在各分区配置世界背景、地点、人物、技能与战斗规则；模板包含可直接游玩的初始内容。
+          技能与战斗规则可在此编辑；物品、势力、任务、周任务与结局尚无完整表单，模板包含可直接游玩的初始内容。
         </p>
       </nav>
 

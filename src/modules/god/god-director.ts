@@ -49,9 +49,22 @@ export async function applyGodOperation(runtime: GameRuntime, operation: GodOper
       if (!state.world.locations.some(location => location.id === operation.locationId)) throw new Error("目的地不存在");
       if (character.locationId === operation.locationId) throw new Error("角色已在该地点");
       const payload = { fromLocationId: character.locationId, toLocationId: operation.locationId };
-      events = character.kind === "player"
-        ? [{ type: "PLAYER_MOVED", actorId: character.id, payload: { ...payload, travelMinutes: 0 }, reason, importance: "A" }]
-        : [{ type: "NPC_MOVED", actorId: character.id, payload: { ...payload, characterId: character.id, reason }, reason, importance: "A" }];
+      if (character.kind === "player") {
+        const scene = state.world.locations.find(location => location.id === character.locationId)?.privateScene;
+        // As with normal movement, companions left outside a private scene do not
+        // teleport with the player; an invited non-party NPC returns to its origin.
+        const followPartyIds = scene ? state.party.filter(id => {
+          const member = state.characters.get(id);
+          return member?.alive && member.locationId === character.locationId;
+        }) : undefined;
+        const invited = scene && operation.locationId === scene.originId
+          ? scene.participantIds.map(id => state.characters.get(id)).filter(npc => npc?.kind === "npc" && npc.alive && npc.locationId === character.locationId && !state.party.includes(npc.id))
+          : [];
+        events = invited.map(npc => ({ type: "NPC_MOVED", actorId: character.id, targetIds: [npc!.id], payload: { ...payload, characterId: npc!.id, reason }, reason, importance: "A" }));
+        events.push({ type: "PLAYER_MOVED", actorId: character.id, payload: { ...payload, travelMinutes: 0, ...(followPartyIds ? { followPartyIds } : {}) }, reason, importance: "A" });
+      } else {
+        events = [{ type: "NPC_MOVED", actorId: character.id, payload: { ...payload, characterId: character.id, reason }, reason, importance: "A" }];
+      }
       verifyAsAiProposal = false;
       break;
     }

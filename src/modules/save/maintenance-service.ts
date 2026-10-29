@@ -7,6 +7,7 @@
 import { estimateStorage, runInTransaction } from "@/db/indexed-db";
 import { STORE_NAMES } from "@/db/schema";
 import { clearLegacyLocalKeys } from "@/modules/ai/secure-config";
+import { setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 
 export interface ResetResult {
   /** 清空的仓库数（`schemaVersions` 保留，避免每次开库重放迁移记录） */
@@ -26,6 +27,7 @@ export async function resetAllLocalData(): Promise<ResetResult> {
     }
   });
   const purgedLegacyKeys = clearLegacyLocalKeys();
+  setActiveGlobalConfigId(null);
   return { clearedStores, purgedLegacyKeys };
 }
 

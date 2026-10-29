@@ -49,16 +49,17 @@ function createEffect(kind: RuleEffect["kind"]): RuleEffect {
   return { kind, amount: 10 };
 }
 function replaceEffect(skill: SkillDefinition, index: number, kind: RuleEffect["kind"]): void {
-  skill.effects![index] = createEffect(kind);
+  const recipient = skill.effects![index].recipient;
+  skill.effects![index] = { ...createEffect(kind), ...(recipient !== undefined ? { recipient } : {}) };
 }
 function effectKind(event: Event): RuleEffect["kind"] {
   return (event.target as HTMLSelectElement).value as RuleEffect["kind"];
 }
-function targetOf(skill: SkillDefinition): "self" | "ally" | "enemy" {
+function targetOf(skill: SkillDefinition): "self" | "ally" | "enemy" | "any" {
   return skill.target ?? (skill.damageMultiplier || skill.effects?.some((effect) => effect.kind === "damage") ? "enemy" : "self");
 }
 function setTarget(skill: SkillDefinition, event: Event): void {
-  skill.target = (event.target as HTMLSelectElement).value as "self" | "ally" | "enemy";
+  skill.target = (event.target as HTMLSelectElement).value as "self" | "ally" | "enemy" | "any";
 }
 </script>
 
@@ -71,22 +72,25 @@ function setTarget(skill: SkillDefinition, event: Event): void {
       <div class="field-grid">
         <label>技能名称<input v-model="skill.name" class="input" /></label>
         <label>最高等级<input v-model.number="skill.maxLevel" class="input" type="number" min="1" /></label>
-        <label>目标<select :value="targetOf(skill)" class="input" @change="setTarget(skill, $event)"><option value="self">自己</option><option value="ally">自己或同地点队友</option><option value="enemy">敌人（战斗中）</option></select></label>
+        <label>目标<select :value="targetOf(skill)" class="input" @change="setTarget(skill, $event)"><option value="self">自己</option><option value="ally">自己或同地点队友</option><option value="enemy">敌人（战斗中）</option><option value="any">任意同地点角色</option></select></label>
         <label>冷却次数<input v-model.number="skill.cooldownTurns" class="input" type="number" min="0" step="1" /></label>
       </div>
       <label>说明<textarea v-model="skill.description" class="input" rows="2" /></label>
       <p v-if="skill.type === 'passive'" class="hint">此技能为被动类型，目前只保留定义，不能主动施放。</p>
       <label class="check"><input type="checkbox" :checked="isInitial(skill.id)" :disabled="unsupportedInitial(skill) && !isInitial(skill.id)" @change="setInitial(skill, ($event.target as HTMLInputElement).checked)" />开局学会（1 级）</label>
       <p v-if="unsupportedInitial(skill)" class="hint">请先配置可执行的主动技能效果，才能设为初始技能。</p>
+      <label class="check"><input v-model="skill.trainable" type="checkbox" :disabled="skill.type !== 'active'" />允许自由学习和逐级提升（无资源消耗，每次消耗一次行动）</label>
       <label class="check"><input type="checkbox" :checked="!!skill.cost" @change="toggleCost(skill, ($event.target as HTMLInputElement).checked)" />消耗资源</label>
       <div v-if="skill.cost" class="field-grid">
         <label>资源<select v-model="skill.cost.resource" class="input"><option value="mp">魔力</option><option value="stamina">体力</option></select></label>
         <label>消耗量或公式<input class="input" :value="skill.cost.amount" @input="setCost(skill, ($event.target as HTMLInputElement).value)" /></label>
       </div>
       <label>普通攻击伤害倍率（留空则仅执行下方效果）<input :value="skill.damageMultiplier ?? ''" class="input" placeholder="例如 1.5 或 1 + 0.1 * skillLevel" @input="setDamageMultiplier(skill, ($event.target as HTMLInputElement).value)" /></label>
+      <p v-if="skill.damageMultiplier" class="hint">倍率攻击未命中时不会触发目标效果，施法者效果仍会生效。</p>
       <div class="effect-list">
         <h4>效果</h4>
         <div v-for="(effect, index) in skill.effects" :key="index" class="effect-editor">
+          <label>效果对象<select :value="effect.recipient ?? 'target'" class="input" @change="effect.recipient = ($event.target as HTMLSelectElement).value as 'target' | 'self'"><option value="target">所选目标</option><option value="self">施法者</option></select></label>
           <label>效果类型<select class="input" :value="effect.kind" @change="replaceEffect(skill, index, effectKind($event))"><option v-for="kind in effectKinds" :key="kind.value" :value="kind.value">{{ kind.label }}</option><option v-if="effect.kind === 'custom'" value="custom">自定义（暂不支持）</option></select></label>
           <label v-if="effect.kind === 'attributeBonus'">属性变化量<input v-model.number="effect.amount" class="input" type="number" /></label>
           <label v-else-if="'amount' in effect">效果量或公式<input v-model="effect.amount" class="input" /></label>

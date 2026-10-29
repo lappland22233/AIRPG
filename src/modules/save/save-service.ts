@@ -67,19 +67,19 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   const world = await worldsRepository.get(worldId);
   if (!world) throw new Error(`世界不存在：${worldId}`);
   const timelines = await timelinesRepository.byWorld(worldId);
-  if (!timelines.some((timeline) => timeline.id === timelineId)) throw new Error("时间线不存在");
-  const batches = await Promise.all(timelines.map(async (timeline) => ({
+  if (!timelines.some((timeline) => timeline.id === timelineId)) throw new Error(`时间线不存在：${timelineId}`);
+  const records = await Promise.all(timelines.map(async (timeline) => ({
     events: await eventsRepository.byTimeline(timeline.id),
     memories: await memoriesRepository.byTimeline(timeline.id),
     summaries: await summariesRepository.byTimeline(timeline.id),
     snapshots: await snapshotsRepository.byTimeline(timeline.id),
     narrativeHistory: await narrativeHistoryRepository.byTimeline(timeline.id),
   })));
-  const events = batches.flatMap((batch) => batch.events);
-  const memories = batches.flatMap((batch) => batch.memories);
-  const summaries = batches.flatMap((batch) => batch.summaries);
-  const snapshots = batches.flatMap((batch) => batch.snapshots);
-  const narrativeHistory = batches.flatMap((batch) => batch.narrativeHistory);
+  const events = records.flatMap((record) => record.events.sort((a, b) => a.seq - b.seq));
+  const memories = records.flatMap((record) => record.memories);
+  const summaries = records.flatMap((record) => record.summaries);
+  const snapshots = records.flatMap((record) => record.snapshots);
+  const narrativeHistory = records.flatMap((record) => record.narrativeHistory);
 
   const runtime = await GameRuntime.load(worldId, timelineId);
   let gameState: SerializedGameState;
@@ -94,7 +94,7 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   const withoutChecksum = {
     formatVersion: SAVE_FORMAT_VERSION,
     exportedAt: Date.now(),
-    meta: { engineVersion: ENGINE_VERSION, turnCount: gameState.turnCount },
+    meta: { engineVersion: ENGINE_VERSION, turnCount: gameState.turnCount, allTimelinesIncluded: true },
     world: deepClone(world),
     timelines: timelines.map((t) => deepClone(t)),
     activeTimelineId: timelineId,
@@ -251,8 +251,18 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
   const newWorldId = world.id;
 
   // 时间线 ID 重映射
+  // Older exports included metadata for every timeline but data only for the
+  // selected timeline. Do not create misleading empty timelines from them.
+  const populatedTimelines = new Set([
+    ...save.events, ...save.memories, ...save.summaries, ...save.snapshots, ...save.narrativeHistory,
+  ].map((record) => record.timelineId));
+  const sourceTimelines = save.meta?.allTimelinesIncluded === true
+    ? save.timelines
+    : save.timelines.filter((timeline) => timeline.id === save.activeTimelineId || populatedTimelines.has(timeline.id));
+  const omittedTimelines = save.timelines.length - sourceTimelines.length;
+  if (omittedTimelines > 0) warnings.push(`旧版存档未包含 ${omittedTimelines} 条其他时间线的数据，已跳过其空元数据`);
   const timelineIdMap = new Map<string, string>();
-  for (const t of save.timelines) {
+  for (const t of sourceTimelines) {
     const newId = t.id.startsWith(`${originalWorldId}:`)
       ? `${newWorldId}${t.id.slice(originalWorldId.length)}`
       : `${newWorldId}:${uuid()}`;
@@ -266,13 +276,13 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
   const remapEventIds = (ids: string[] | undefined): string[] =>
     (ids ?? []).map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
 
-  const timelines: TimelineMeta[] = save.timelines.map((t) => ({
+  const timelines: TimelineMeta[] = sourceTimelines.map((t) => ({
     ...deepClone(t),
     id: mapTimeline(t.id),
     worldId: newWorldId,
     parentTimelineId: t.parentTimelineId ? timelineIdMap.get(t.parentTimelineId) : undefined,
   }));
-  const memoryIdMap = new Map(save.memories.map((m) => [m.id, `mem_${uuid()}`]));
+  const memoryIdMap = new Map(save.memories.map((memory) => [memory.id, `mem_${uuid()}`]));
   const memories = save.memories.map((m) => ({
     ...deepClone(m),
     id: memoryIdMap.get(m.id)!,

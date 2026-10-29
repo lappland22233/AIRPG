@@ -136,18 +136,23 @@ export interface WorldRuleset {
   endingSelection?: "first_match" | "influence_weighted";
 }
 
+/** 技能各项效果可指向所选目标或施法者；旧定义默认指向目标。 */
+export type SkillEffect = RuleEffect & { recipient?: "target" | "self" };
+
 export interface SkillDefinition {
   id: EntityId;
   name: string;
   description: string;
   type: "active" | "passive";
   /** 旧定义：伤害技能默认为 enemy，其余默认为 self。 */
-  target?: "self" | "ally" | "enemy";
+  target?: "self" | "ally" | "enemy" | "any";
   maxLevel: number;
   cost?: { resource: "mp" | "stamina"; amount: number | string };
   cooldownTurns?: number;
   damageMultiplier?: string;
-  effects?: RuleEffect[];
+  effects?: SkillEffect[];
+  /** 作者允许角色不消耗资源自行学习并逐级提升；旧定义默认不开放。 */
+  trainable?: boolean;
   requirements?: RuleCondition[];
 }
 
@@ -176,6 +181,8 @@ export interface LocationDefinition {
   dangerLevel: number;
   discoveredByDefault: boolean;
   enterConditions?: RuleCondition[];
+  /** 临时私人场景：玩家在场时仅允许受邀者进入；离开后不再限制。 */
+  privateScene?: { originId: EntityId; participantIds: EntityId[] };
 }
 
 export interface LocationConnection {

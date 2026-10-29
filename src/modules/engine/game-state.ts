@@ -344,6 +344,35 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       if (runtime) runtime.visitedCount += 1;
       break;
     }
+    case "PRIVATE_SCENE_ENTERED": {
+      const player = event.actorId ? state.characters.get(event.actorId) : undefined;
+      const npc = state.characters.get(String(p.participantId));
+      const originId = String(p.fromLocationId);
+      const id = String(p.newLocationId);
+      const origin = state.world.locations.find((location) => location.id === originId);
+      if (!player || player.kind !== "player" || !npc || npc.kind !== "npc" || !origin || state.world.locations.some((location) => location.id === id)) break;
+      // Moving directly from one private room to another also ends the first
+      // room's privacy; revisiting it must not silently reactivate that scene.
+      if (origin.privateScene) {
+        const { privateScene: _ended, ...openOrigin } = origin;
+        state.world = { ...state.world, locations: state.world.locations.map((location) => location.id === originId ? openOrigin : location) };
+        state.dynamicLocations = state.dynamicLocations.map((location) => location.id === originId ? openOrigin : location);
+      }
+      const location: LocationDefinition = {
+        id, name: String(p.name), description: `${origin.name}附近的一处小场所。`, type: "interior",
+        dangerLevel: origin.dangerLevel, discoveredByDefault: true,
+        privateScene: { originId, participantIds: [player.id, npc.id] },
+      };
+      const connection: LocationConnection = { id: `conn-${originId}-${id}`, fromId: originId, toId: id, travelMinutes: 1, bidirectional: true };
+      state.world = { ...state.world, locations: [...state.world.locations, location], connections: [...state.world.connections, connection] };
+      state.dynamicLocations = [...state.dynamicLocations, location];
+      state.dynamicConnections = [...state.dynamicConnections, connection];
+      state.locationRuntime.set(id, { id: uuid(), worldId: state.worldId, timelineId: state.timelineId, locationId: id,
+        discovered: true, visitedCount: 1, lastVisitedAt: state.worldTime, occurredEventIds: [event.id] });
+      player.locationId = id;
+      npc.locationId = id;
+      break;
+    }
     case "NPC_MOVED": {
       const npc = state.characters.get(String(p.characterId));
       if (!npc || npc.kind !== "npc" || !npc.alive) break;
@@ -405,6 +434,16 @@ export function applyEvent(state: GameState, event: GameEvent): void {
     case "PLAYER_MOVED": {
       const c = requireCharacter(state, String(event.actorId));
       const to = String(p.toLocationId);
+      // Leaving ends privacy permanently; future visits to the room are ordinary.
+      if (c.kind === "player" && c.locationId !== to) {
+        const roomId = c.locationId;
+        const current = state.world.locations.find((location) => location.id === roomId);
+        if (current?.privateScene) {
+          const { privateScene: _ended, ...openLocation } = current;
+          state.world = { ...state.world, locations: state.world.locations.map((location) => location.id === roomId ? openLocation : location) };
+          state.dynamicLocations = state.dynamicLocations.map((location) => location.id === roomId ? openLocation : location);
+        }
+      }
       c.locationId = to;
       const runtime = state.locationRuntime.get(to);
       if (runtime) {
@@ -417,7 +456,8 @@ export function applyEvent(state: GameState, event: GameEvent): void {
       // 不为每个队友单独写事件以免日志膨胀——队伍成员集合本身也在事件日志里，
       // 因此「谁在哪」仍可由重放完全重建）。
       if (c.kind === "player") {
-        for (const memberId of state.party) {
+        const followers = Array.isArray(p.followPartyIds) ? p.followPartyIds.map(String).filter((id) => state.party.includes(id)) : state.party;
+        for (const memberId of followers) {
           const member = state.characters.get(memberId);
           if (member && member.alive) member.locationId = to;
         }

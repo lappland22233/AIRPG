@@ -4,6 +4,7 @@
 
 import { runInTransaction, resetDbSingletonForTests } from "@/db/indexed-db";
 import { STORE_NAMES } from "@/db/schema";
+import { setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
@@ -14,6 +15,7 @@ export async function resetDatabase(): Promise<void> {
   await runInTransaction([...STORE_NAMES], "readwrite", (tx) => {
     for (const name of STORE_NAMES) tx.objectStore(name).clear();
   });
+  setActiveGlobalConfigId(null);
 }
 
 export function testWorld(): WorldDefinition {

@@ -202,6 +202,8 @@ describe("协商交易的原子结算", () => {
     expect(deal.itemDraft?.itemId).toBe("reward-item");
     const prompt = buildTradePrompt(state, npcId, { quantity: 1 }, {});
     expect(prompt.user).toContain(world.locations[1].id);
+    expect(prompt.system).toContain("合理交易优先接受或提出具体可行的还价");
+    expect(prompt.system).toContain("无权交易或其他具体理由时仍可拒绝");
     const example = JSON.parse(prompt.user.split("\n").at(-1)!);
     expect(example.promise.trigger).toMatchObject({ kind: "reach", targetId: world.locations[0].id });
   });

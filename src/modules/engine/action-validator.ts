@@ -9,6 +9,7 @@ import { actionTypeRegistry } from "./action-type-registry";
 import { validateAgainstSchema } from "./schema-validator";
 import { countInInventory } from "./inventory-engine";
 import { evaluateCondition } from "./quest-engine";
+import { privateSceneBlocksEntry } from "./private-scene";
 
 export type ValidationOutcome = { ok: true } | ({ ok: false } & ActionRejection);
 
@@ -48,6 +49,7 @@ export function validateAction(action: GameAction, state: GameState): Validation
     const to = String(action.parameters.toLocationId ?? "");
     const target = state.world.locations.find((l) => l.id === to);
     if (!target) return reject("target_not_found", `地点不存在：${to}`);
+    if (privateSceneBlocksEntry(state, to, actor.id)) return reject("location_forbidden", "私人场景暂不允许进入");
     const links = state.world.connections.filter(
       (c) =>
         (c.fromId === actor.locationId && c.toId === to) ||

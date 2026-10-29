@@ -130,7 +130,7 @@ describe("战利品领取事务与存档恢复", () => {
     await runtime.resolveLoot({ dropId: drop.id, kind: "claim", currencyIds: [goldId] });
     await createSnapshot(runtime, "manual");
     const json = await exportSaveJson(runtime.worldId, runtime.timelineId);
-    expect(JSON.parse(json).formatVersion).toBe(3);
+    expect(JSON.parse(json).formatVersion).toBe(4);
     const imported = await importSaveFile(json);
     const restored = (await GameRuntime.load(imported.worldId, imported.timelineId))!;
     const remaining = restored.getState().pendingLoot.get(drop.id)!;

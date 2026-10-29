@@ -92,8 +92,9 @@ export async function rollbackTimeline(
   if (!world) throw new Error("世界不存在，无法回档");
   const staleMemories = memories.filter((m) => m.sourceEventIds.some((id) => removedEventIds.has(id)));
   const staleMemoryIds = new Set(staleMemories.map((memory) => memory.id));
-  const restoredMemories = memories.filter((memory) => !staleMemoryIds.has(memory.id) && memory.status === "superseded" && memory.supersededBy && staleMemoryIds.has(memory.supersededBy)).map((memory) => ({
-    ...memory, status: "active" as const, supersededBy: undefined, validUntil: undefined,
+  const restoredMemories = memories.filter((memory) => !staleMemoryIds.has(memory.id) && memory.supersededBy && staleMemoryIds.has(memory.supersededBy)).map((memory) => ({
+    ...memory, supersededBy: undefined,
+    ...(memory.status === "superseded" ? { status: "active" as const, validUntil: undefined } : {}),
   }));
   const staleSummaries = summaries.filter(
     (s) => s.toSeq > targetSeq || s.sourceEventIds.some((id) => removedEventIds.has(id)),
@@ -214,11 +215,10 @@ export async function createBranch(
     memoryCopies.push({ ...deepClone(m), id: newId, worldId, timelineId: newTimelineId, sourceEventIds: mapped });
   }
   for (const m of memoryCopies) {
-    if (m.supersededBy && memoryIdMap.has(m.supersededBy)) m.supersededBy = memoryIdMap.get(m.supersededBy);
-    else if (m.status === "superseded" && m.supersededBy) {
-      m.status = "active";
-      m.supersededBy = undefined;
-      m.validUntil = undefined;
+    if (m.supersededBy) {
+      const successor = memoryIdMap.get(m.supersededBy);
+      m.supersededBy = successor;
+      if (!successor && m.status === "superseded") { m.status = "active"; m.validUntil = undefined; }
     }
   }
   if (memoryCopies.length > 0) await memoriesRepository.putMany(memoryCopies);

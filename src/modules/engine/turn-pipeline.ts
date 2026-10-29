@@ -42,7 +42,7 @@ import { deriveEndingEvents } from "./ending-engine";
 import { ensureBuiltinConditions, findUnregisteredConditions } from "./builtin-conditions";
 import { deriveTimeEvents } from "./time-engine";
 import { checkCombatEnd, currentActor, startCombat, type CombatState } from "./combat-engine";
-import { planCombatTurn } from "./combat-turn";
+import { planCombatTurn, type CombatActionKind } from "./combat-turn";
 import { SeedableRandom, type RandomRecord } from "./random-source";
 import { createNpcCharacter, createPlayerCharacter } from "./character-factory";
 import { charactersRepository } from "@/db/repositories/characters-repository";
@@ -62,6 +62,12 @@ import { buildResolveLootEvents } from "./loot-engine";
 import type { ResolveLootInput } from "@/types/loot";
 import { validateWorld } from "@/modules/world/world-validator";
 import { stableStringify } from "@/utils/stable-stringify";
+import type { CombatMode } from "@/types/combat-session";
+
+export interface StartCombatOptions {
+  mode?: CombatMode;
+  includeAllies?: boolean;
+}
 
 export class ActionRejectedError extends Error {
   constructor(
@@ -420,32 +426,33 @@ export class GameRuntime {
   }
 
   /** 开始战斗会话（回合制；行动顺序按速度，种子可复现） */
-  async startCombat(enemyIds: string[]): Promise<CommitResult> {
-    return this.enqueue(() => this.startCombatLocked(enemyIds));
+  async startCombat(enemyIds: string[], options: StartCombatOptions = {}): Promise<CommitResult> {
+    return this.enqueue(() => this.startCombatLocked(enemyIds, options));
   }
 
-  private async startCombatLocked(enemyIds: string[]): Promise<CommitResult> {
+  private async startCombatLocked(enemyIds: string[], options: StartCombatOptions): Promise<CommitResult> {
     const player = this.getPlayer();
     if (!player) throw new Error("没有玩家角色");
     if (this.combat?.status === "active") throw new Error("正在战斗，无法重复开战");
     if (!canFight(player)) throw new Error("玩家已倒下，无法开战");
+    if (options.mode !== undefined && options.mode !== "lethal" && options.mode !== "sparring") throw new Error("无效的战斗模式");
     if (enemyIds.length === 0 || new Set(enemyIds).size !== enemyIds.length) throw new Error("请选择至少一个不重复的敌人");
     for (const id of enemyIds) {
       const target = this.state.characters.get(id);
-      if (!target || !canFight(target) || target.locationId !== player.locationId || id === player.id || this.state.party.includes(id)) {
-        throw new Error("敌人必须是在场、存活且不属于队伍的角色");
+      if (!target || !canFight(target) || target.locationId !== player.locationId || id === player.id || (this.state.party.includes(id) && options.mode !== "sparring")) {
+        throw new Error("对手必须在场且可行动；只有点到为止的比试可选择队友");
       }
     }
     const seed = (Date.now() ^ (this.state.turnCount * 7919)) >>> 0;
     // 队伍参战：同地点的存活队友自动加入己方阵营（在别处的队友来不及赶到，可用「召唤随从」先集结）
     const allies = [
       player.id,
-      ...this.state.party.filter((id) => {
+      ...(options.includeAllies === false ? [] : this.state.party.filter((id) => {
         const member = this.state.characters.get(id);
-        return !!member && canFight(member) && member.locationId === player.locationId;
-      }),
+        return !!member && !enemyIds.includes(id) && canFight(member) && member.locationId === player.locationId;
+      })),
     ];
-    const { combat, events, randomState } = startCombat(this.state, allies, enemyIds, seed);
+    const { combat, events, randomState } = startCombat(this.state, allies, enemyIds, seed, options.mode);
     const previousCombat = this.combat;
     const previousRandom = this.random;
     this.combat = combat;
@@ -473,7 +480,7 @@ export class GameRuntime {
     }
     proposed = [...proposed, this.combatCheckpoint(combat)];
     this.assertEventSchemas(proposed, "proposed");
-    resolved = this.resolveDraft(action, proposed, { strictDerive: false });
+    resolved = this.resolveDraft(action, proposed, { strictDerive: false, combatMode: combat.mode });
     } catch (error) {
       this.combat = previousCombat;
       this.random = previousRandom;
@@ -517,7 +524,7 @@ export class GameRuntime {
    */
   async combatAct(input: {
     actorId: string;
-    kind: "attack" | "defend" | "item" | "flee" | "skill" | "surrender";
+    kind: CombatActionKind;
     targetId?: string;
     skillId?: string;
     itemId?: string;
@@ -981,13 +988,13 @@ export class GameRuntime {
   private resolveDraft(
     action: GameAction,
     proposed: ProposedEvent[],
-    opts: { strictDerive: boolean; tolerantReduction?: boolean; playerTurn?: boolean },
+    opts: { strictDerive: boolean; tolerantReduction?: boolean; playerTurn?: boolean; combatMode?: CombatMode },
   ): ResolvedDraft {
     let draft = cloneGameState(this.state);
     const occurredAt = this.state.worldTime;
     const baseSeq = draft.lastEventSeq;
     const gameEvents: GameEvent[] = [];
-    proposed = normalizeDamageEvents(draft, annotateQuestAcceptance(draft, proposed, draft.turnCount + (opts.playerTurn ? 1 : 0)));
+    proposed = normalizeDamageEvents(draft, annotateQuestAcceptance(draft, proposed, draft.turnCount + (opts.playerTurn ? 1 : 0)), opts.combatMode);
     // 归约（P2-6）：AI 提议路径逐条归约——单条归约失败只剔除该条，不连坐同批合法事件；
     // 玩家路径仍整批归约（行动由引擎自己生成，失败的整批拒绝更安全）
     const accepted: ProposedEvent[] = [];

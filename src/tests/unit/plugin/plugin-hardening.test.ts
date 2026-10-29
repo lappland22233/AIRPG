@@ -244,6 +244,11 @@ describe("外链插件安装门禁（P1-6）", () => {
     expect(instance.trustedApproval).toMatchObject({ entry: external.entry, version: external.version });
     // 敏感权限默认不授予（narrativeHook:register 非敏感 → 默认授予）
     expect(instance.grantedPermissions).toEqual(["narrativeHook:register"]);
+    const nextVersion = { ...external, version: "2.0.0" };
+    await expect(manager.install(nextVersion)).rejects.toThrow(/信任确认/);
+    expect(manager.get(external.id)?.manifest.version).toBe("1.0.0");
+    const upgraded = await manager.install(nextVersion, { trusted: true });
+    expect(upgraded.trustedApproval).toMatchObject({ entry: external.entry, version: "2.0.0" });
   });
 });
 

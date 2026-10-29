@@ -8,6 +8,8 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { GameRuntime, ActionRejectedError } from "@/modules/engine/turn-pipeline";
 import type { CombatState } from "@/modules/engine/combat-engine";
+import type { CombatActionKind } from "@/modules/engine/combat-turn";
+import type { StartCombatOptions } from "@/modules/engine/turn-pipeline";
 import type { PromiseRecord } from "@/types";
 import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
@@ -228,14 +230,22 @@ export const useGameStore = defineStore("game", () => {
     !player.value?.skills.some((learned) => learned.skillId === entry.skillId),
   ));
 
-  function skillTargets(target: "self" | "ally" | "enemy"): CharacterState[] {
+  function skillTargets(target: "self" | "ally" | "enemy" | "any"): CharacterState[] {
     if (!player.value) return [];
     if (target === "self") return [player.value];
     if (target === "enemy") return combatEnemies.value;
+    if (target === "any") {
+      const participants = combat.value?.status === "active" ? new Set(combat.value.participants.map((participant) => participant.characterId)) : undefined;
+      return characters.value.filter((character) => character.alive && character.hp > 0 && character.actionState !== "incapacitated"
+        && character.locationId === player.value!.locationId && (!participants || participants.has(character.id)));
+    }
+    const session = combat.value?.status === "active" ? combat.value : undefined;
+    const actorSide = session?.participants.find((participant) => participant.characterId === player.value!.id)?.side;
+    const allies = session && actorSide ? new Set(session.participants.filter((participant) => participant.side === actorSide).map((participant) => participant.characterId)) : undefined;
     return characters.value.filter((character) =>
       character.alive && character.hp > 0 && character.actionState !== "incapacitated"
       && character.locationId === player.value!.locationId
-      && (character.id === player.value!.id || partyIds.value.includes(character.id)),
+      && (allies ? allies.has(character.id) : character.id === player.value!.id || partyIds.value.includes(character.id)),
     );
   }
 
@@ -331,14 +341,21 @@ export const useGameStore = defineStore("game", () => {
   }
 
   /** 进入回合制战斗（同地点的存活队友自动参战）；开战本身也走一次叙事 */
-  async function startCombatAction(enemyIds: string[]): Promise<{ ok: boolean; error?: string; events?: string[] }> {
+  async function startCombatAction(enemyIds: string[], options: StartCombatOptions = {}): Promise<{ ok: boolean; error?: string; events?: string[] }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
     if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
     submitting.value = true;
     try {
-      const result = await runtime.startCombat(enemyIds);
+      const result = await runtime.startCombat(enemyIds, options);
       applySnapshot();
-      await generateNarration(result.events, result.events[0]?.turnId ?? "combat-start");
+      lastAction.value = { type: "start_combat", targetIds: [...enemyIds], parameters: { ...options } };
+      lastEvents = result.events;
+      try {
+        await generateNarration(result.events, result.events[0]?.turnId ?? "combat-start", { landProposals: false });
+      } catch (error) {
+        // 开战已提交；叙事失败不能阻止界面进入战斗或诱发重复开战。
+        lastError.value = `战斗已开始，但叙事生成失败：${(error as Error).message}`;
+      }
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
@@ -355,7 +372,7 @@ export const useGameStore = defineStore("game", () => {
    * 引擎保证只有当前行动者能动手；UI 只在那时允许点击。
    */
   async function combatAct(
-    kind: "attack" | "defend" | "item" | "flee" | "skill" | "surrender",
+    kind: CombatActionKind,
     payload: { targetId?: string; skillId?: string; itemId?: string } = {},
   ): Promise<{ ok: boolean; error?: string; events?: string[] }> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
@@ -364,7 +381,14 @@ export const useGameStore = defineStore("game", () => {
     try {
       const result = await runtime.combatAct({ actorId: player.value.id, kind, ...payload, expectedSequence: combat.value?.commandSequence ?? 0 });
       applySnapshot();
-      await generateNarration(result.events, result.events[0]?.turnId ?? "combat");
+      lastAction.value = { type: "combat_action", targetIds: payload.targetId ? [payload.targetId] : [], parameters: { kind, ...payload } };
+      lastEvents = result.events;
+      try {
+        await generateNarration(result.events, result.events[0]?.turnId ?? "combat", { landProposals: false });
+      } catch (error) {
+        // 战斗指令已提交，提示叙事失败但保留成功结果和当前回合。
+        lastError.value = `战斗行动已结算，但叙事生成失败：${(error as Error).message}`;
+      }
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;

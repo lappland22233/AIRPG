@@ -77,14 +77,16 @@ NPC 对白与交易按玩家的剧情意图配合：离线对白使用配合式�
 ```text
 src/
   app/          路由、布局、Pinia stores（world / game / settings / ai-config，仅编排，不含规则实现）
-  components/   common / plugin 组件
-  modules/      world / engine / ai / memory / narrative / save / plugin 领域模块
+  components/   common / plugin / game / guidance / world 组件
+  modules/      world / engine / ai / memory / narrative / save / plugin / relations / economy / guidance / god 领域模块
   db/           IndexedDB 薄封装 + Repository 层（20 个对象仓库）
   types/        全部核心类型定义（唯一类型源头）
-  views/        Home / Game / WorldEditor / Character / Inventory / Quest / Map / Relationships / Journal / Memory / Save / Settings / AiSettings / Plugin / Debug
+  views/        Home / Game / WorldEditor / GodMode / Character / Inventory / Quest / Map / Relationships / Journal / Memory / Save / Settings / AiSettings / StorageManagement / Plugin / Debug
   styles/       tokens.css / global.css（CSS Variables 主题）
-  tests/        unit / integration / performance / fixtures
-docs/           architecture / data-model / implementation-plan / plugins / testing / troubleshooting / known-limitations
+  tests/        unit / integration / performance / fixtures（Vitest）
+tests/
+  e2e/          Playwright 端到端全流程测试
+docs/           architecture / data-model / implementation-plan / plugins / testing / troubleshooting / known-limitations / backlog
 ```
 
 模块依赖方向（单向）：`视图/组件 → Pinia Stores → 领域模块 → Repository → IndexedDB`。
@@ -104,7 +106,8 @@ UI 组件不得直接修改核心游戏状态；AI 服务不得直接操作 Inde
 | [docs/known-limitations.md](docs/known-limitations.md) | 已知限制与未实现事项清单 |
 | [docs/backlog.md](docs/backlog.md) | 去重后的待完成目标、验证缺口与候选增强 |
 | [docs/review-2026-10-26.md](docs/review-2026-10-26.md) | 2026-10-26 全量审查结果与修复记录 |
-| [docs/review-2026-10-27.md](docs/review-2026-10-27.md) | 本次交互、配置、请求与存档审查记录 |
+| [docs/review-2026-10-27.md](docs/review-2026-10-27.md) | 交互、配置、请求与存档审查记录 |
+| [docs/review-2026-10-28.md](docs/review-2026-10-28.md) | 功能完整性、可用性审查与修复记录 |
 
 ## 测试与构建
 
@@ -123,7 +126,7 @@ npx playwright test    # E2E（首次需 npx playwright install chromium）
 ## 已知限制
 
 - 纯静态部署：无服务端，AI 请求由浏览器直连供应商；API Key 安全模型见上文。
-- 核心记忆检索基于结构化索引与关键词匹配；向量检索为可选扩展，不作为必要依赖。旧记忆不会自动补算向量。
+- 核心记忆检索基于结构化索引与关键词匹配；向量检索为可选扩展，不作为必要依赖。旧记忆可在记忆管理面板中按需批量计算向量。
 - 存档存于当前浏览器 IndexedDB，清理浏览器数据会丢失本地存档，重要进度请使用 JSON 导出备份。
 - 更完整的限制与未完成事项见 [docs/known-limitations.md](docs/known-limitations.md)。
 

@@ -39,7 +39,11 @@ export function countInInventory(character: CharacterState, itemId: string): num
   return character.inventory.filter((s) => s.itemId === itemId).reduce((sum, s) => sum + s.quantity, 0);
 }
 
-/** 容量/堆叠校验 */
+/**
+ * 校验物品获得的前置合法性（角色、定义存在及数量范围合法）。
+ * 注意：背包堆叠限制（maxStack）与槽位分堆逻辑由归约层 pplyEvent（ITEM_ACQUIRED）统一裁定与处理，
+ * 避免在行动构建阶段因预计算状态与事务实际落地状态不一致而产生竞态。
+ */
 export function canAcquire(state: GameState, characterId: string, itemId: string, quantity: number): void {
   characterOf(state, characterId);
   itemDefOf(state, itemId);
@@ -87,6 +91,11 @@ export function buildRemoveEvents(
   ];
 }
 
+/**
+ * 构建使用物品事件。
+ * 若批量使用（quantity > 1），消耗品效果（治疗/回复）按总量合并结算写入单条事件，
+ * 减少事件风暴并在单一原子事务内落地；同时扣除对应数量的背包消耗品。
+ */
 export function buildUseItemEvents(
   state: GameState,
   characterId: string,

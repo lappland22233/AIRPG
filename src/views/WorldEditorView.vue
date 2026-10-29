@@ -328,7 +328,7 @@ function exportJson(): void {
           <span v-if="s.key === 'validate' && validation && !validation.ok" class="nav-badge">!</span>
         </button>
         <p class="hint nav-note">
-          技能与战斗规则可在此编辑；物品、势力、任务、周任务与结局尚无完整表单，模板包含可直接游玩的初始内容。
+          属性、技能、战斗规则、地点、NPC、物品装备、任务、结局与周任务均支持可视化配置；模板已预置可直接开局的完整内容。
         </p>
       </nav>
 

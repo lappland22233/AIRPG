@@ -57,6 +57,7 @@ function locationName(id: string): string {
         <tr>
           <th>名称</th>
           <th>类型</th>
+          <th>描述</th>
           <th>危险度</th>
           <th>默认发现</th>
           <th></th>
@@ -70,6 +71,7 @@ function locationName(id: string): string {
               <option v-for="t in locationTypes" :key="t.value" :value="t.value">{{ t.label }}</option>
             </select>
           </td>
+          <td><input v-model="loc.description" class="input" type="text" placeholder="地点环境描述..." /></td>
           <td><input v-model.number="loc.dangerLevel" class="input" type="number" min="0" max="10" /></td>
           <td><input v-model="loc.discoveredByDefault" type="checkbox" /></td>
           <td>

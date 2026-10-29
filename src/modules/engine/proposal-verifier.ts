@@ -16,7 +16,79 @@
 
 import type { ProposedEvent, TurnId } from "@/types";
 import { sha256Hex } from "@/db/checksum";
-import { checkReferences } from "@/modules/ai/output-validator";
+/**
+ * 载荷领域引用键（按事件类型选取，避免同名字段在无关事件里被误判）：
+ * - item：物品定义；instance：物品实例（装备/消耗必须指向真实实例，防「凭空造物」）；
+ * - currency：货币定义；ending：结局定义。
+ */
+export const DOMAIN_REFERENCE_KEYS: Record<
+  string,
+  { item?: boolean; instance?: boolean; currency?: boolean; ending?: boolean }
+> = {
+  ITEM_ACQUIRED: { item: true },
+  ITEM_REMOVED: { item: true },
+  ITEM_CONSUMED: { item: true, instance: true },
+  ITEM_EQUIPPED: { item: true, instance: true },
+  ITEM_UNEQUIPPED: { item: true, instance: true },
+  GOLD_CHANGED: { currency: true },
+  ENDING_TRIGGERED: { ending: true },
+};
+
+/**
+ * 引用存在性检查：actorId / targetIds / 载荷角色键 / 任务引用 / 领域引用（物品/实例/货币/结局）
+ * 必须存在于权威状态。
+ */
+export function checkReferences(event: ProposedEvent, state: GameState): string | null {
+  const ids = [event.actorId, ...(event.targetIds ?? [])].filter((x): x is string => Boolean(x));
+  for (const id of ids) {
+    if (!state.characters.has(id) && !state.world.locations.some((l) => l.id === id)) {
+      return `引用了不存在的对象：${id}`;
+    }
+  }
+  // 载荷中的角色 ID 引用（targetId 兼容地点引用）
+  for (const key of ["characterId", "targetId", "npcId", "subjectId"]) {
+    const value = event.payload[key];
+    if (typeof value !== "string" || !value) continue;
+    const isLocation = state.world.locations.some((l) => l.id === value);
+    if (!state.characters.has(value) && !isLocation) {
+      return `载荷引用了不存在的对象（${key}）：${value}`;
+    }
+  }
+  // 任务引用
+  const questId = event.payload.questId;
+  if (typeof questId === "string" && questId && !state.quests.has(questId)) {
+    return `载荷引用了不存在的任务：${questId}`;
+  }
+  // 领域引用（按事件类型）
+  const keys = DOMAIN_REFERENCE_KEYS[event.type];
+  if (keys) {
+    if (keys.item) {
+      const itemId = String(event.payload.itemId ?? "");
+      if (itemId && !state.world.items.some((i) => i.id === itemId)) {
+        return `载荷引用了不存在的物品：${itemId}`;
+      }
+    }
+    if (keys.instance) {
+      const instanceId = String(event.payload.instanceId ?? "");
+      if (instanceId && !state.itemInstances.has(instanceId)) {
+        return `载荷引用了不存在的物品实例：${instanceId}`;
+      }
+    }
+    if (keys.currency) {
+      const currencyId = String(event.payload.currencyId ?? "");
+      if (currencyId && !state.world.currencies.some((c) => c.id === currencyId)) {
+        return `载荷引用了不存在的货币：${currencyId}`;
+      }
+    }
+    if (keys.ending) {
+      const endingId = String(event.payload.endingId ?? "");
+      if (endingId && !state.world.endings.some((e) => e.id === endingId)) {
+        return `载荷引用了不存在的结局：${endingId}`;
+      }
+    }
+  }
+  return null;
+}
 import { stableStringify } from "@/utils/stable-stringify";
 import { computeDerivedStats, countItem } from "./attribute-calculator";
 import { formulaEvaluator } from "./formula/formula-evaluator";
@@ -24,7 +96,7 @@ import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
 import { evaluateCondition, questDefinitionOf } from "./quest-engine";
 import { privateSceneBlocksEntry } from "./private-scene";
-import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
+import { MAX_RELATION_DELTA } from "./favorability";
 
 /** 关系维度白名单（RELATION_CHANGED 的 dimension 只允许四类） */
 const RELATION_DIMENSIONS = new Set(["trust", "hostility", "respect", "affection"]);

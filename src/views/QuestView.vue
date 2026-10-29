@@ -82,6 +82,11 @@ function defOf(quest: QuestState) {
   return game.world ? questDefinitionOf(game.world, quest) : undefined;
 }
 
+async function acceptQuest(quest: QuestState): Promise<void> {
+  const result = await game.submitAction("accept_quest", { questId: quest.id });
+  if (!result.ok) showError(result.error ?? "无法接受任务");
+}
+
 async function acceptAgain(quest: QuestState): Promise<void> {
   const result = await game.submitAction("accept_quest", { questId: quest.id });
   if (!result.ok) showError(result.error ?? "无法重新接受任务");
@@ -178,6 +183,7 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
           <p v-if="formatQuestDeadline(quest, defOf(quest), game.turnCount)" class="hint quest-deadline" role="status">
             {{ formatQuestDeadline(quest, defOf(quest), game.turnCount) }}
           </p>
+          <button v-if="quest.status === 'available'" class="btn btn-primary btn-sm" :disabled="game.submitting || game.generating || game.inCombat" @click="acceptQuest(quest)">接受任务</button>
           <button v-if="quest.status === 'completed' && defOf(quest)?.repeatable" class="btn btn-sm" :disabled="game.submitting || game.generating || game.inCombat" @click="acceptAgain(quest)">再次接受</button>
 
           <!-- 进度条：当前阶段 objectives 完成比例 -->

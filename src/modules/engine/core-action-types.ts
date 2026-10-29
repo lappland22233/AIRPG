@@ -5,7 +5,7 @@
 
 import { uuid } from "@/db/uuid";
 import { buildNegotiatedTradeEvents } from "./negotiated-trade";
-import type { TradeDeal } from "@/modules/ai/trade-service";
+import type { TradeDeal } from "@/types/trade";
 import type { ActionTypeDefinition, ProposedEvent } from "@/types";
 import type { GameState } from "./game-state";
 import {
@@ -22,7 +22,7 @@ import type { CombatState } from "./combat-engine";
 import { canTransition } from "./quest-transitions";
 import { evaluateCondition, questDefinitionOf } from "./quest-engine";
 import { SeedableRandom } from "./random-source";
-import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "@/modules/relations/favorability";
+import { DIALOGUE_TRUST_CEILING, TRUST_PER_DIALOGUE } from "./favorability";
 import { freeformAttemptAction, requirePresentNpcTargets } from "./freeform-action";
 import { privateSceneBlocksEntry } from "./private-scene";
 import { buildInitialSkillLearningEvents, buildSkillEvents, buildSkillTrainingEvents } from "./skill-engine";

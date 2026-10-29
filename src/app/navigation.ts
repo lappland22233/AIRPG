@@ -1,6 +1,6 @@
 import { computed, shallowRef, type Component } from 'vue';
 import type { Router } from 'vue-router';
-import { Compass, FolderDown, HardDrive, Puzzle, Settings, Sparkles, UserRound, Backpack, ScrollText, Map, Users, BookOpen, Brain, Bug } from '@lucide/vue';
+import { Compass, FolderDown, HardDrive, Puzzle, Settings, Sparkles, UserRound, Backpack, ScrollText, Map, Users, BookOpen, Brain, Bug, Wand2 } from '@lucide/vue';
 
 /** One navigation contract shared by the desktop shell, mobile drawer and tabs.
  * Route titles stay in router metadata. Feature modules may register their own
@@ -30,6 +30,7 @@ const entries = shallowRef<readonly NavigationEntry[]>([
   { id: 'relationships', routeName: 'relationships', label: '关系', icon: Users, section: 'adventure', order: 50 },
   { id: 'journal', routeName: 'journal', label: '见闻', icon: BookOpen, section: 'adventure', order: 60 },
   { id: 'memory', routeName: 'memory', label: '记忆', icon: Brain, section: 'adventure', order: 70 },
+  { id: 'god', routeName: 'god', label: 'God模式', icon: Wand2, section: 'adventure', order: 80 },
 ]);
 
 export function registerNavigationEntry(entry: NavigationEntry): () => void {

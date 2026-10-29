@@ -30,7 +30,7 @@ import { canTransition } from "./quest-transitions";
 import { clamp } from "./attribute-calculator";
 import { getPluginEventReducer } from "./plugin-reducer-registry";
 import { objectivesOf } from "./quest-engine";
-import { clampFavorability } from "@/modules/relations/favorability";
+import { clampFavorability } from "./favorability";
 import type { LootDrop } from "@/types/loot";
 import type { CombatState } from "@/types/combat-session";
 import { applySkillEvent } from "./skill-events";

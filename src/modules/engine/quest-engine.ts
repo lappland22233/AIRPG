@@ -15,7 +15,7 @@ import type {
 import type { GameState } from "./game-state";
 import { canTransition } from "./quest-transitions";
 import { weekIndexAt } from "./weekly-quest-engine";
-import { favorabilityOf, rewardMultiplierOf, TRUST_PER_QUEST } from "@/modules/relations/favorability";
+import { favorabilityOf, rewardMultiplierOf, TRUST_PER_QUEST } from "./favorability";
 import { findPlayer } from "./state-utils";
 
 /**

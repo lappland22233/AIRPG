@@ -27,6 +27,7 @@ const { showError, showSuccess } = useToast();
 const router = useRouter();
 const fileInput = ref<HTMLInputElement | null>(null);
 const pendingDelete = ref<WorldDefinition | null>(null);
+const cascadeDelete = ref(true);
 
 const styleLabels: Record<WorldStyle, string> = {
   fantasy: "奇幻",
@@ -133,7 +134,7 @@ async function confirmDelete(): Promise<void> {
   pendingDelete.value = null;
   if (!world) return;
   try {
-    await store.deleteWorld(world.id);
+    await store.deleteWorld(world.id, cascadeDelete.value);
     showSuccess(`已删除《${world.name}》`);
   } catch (e) {
     showError((e as Error).message);
@@ -232,6 +233,10 @@ async function confirmDelete(): Promise<void> {
         <div class="modal panel" role="dialog" aria-modal="true">
           <h3>删除世界</h3>
           <p>确定删除《{{ pendingDelete.name }}》？此操作将移除该世界的本地定义，且无法通过引擎恢复（请先行导出 JSON 备份）。</p>
+          <label style="margin: var(--space-3) 0; display: flex; align-items: center; gap: var(--space-2); cursor: pointer; font-size: var(--text-sm);">
+            <input v-model="cascadeDelete" type="checkbox" />
+            <span>彻底级联清除本世界的所有时间线、存档快照、事件链与向量记忆</span>
+          </label>
           <div class="modal-actions">
             <button class="btn" @click="pendingDelete = null">取消</button>
             <button class="btn btn-danger" @click="confirmDelete">确认删除</button>

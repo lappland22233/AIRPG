@@ -4,7 +4,7 @@ import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } fr
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
-import { AI_TASKS, AI_TEXT_TASKS, activeGlobalConfigId, resolveAiConfigForWorld, setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
+import { AI_TASK_LABELS, AI_TASKS, AI_TEXT_TASKS, activeGlobalConfigId, resolveAiConfigForWorld, setActiveGlobalConfigId, tokenBudgetConflicts } from "@/modules/ai/ai-config-resolver";
 import { DEFAULT_AGENT_LIMITS, MAX_AGENT_DURATION_MS } from "@/modules/ai/agent-limits";
 import { listAdapters } from "@/modules/ai/providers/adapter-registry";
 import type { AgentLimits, AiConfig, AiTask, AiTextTask } from "@/types";
@@ -36,10 +36,9 @@ const adapterOptions = computed<Array<{ id: string; label: string }>>(() => {
 function refreshAdapters(): void {
   adapterIds.value = listAdapters();
 }
-const taskLabels: Record<AiTask, string> = {
-  narration: "旁白", dialogue: "对话", interaction: "交谈行动", memory: "记忆管理",
-  npcAgency: "NPC 自主行动", summary: "记忆摘要", embedding: "向量嵌入", worldGen: "世界生成", trade: "交易协商", "world-validation": "世界校验",
-};
+
+/** 单次输出上限不低于预算的任务：这类配置会在预扣阶段被拒，保存时也会被拦下。 */
+const budgetConflicts = computed(() => (editing.value ? tokenBudgetConflicts(editing.value) : []));
 const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
   { key: "maxRequests", label: "每回合模型请求数" },
   { key: "maxStepsPerAgent", label: "每个 Agent 请求数" },
@@ -302,7 +301,12 @@ async function confirmDelete(): Promise<void> {
         </div>
         <div class="field field-wide reasoning-settings">
           <h3 class="field-wide">每回合共享 Agent 额度</h3>
-          <p class="hint field-wide">留空使用默认值，可按需调大或调小。各 Agent、工具调用及重试共享回合额度；Token 预算会按输入估算和输出上限预留。增大额度可能增加等待时间和费用。</p>
+          <p class="hint field-wide">留空使用默认值，可按需调大或调小。各 Agent、工具调用及重试共享回合额度；Token 预算会按输入估算和输出上限预留，必须大于各任务的单次输出上限，否则保存会被拒绝。增大额度可能增加等待时间和费用。</p>
+          <p v-if="budgetConflicts.length" class="hint warning-text field-wide">
+            Token 预算（{{ editing.agentConfig?.maxTotalTokens }}）不高于这些任务的单次输出上限：
+            {{ budgetConflicts.map((item) => `${AI_TASK_LABELS[item.task]} ${item.outputTokens}`).join("、") }}。
+            这些请求会在发出前被拒绝，请求日志里不会留下记录，保存时也会被校验收拦。请把预算提高到「输入估算 + 输出上限」之上，或降低对应任务的输出上限。
+          </p>
           <div v-for="field in agentLimitFields" :key="field.key" class="field">
             <label class="label" :for="`cfg-agent-${field.key}`">{{ field.label }}</label>
             <input :id="`cfg-agent-${field.key}`" class="input" type="number" min="1" step="1" :max="field.key === 'maxDurationMs' ? MAX_AGENT_DURATION_MS : undefined" :value="editing.agentConfig?.[field.key] ?? ''" :placeholder="`默认 ${DEFAULT_AGENT_LIMITS[field.key]}`" @input="setAgentLimit(field.key, $event)" />
@@ -310,7 +314,7 @@ async function confirmDelete(): Promise<void> {
           <h3 class="field-wide">各 Agent 输出额度</h3>
           <p class="hint field-wide">各任务留空时跟随通用上限；世界生成留空时至少使用 4000。填写的额度可高于通用上限，是单次请求的输出上限，仍受服务商模型、上下文窗口及回合共享额度限制。旁白目标字数可在世界编辑器的「叙事 → 描述长度」中调整。</p>
           <div v-for="task in AI_TEXT_TASKS" :key="`maxout-${task}`" class="field">
-            <label class="label" :for="`cfg-maxout-${task}`">{{ taskLabels[task] }}最大输出 Token</label>
+            <label class="label" :for="`cfg-maxout-${task}`">{{ AI_TASK_LABELS[task] }}最大输出 Token</label>
             <input :id="`cfg-maxout-${task}`" class="input" type="number" min="1" step="1" :value="editing.taskMaxOutputTokens?.[task] ?? ''" placeholder="跟随通用设置" @input="setTaskMaxOutputTokens(task, $event)" />
           </div>
           <h3 class="field-wide">对话长度与人数</h3>
@@ -331,11 +335,11 @@ async function confirmDelete(): Promise<void> {
             </select>
           </div>
           <div v-for="task in AI_TASKS" :key="task" class="field">
-            <label class="label" :for="`cfg-model-${task}`">{{ taskLabels[task] }}模型</label>
+            <label class="label" :for="`cfg-model-${task}`">{{ AI_TASK_LABELS[task] }}模型</label>
             <input :id="`cfg-model-${task}`" class="input" type="text" :value="editing.taskModels?.[task] ?? ''" :placeholder="`跟随 ${editing.modelName || '通用模型'}`" @change="setTaskModel(task, $event)" />
           </div>
           <div v-for="task in AI_TASKS" :key="`reasoning-${task}`" class="field">
-            <label class="label" :for="`cfg-reasoning-${task}`">{{ taskLabels[task] }}思考强度</label>
+            <label class="label" :for="`cfg-reasoning-${task}`">{{ AI_TASK_LABELS[task] }}思考强度</label>
             <select :id="`cfg-reasoning-${task}`" class="select" :value="editing.taskReasoningEffort?.[task] ?? ''" @change="setTaskReasoningEffort(task, $event)">
               <option value="">跟随通用设置</option><option value="provider-default">服务商默认</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
             </select>

@@ -88,6 +88,17 @@ describe("bounded agent runtime", () => {
     await expect(runAgent({ ...input, budget: new AgentBudget({ maxTotalTokens: 1 }), promptVersion: "test" })).rejects.toMatchObject({ type: "agent_budget" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
+  it("预算不足时说明具体额度缺口，便于区分「没发请求」和「服务商失败」", async () => {
+    const input = fixture();
+    const fetchMock = vi.fn(); vi.stubGlobal("fetch", fetchMock);
+    const error = await runAgent({ ...input, budget: new AgentBudget({ maxTotalTokens: 100 }), promptVersion: "test" })
+      .then(() => undefined, (caught: Error & { type?: string }) => caught);
+    expect(error?.type).toBe("agent_budget");
+    expect(error?.message).toContain("请求未发出");
+    expect(error?.message).toContain("本回合上限 100");
+    expect(error?.message).toContain("输出上限");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it("preserves usage emitted after finish_reason in streaming responses", async () => {
     const input = fixture(); input.config.streaming = true;
     const data = [{ choices: [{ delta: { content: '{"narration":"开门。","proposedEvents":[]}' }, finish_reason: "stop" }] },

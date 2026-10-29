@@ -18,7 +18,7 @@ import type { ProposedEvent } from "@/types";
 import type { LootDrop, ResolveLootInput } from "@/types/loot";
 import type { GameState } from "./game-state";
 import { buildAcquireEvents, EngineRuleError } from "./inventory-engine";
-import { favorabilityOf, rewardMultiplierOf } from "@/modules/relations/favorability";
+import { favorabilityOf, rewardMultiplierOf } from "./favorability";
 import { checkedLootSelection } from "./loot-events";
 
 /**

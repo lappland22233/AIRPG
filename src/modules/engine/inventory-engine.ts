@@ -10,7 +10,7 @@ import type { CharacterState, ItemInstance } from "@/types/character";
 import type { GameState } from "./game-state";
 import { formulaEvaluator } from "./formula/formula-evaluator";
 import { priceFor, discountLabelOf } from "@/modules/economy/pricing";
-import { favorabilityOf, rewardMultiplierOf } from "@/modules/relations/favorability";
+import { favorabilityOf, rewardMultiplierOf } from "./favorability";
 
 export class EngineRuleError extends Error {
   constructor(message: string) {

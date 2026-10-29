@@ -7,6 +7,7 @@ import { ref } from "vue";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { deepClone } from "@/db/clone";
 import { uuid } from "@/db/uuid";
+import { purgeWorldCascade } from "@/modules/save/cascade-delete-service";
 import { createEmptyWorld, findTemplate, parseWorldJson, serializeWorld, validateWorld } from "@/modules/world";
 import type { WorldDefinition } from "@/types/world";
 
@@ -61,8 +62,12 @@ export const useWorldStore = defineStore("world", () => {
     worlds.value.sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  async function deleteWorld(id: string): Promise<void> {
-    await worldsRepository.delete(id);
+  async function deleteWorld(id: string, cascade = true): Promise<void> {
+    if (cascade) {
+      await purgeWorldCascade(id);
+    } else {
+      await worldsRepository.delete(id);
+    }
     worlds.value = worlds.value.filter((w) => w.id !== id);
   }
 

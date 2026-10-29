@@ -10,10 +10,15 @@
 import type { AiConfig, AiTask, AiTextTask } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
 import { resolveApiKey } from "./secure-config";
+import { isValidAgentLimit } from "./agent-limits";
 
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
 export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcAgency", "summary", "embedding", "worldGen", "trade", "world-validation"] as const;
 export const AI_TEXT_TASKS: readonly AiTextTask[] = AI_TASKS.filter((task): task is AiTextTask => task !== "embedding");
+export const AI_TASK_LABELS: Record<AiTask, string> = {
+  narration: "旁白", dialogue: "对话", interaction: "交谈行动", memory: "记忆管理",
+  npcAgency: "NPC 自主行动", summary: "记忆摘要", embedding: "向量嵌入", worldGen: "世界生成", trade: "交易协商", "world-validation": "世界校验",
+};
 const LEGACY_WORLD_GENERATION_MIN_TOKENS = 4000;
 export const DEFAULT_PROVIDER_NAME = "openai-compatible";
 const FALLBACK_OUTPUT_TOKENS = 2000;
@@ -84,6 +89,19 @@ export function maxOutputTokensForTask(config: AiConfig, task: AiTextTask): numb
 /** 综合生成一次处理旁白和对白，使用两项有效上限中的较大值。 */
 export function maxOutputTokensForCombined(config: AiConfig): number {
   return Math.max(maxOutputTokensForTask(config, "narration"), maxOutputTokensForTask(config, "dialogue"));
+}
+
+/**
+ * 单次输出上限不低于回合 Token 预算的任务：预扣要求「输入估算 + 输出上限 ≤ 预算」，
+ * 而输入估算恒大于 0，因此这类任务必然在发出请求前被拒（请求日志里不会留下记录）。
+ */
+export function tokenBudgetConflicts(config: AiConfig): Array<{ task: AiTextTask; outputTokens: number; budget: number }> {
+  const budget = config.agentConfig?.maxTotalTokens;
+  if (!isValidAgentLimit("maxTotalTokens", budget)) return [];
+  return AI_TEXT_TASKS.flatMap((task) => {
+    const outputTokens = maxOutputTokensForTask(config, task);
+    return outputTokens >= budget ? [{ task, outputTokens, budget }] : [];
+  });
 }
 
 export function reasoningEffortForTask(config: AiConfig, task?: AiTask): AiConfig["reasoningEffort"] {

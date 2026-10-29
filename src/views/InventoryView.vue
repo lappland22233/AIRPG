@@ -52,6 +52,25 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
       <section v-if="game.pendingLoot.length" class="panel"><LootPanel /></section>
 
       <section class="panel">
+        <h2>已穿戴装备（{{ game.equippedGear.length }}）</h2>
+        <table class="item-table">
+          <thead><tr><th>槽位</th><th>名称</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="gear in game.equippedGear" :key="gear.slot">
+              <td><span class="chip">{{ gear.slot }}</span></td>
+              <td><strong>{{ gear.name }}</strong></td>
+              <td class="row-actions">
+                <button class="btn btn-sm btn-ghost" :disabled="game.submitting || game.inCombat" @click="act('unequip', { slot: gear.slot })">
+                  卸下
+                </button>
+              </td>
+            </tr>
+            <tr v-if="game.equippedGear.length === 0"><td colspan="3" class="hint">当前未穿戴任何装备</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section class="panel">
         <h2>物品</h2>
         <table class="item-table">
           <thead><tr><th>名称</th><th>数量</th><th>操作</th></tr></thead>

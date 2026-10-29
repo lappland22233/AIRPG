@@ -12,6 +12,17 @@ const styles: Array<{ value: WorldStyle; label: string }> = [
   { value: "cthulhu", label: "克苏鲁" },
   { value: "custom", label: "自定义" },
 ];
+
+function toggleGodMode(enabled: boolean): void {
+  if (enabled) {
+    model.value.godMode = {
+      enabled: true,
+      directives: model.value.godMode?.directives ?? "",
+    };
+  } else if (model.value.godMode) {
+    model.value.godMode.enabled = false;
+  }
+}
 </script>
 
 <template>
@@ -44,6 +55,31 @@ const styles: Array<{ value: WorldStyle; label: string }> = [
       <label class="label" for="world-social">社会结构</label>
       <input id="world-social" v-model="model.socialStructure" class="input" type="text" placeholder="例如：商会共治，教团掌握信仰" />
     </div>
+    <div class="field">
+      <div class="god-toggle-header">
+        <label class="label" for="world-god-enabled">God 模式（导演模式）预设</label>
+        <label class="toggle-checkbox">
+          <input
+            id="world-god-enabled"
+            type="checkbox"
+            :checked="model.godMode?.enabled ?? false"
+            @change="(e) => toggleGodMode((e.target as HTMLInputElement).checked)"
+          />
+          <span>{{ model.godMode?.enabled ? '默认开启' : '默认关闭' }}</span>
+        </label>
+      </div>
+      <p class="hint">开启后，创建此世界开局时将默认启用导演模式，AI 叙事将遵循预设的指示（Directives）。</p>
+      <div v-if="model.godMode?.enabled" class="directives-box">
+        <label class="label" for="world-god-directives">初始导演设定 / 指示</label>
+        <textarea
+          id="world-god-directives"
+          v-model="model.godMode.directives"
+          class="textarea"
+          rows="3"
+          placeholder="例如：城主是玩家的幕后盟友；酒馆老板知晓城内所有密道暗门。"
+        ></textarea>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -58,6 +94,27 @@ const styles: Array<{ value: WorldStyle; label: string }> = [
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: var(--space-4);
+}
+
+.god-toggle-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.toggle-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.directives-box {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
 }
 
 @media (max-width: 640px) {

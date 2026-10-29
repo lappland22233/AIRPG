@@ -29,6 +29,10 @@ import WorldNpcsSection from "@/components/world/WorldNpcsSection.vue";
 import WorldNarrativeSection from "@/components/world/WorldNarrativeSection.vue";
 import WorldSkillsSection from "@/components/world/WorldSkillsSection.vue";
 import WorldCombatRulesSection from "@/components/world/WorldCombatRulesSection.vue";
+import WorldItemsSection from "@/components/world/WorldItemsSection.vue";
+import WorldQuestsSection from "@/components/world/WorldQuestsSection.vue";
+import WorldEndingsSection from "@/components/world/WorldEndingsSection.vue";
+import WorldWeeklyQuestsSection from "@/components/world/WorldWeeklyQuestsSection.vue";
 
 const route = useRoute();
 const router = useRouter();
@@ -43,6 +47,10 @@ const sections = [
   { key: "combat", label: "战斗规则" },
   { key: "locations", label: "地点与连接" },
   { key: "npcs", label: "NPC 名册" },
+  { key: "items", label: "物品与装备" },
+  { key: "quests", label: "任务" },
+  { key: "endings", label: "结局" },
+  { key: "weekly", label: "周目与周常" },
   { key: "ai", label: "AI 生成" },
   { key: "narrative", label: "叙事" },
   { key: "validate", label: "校验" },
@@ -349,6 +357,10 @@ function exportJson(): void {
         <WorldCombatRulesSection v-else-if="activeSection === 'combat'" v-model="draft" />
         <WorldLocationsSection v-else-if="activeSection === 'locations'" v-model="draft" />
         <WorldNpcsSection v-else-if="activeSection === 'npcs'" v-model="draft" />
+        <WorldItemsSection v-else-if="activeSection === 'items'" v-model="draft" />
+        <WorldQuestsSection v-else-if="activeSection === 'quests'" v-model="draft" />
+        <WorldEndingsSection v-else-if="activeSection === 'endings'" v-model="draft" />
+        <WorldWeeklyQuestsSection v-else-if="activeSection === 'weekly'" v-model="draft" />
         <WorldNarrativeSection v-else-if="activeSection === 'narrative'" v-model="draft" />
 
         <div v-else-if="activeSection === 'ai'" class="ai-gen">

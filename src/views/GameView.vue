@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   Terminal,
   Compass,
+  Wand2,
 } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
 import { routeTimeline } from "@/app/timeline-route";
@@ -29,6 +30,7 @@ import { useGoalGuidance } from "@/app/composables/useGoalGuidance";
 import { useToast } from "@/app/composables/useToast";
 import PluginPanelHost from "@/components/plugin/PluginPanelHost.vue";
 import TokenUsagePanel from "@/components/game/TokenUsagePanel.vue";
+import SkillPanel from "@/components/game/SkillPanel.vue";
 import LootPanel from "@/components/game/LootPanel.vue";
 import GodModePanel from "@/components/game/GodModePanel.vue";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
@@ -114,7 +116,7 @@ const { goal, recommendations } = useGoalGuidance();
 const { showError } = useToast();
 
 const restHours = ref(1);
-const actionTab = ref<"act" | "people" | "items" | "extensions">("act");
+const actionTab = ref<"act" | "skills" | "people" | "items" | "extensions">("act");
 const talkNpcId = ref("");
 const playerMessage = ref("");
 const freeformIntent = ref("");
@@ -145,6 +147,20 @@ const consumables = computed(() =>
   (game.player?.inventory ?? [])
     .map((slot) => ({ slot, def: game.world?.items.find((i) => i.id === slot.itemId) }))
     .filter((x) => x.def?.consumable),
+);
+
+const currencies = computed(() =>
+  Object.entries(game.player?.currencies ?? {}).map(([id, amount]) => ({
+    id,
+    amount,
+    name: game.world?.currencies.find((c) => c.id === id)?.name ?? id,
+  })),
+);
+
+const nonConsumables = computed(() =>
+  (game.player?.inventory ?? [])
+    .map((slot) => ({ slot, def: game.world?.items.find((i) => i.id === slot.itemId) }))
+    .filter((x) => !x.def?.consumable),
 );
 
 async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<boolean> {
@@ -179,6 +195,8 @@ const tradeWantId = ref<string | null>(null);
 const tradeWantQty = ref(1);
 const tradeGold = ref(0);
 const tradeService = ref("");
+const tradeOfferItemId = ref<string | null>(null);
+const tradeOfferItemQty = ref(1);
 /** 自定义想要的物品（直接打字，世界物品表里没有也行） */
 const tradeWantText = ref("");
 /** 想换的「人」：从在场 NPC 里选，或直接描述 */
@@ -199,7 +217,7 @@ function invalidateTrade(): void {
 
 // Changing any offer invalidates both an existing deal and an in-flight result.
 watch(
-  [tradeNpcId, tradeWantId, tradeWantQty, tradeGold, tradeService, tradeWantText, tradeWantNpcId, tradeWantCharDesc],
+  [tradeNpcId, tradeWantId, tradeWantQty, tradeGold, tradeOfferItemId, tradeOfferItemQty, tradeService, tradeWantText, tradeWantNpcId, tradeWantCharDesc],
   invalidateTrade,
   { flush: "sync" },
 );
@@ -276,6 +294,7 @@ async function negotiate(): Promise<void> {
   try {
     const result = await game.negotiateTrade(npcId, want, {
       gold: Math.max(0, tradeGold.value || 0),
+      items: tradeOfferItemId.value ? [{ itemId: tradeOfferItemId.value, quantity: Math.max(1, tradeOfferItemQty.value || 1) }] : undefined,
       service: tradeService.value.trim() || undefined,
     });
     if (version !== tradeVersion || !game.npcsHere.some((npc) => npc.id === npcId)) return;
@@ -451,9 +470,21 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       <!-- 中栏：叙事流 -->
       <main class="col col-center panel" :class="{ 'tut-hl': hlStream }">
         <header class="stream-head">
-          <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
-          <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
-          <span v-else-if="game.generating" class="chip chip-info"><Sparkles :size="12" /> AI 生成中…</span>
+          <div class="stream-head-meta">
+            <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
+            <RouterLink
+              :to="{ name: 'god', params: { worldId } }"
+              class="chip chip-clickable chip-god"
+              :class="game.world?.godMode?.enabled ? 'chip-accent' : 'chip-ghost'"
+              title="前往独立 God 模式控制台"
+            >
+              <Wand2 :size="12" /> God 模式{{ game.world?.godMode?.enabled ? "（已生效）" : "" }}
+            </RouterLink>
+          </div>
+          <div class="stream-head-status">
+            <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
+            <span v-else-if="game.generating" class="chip chip-info"><Sparkles :size="12" /> AI 生成中…</span>
+          </div>
         </header>
         <div v-if="game.currentEnding" class="ending-banner">
           <Sparkles :size="14" />
@@ -529,6 +560,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
         <LootPanel v-if="game.pendingLoot.length" />
         <div class="action-tabs" role="tablist" aria-label="行动分类">
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'act'" @click="actionTab = 'act'">行动</button>
+          <button class="action-tab" role="tab" :aria-selected="actionTab === 'skills'" @click="actionTab = 'skills'">技能（{{ (game.playerSkills ?? []).length }}）</button>
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'people'" @click="actionTab = 'people'">人物</button>
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'items'" @click="actionTab = 'items'">背包</button>
           <button class="action-tab" role="tab" :aria-selected="actionTab === 'extensions'" @click="actionTab = 'extensions'">扩展</button>
@@ -660,6 +692,15 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
               <input v-model.number="tradeWantQty" class="input trade-num" type="number" min="1" max="99" aria-label="想要的物品数量" />
               <input v-model.number="tradeGold" class="input trade-num" type="number" min="0" placeholder="金币" aria-label="愿意支付的金币" />
               <input v-model="tradeService" class="input" placeholder="或：愿意替他做的事（可选）" aria-label="愿意提供的服务" />
+            </div>
+            <div class="chips">
+              <select v-model="tradeOfferItemId" class="select" aria-label="抵押背包物品（以物换物）">
+                <option :value="null">不抵押物品（以物换物）</option>
+                <option v-for="slot in game.player?.inventory ?? []" :key="`offer-${slot.itemId}`" :value="slot.itemId">
+                  抵押：{{ game.world?.items.find((i) => i.id === slot.itemId)?.name ?? slot.itemId }}（持有 {{ slot.quantity }}）
+                </option>
+              </select>
+              <input v-if="tradeOfferItemId" v-model.number="tradeOfferItemQty" class="input trade-num" type="number" min="1" max="99" placeholder="数量" aria-label="抵押数量" />
               <button class="btn btn-sm" :disabled="!tradeNpcId || game.submitting || tradeNegotiating" @click="negotiate">
                 <Sparkles :size="13" /> {{ tradeNegotiating ? "协商中…" : "协商" }}
               </button>
@@ -741,12 +782,45 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           </div>
         </section>
 
-        <section v-if="actionTab === 'items' && consumables.length > 0" class="action-group">
-          <h3><Backpack :size="14" /> 使用物品</h3>
+        <section v-if="actionTab === 'items'" class="action-group">
+          <h3><Coins :size="14" /> 资产与货币</h3>
           <div class="chips">
-            <button v-for="c in consumables" :key="c.slot.itemId" class="btn btn-sm" @click="run('use_item', { itemId: c.slot.itemId, quantity: 1 })">
-              {{ c.def?.name }} ×{{ c.slot.quantity }}
+            <span v-for="c in currencies" :key="c.id" class="chip">
+              <Coins :size="12" /> {{ c.name }} {{ c.amount }}
+            </span>
+            <span v-if="currencies.length === 0" class="hint">暂无货币</span>
+          </div>
+
+          <h3 style="margin-top: var(--space-3);"><Swords :size="14" /> 已穿戴装备</h3>
+          <div v-if="(game.equippedGear ?? []).length > 0" class="chips">
+            <div v-for="gear in (game.equippedGear ?? [])" :key="gear.slot" class="item-chip">
+              <span>{{ gear.slot }}: <strong>{{ gear.name }}</strong></span>
+              <button class="btn btn-ghost btn-sm" :disabled="game.submitting" @click="run('unequip', { slot: gear.slot })">卸下</button>
+            </div>
+          </div>
+          <p v-else class="hint">当前未穿戴任何装备</p>
+
+          <h3 style="margin-top: var(--space-3);"><Backpack :size="14" /> 消耗品</h3>
+          <div v-if="consumables.length > 0" class="chips">
+            <button v-for="c in consumables" :key="c.slot.itemId" class="btn btn-sm" :disabled="game.submitting" @click="run('use_item', { itemId: c.slot.itemId, quantity: 1 })">
+              {{ c.def?.name }} ×{{ c.slot.quantity }}（使用）
             </button>
+          </div>
+          <p v-else class="hint">无可用消耗品</p>
+
+          <h3 style="margin-top: var(--space-3);"><Backpack :size="14" /> 背包物品</h3>
+          <div v-if="nonConsumables.length > 0" class="chips">
+            <div v-for="item in nonConsumables" :key="item.slot.itemId" class="item-chip">
+              <span>{{ item.def?.name ?? item.slot.itemId }} ×{{ item.slot.quantity }}</span>
+              <button v-if="item.def?.equipSlot" class="btn btn-sm" :disabled="game.submitting" @click="run('equip', { itemId: item.slot.itemId })">装备</button>
+            </div>
+          </div>
+          <p v-else-if="consumables.length === 0" class="hint">背包为空</p>
+
+          <div style="margin-top: var(--space-3);">
+            <RouterLink :to="{ name: 'inventory', params: { worldId } }" class="btn btn-ghost btn-sm">
+              前往背包与装备页面 →
+            </RouterLink>
           </div>
         </section>
 
@@ -803,9 +877,20 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   width: 74px;
 }
 
+.item-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 2px 8px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
 .action-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 3px;
   padding: 3px;
   margin: 0 0 var(--space-4);
@@ -928,10 +1013,37 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 .stream-head {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   font-size: var(--text-xs);
   color: var(--text-muted);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.stream-head-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.stream-head-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.chip-god {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  text-decoration: none;
+  font-size: var(--text-xs);
+  cursor: pointer;
+  transition: opacity 0.2s;
+}
+
+.chip-god:hover {
+  opacity: 0.85;
 }
 
 .stream {

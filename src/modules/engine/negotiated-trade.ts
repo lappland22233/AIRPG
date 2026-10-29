@@ -1,5 +1,5 @@
 import { uuid } from "@/db/uuid";
-import type { TradeDeal } from "@/modules/ai/trade-service";
+import type { TradeDeal } from "@/types/trade";
 import type { GameEvent, ProposedEvent } from "@/types";
 import { applyEvent, cloneGameState, type GameState } from "./game-state";
 import { buildTradeEvents } from "./inventory-engine";

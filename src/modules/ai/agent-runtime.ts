@@ -33,7 +33,13 @@ export class AgentBudget {
   }
   check(signal?: AbortSignal): void {
     if (signal?.aborted) throw new AiServiceError("aborted", "请求已取消");
-    if (this.tokens > this.limits.maxTotalTokens || Date.now() - this.startedAt >= this.limits.maxDurationMs) this.fail();
+    if (this.tokens > this.limits.maxTotalTokens) {
+      throw new AiServiceError("agent_budget", `本回合已计入 ${this.tokens} token，超过「每回合输入及输出 Token 预算」${this.limits.maxTotalTokens}。`);
+    }
+    const elapsed = Date.now() - this.startedAt;
+    if (elapsed >= this.limits.maxDurationMs) {
+      throw new AiServiceError("agent_budget", `本回合已耗时 ${elapsed}ms，达到「每回合耗时」上限 ${this.limits.maxDurationMs}ms。`);
+    }
   }
   fail(): never { throw new AiServiceError("agent_budget", "本回合 Agent 预算已耗尽，未完成的提议不会提交"); }
   claim(role: AiTask, input: number, output: number, signal?: AbortSignal, agentKey?: string, reserveRequests?: number): number {
@@ -44,7 +50,17 @@ export class AgentBudget {
     const key = agentKey ? `${role}:${agentKey}` : role;
     const step = (this.steps.get(key) ?? 0) + 1;
     const terminalTokens = reserve ? Math.min(Math.floor(this.limits.maxTotalTokens / 3), this.outputReserve + 5000) : 0;
-    if (this.requests >= this.limits.maxRequests - reserve || step > this.limits.maxStepsPerAgent || this.tokens + input + output + terminalTokens > this.limits.maxTotalTokens) this.fail();
+    // 预扣失败时不会发出请求，因此请求日志里看不到这一条；错误信息必须自己说清额度缺口。
+    if (this.requests >= this.limits.maxRequests - reserve) {
+      throw new AiServiceError("agent_budget", `本回合请求数已达上限：已发 ${this.requests} 次 / 上限 ${this.limits.maxRequests} 次${reserve ? `（为后续阶段保留 ${reserve} 次）` : ""}。请提高「每回合模型请求数」。`);
+    }
+    if (step > this.limits.maxStepsPerAgent) {
+      throw new AiServiceError("agent_budget", `该 Agent 已请求 ${step - 1} 次，达到「每个 Agent 请求数」上限 ${this.limits.maxStepsPerAgent}。`);
+    }
+    if (this.tokens + input + output + terminalTokens > this.limits.maxTotalTokens) {
+      const need = this.tokens + input + output + terminalTokens;
+      throw new AiServiceError("agent_budget", `Token 预算不足，请求未发出：本次约需 ${need}（已用 ${this.tokens} + 输入 ${input} + 输出上限 ${output}${terminalTokens ? ` + 后续阶段预留 ${terminalTokens}` : ""}），本回合上限 ${this.limits.maxTotalTokens}。请提高「每回合输入及输出 Token 预算」或降低该任务的最大输出 Token。`);
+    }
     this.requests++;
     this.steps.set(key, step);
     // Count conservatively even when the provider never reports usage.

@@ -29,6 +29,7 @@ function mountGame() {
     player: { id: "player", locationId: "location-1", inventory: [], hp: 1, maxHp: 1, mp: 1, maxMp: 1, stamina: 1, maxStamina: 1, level: 1 },
     playerLocation: null, npcsHere: [{ id: "npc-1", name: "甲" }, { id: "npc-2", name: "乙" }],
     characters: [], activeQuests: [], availableQuests: [], reachableLocations: [], partyMembers: [], recruitableNpcs: [],
+    playerSkills: [], equippedGear: [],
     entries: [entry("entry-1")], revision: 0, proposals: [], pendingLoot: [], timelineId: "timeline-1",
     currentEnding: null, inCombat: false, submitting: false, generating: false, generationPreview: null,
     turnCount: 0, worldTime: 0, aiEnabled: false, ensureGame: vi.fn(async () => {}), submitAction: vi.fn(),

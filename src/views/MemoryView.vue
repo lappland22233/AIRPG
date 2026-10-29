@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { Search, Brain, ShieldCheck, Filter, Info, Sparkles, Eye, Tag, Link2, Trash2 } from "@lucide/vue";
 import { memoryService } from "@/modules/memory/memory-service";
+import { batchEmbedMemories, type BatchEmbeddingProgress } from "@/modules/memory/memory-embedding-batch";
+import { modelNameForTask } from "@/modules/ai/ai-config-resolver";
 import { runIntegrityCheck } from "@/modules/memory/consistency-checker";
 import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { useWorldStore } from "@/app/stores/world";
@@ -59,6 +61,52 @@ const activeWorld = computed(() => worldStore.worlds.find((world) => world.id ==
 const promptCorrections = computed<MemoryPromptCorrection[]>(() => activeWorld.value?.memoryConfig.promptCorrections ?? []);
 
 const importanceLabels: Record<string, string> = { S: "S 不可丢失", A: "A 长期", B: "B 按需", C: "C 可压缩" };
+
+const batchEmbedding = ref(false);
+const embeddingProgress = ref<BatchEmbeddingProgress | null>(null);
+let embeddingAbortController: AbortController | null = null;
+
+const pendingEmbeddingsCount = computed(() => {
+  if (!activeConfig.value) return 0;
+  const modelName = modelNameForTask(activeConfig.value, "embedding");
+  return allMemories.value.filter(
+    (m) => m.embeddingModelName !== modelName || !Array.isArray(m.embedding) || m.embedding.length === 0,
+  ).length;
+});
+
+async function runBatchEmbedding(): Promise<void> {
+  if (!activeConfig.value || allMemories.value.length === 0 || batchEmbedding.value) return;
+  batchEmbedding.value = true;
+  embeddingAbortController = new AbortController();
+  embeddingProgress.value = null;
+  try {
+    const result = await batchEmbedMemories({
+      memories: allMemories.value,
+      config: activeConfig.value,
+      signal: embeddingAbortController.signal,
+      onProgress: (p) => {
+        embeddingProgress.value = p;
+      },
+    });
+    await memoryService.load(activeWorldId.value, activeTimelineId.value);
+    allMemories.value = memoryService.allMemories();
+    if (result.errors.length > 0) {
+      showError(`向量补算部分失败: 成功 ${result.succeeded} 条，失败 ${result.failed} 条`);
+    } else {
+      showSuccess(`向量补算完成: 成功补算 ${result.succeeded} 条记忆`);
+    }
+  } catch (err) {
+    showError(`向量补算异常: ${(err as Error).message}`);
+  } finally {
+    batchEmbedding.value = false;
+    embeddingAbortController = null;
+  }
+}
+
+function cancelBatchEmbedding(): void {
+  embeddingAbortController?.abort();
+}
+
 
 function conflictIdOf(report: RequestLog, conflict: NarrativeConflictDiagnostic, index: number): string {
   return conflict.id ?? `${report.id}:${index}`;
@@ -285,9 +333,28 @@ async function runAiManagement(): Promise<void> {
         </select>
         <span class="automation-state" :class="{ enabled: activeConfig?.memoryAutoManagement }"><Sparkles :size="14" /> 定期维护{{ activeConfig?.memoryAutoManagement ? "已开启" : "已关闭" }}</span>
         <RouterLink to="/settings/ai" class="btn btn-sm">AI 设置</RouterLink>
+        <button
+          class="btn btn-sm"
+          :disabled="!loaded || batchEmbedding || !activeConfig || pendingEmbeddingsCount === 0"
+          :title="pendingEmbeddingsCount > 0 ? `有 ${pendingEmbeddingsCount} 条记忆待补算或需更新向量` : '所有记忆向量已与当前模型对齐'"
+          @click="runBatchEmbedding"
+        >
+          <Brain :size="14" /> {{ batchEmbedding ? `向量补算中 (${embeddingProgress?.processed ?? 0}/${embeddingProgress?.total ?? 0})` : `向量补算 (${pendingEmbeddingsCount})` }}
+        </button>
+        <button v-if="batchEmbedding" class="btn btn-ghost btn-sm" @click="cancelBatchEmbedding">取消补算</button>
         <button class="btn btn-primary btn-sm" :disabled="!loaded || managing || !activeConfig" :title="activeConfig ? 'AI 整理记忆标签和检索等级，并修复可验证的完整性问题' : '请先配置可用 AI 模型'" @click="runAiManagement"><Sparkles :size="14" /> {{ managing ? "AI 整理与修复中…" : "AI 整理并修复" }}</button>
       </div>
     </header>
+
+    <section v-if="batchEmbedding && embeddingProgress" class="panel">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--space-2);">
+        <strong>正在批量补算记忆向量</strong>
+        <span class="hint">批次 {{ embeddingProgress.currentBatch }}/{{ embeddingProgress.totalBatches }}（已处理 {{ embeddingProgress.processed }}/{{ embeddingProgress.total }}）</span>
+      </div>
+      <div class="stat-track">
+        <div class="stat-fill" :style="{ width: Math.round((embeddingProgress.processed / (embeddingProgress.total || 1)) * 100) + '%' }"></div>
+      </div>
+    </section>
 
     <section v-if="activeWorld" class="panel memory-settings">
       <header><div><h2><Brain :size="16" /> 本世界记忆维护</h2><p class="hint">定期维护由 AI 设置中的总开关控制；失败纠错始终按下方模式执行。</p></div></header>

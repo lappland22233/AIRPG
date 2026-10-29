@@ -17,3 +17,6 @@ export * from "./engine-state";
 export * from "./combat-session";
 export * from "./random-record";
 export * from "./plugin";
+export * from "./trade";
+export * from "./trade";
+

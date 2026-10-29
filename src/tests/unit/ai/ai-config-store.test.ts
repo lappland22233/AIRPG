@@ -158,6 +158,18 @@ describe("ai-config store", () => {
     expect((await useAiConfigStore().testConnection(draft, "key")).message).toContain("未注册");
   });
 
+  it("回合 Token 预算不高于单次输出上限时拒绝保存，并指出具体任务", async () => {
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    // 默认旁白输出上限 8192，预算 4000 必然在预扣阶段失败。
+    await expect(store.saveConfig({ ...draft, agentConfig: { maxTotalTokens: 4000 } }))
+      .rejects.toThrow(/Token 预算.*旁白 8192/);
+    expect(store.getConfig(draft.id)).toBeUndefined();
+
+    await store.saveConfig({ ...draft, agentConfig: { maxTotalTokens: 200000 } });
+    expect(store.getConfig(draft.id)?.agentConfig?.maxTotalTokens).toBe(200000);
+  });
+
   it("服务商 ID 首尾空白会被规范化：保存与连接测试都不再误报未注册", async () => {
     const store = useAiConfigStore();
     const draft = { ...store.createDraft(), providerName: "  openai-compatible  " };

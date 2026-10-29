@@ -78,6 +78,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: "历史事件日志" },
   },
   {
+    path: "/game/:worldId/god",
+    name: "god",
+    component: () => import("@/views/GodModeView.vue"),
+    meta: { title: "God 模式" },
+  },
+  {
     path: "/game/:worldId/memory",
     name: "memory",
     component: () => import("@/views/MemoryView.vue"),

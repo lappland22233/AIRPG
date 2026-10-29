@@ -18,7 +18,7 @@ import {
 } from "@/modules/ai/secure-config";
 import { createAdapter, hasAdapter } from "@/modules/ai/providers/adapter-registry";
 import { toAiError } from "@/modules/ai/error-classifier";
-import { AI_TEXT_TASKS, MAX_DIALOGUE_CHARACTERS, MAX_DIALOGUE_SPEAKERS, activeGlobalConfigId, isValidOutputTokenLimit, normalizeAiConfig, setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
+import { AI_TASK_LABELS, AI_TEXT_TASKS, MAX_DIALOGUE_CHARACTERS, MAX_DIALOGUE_SPEAKERS, activeGlobalConfigId, isValidOutputTokenLimit, normalizeAiConfig, setActiveGlobalConfigId, tokenBudgetConflicts } from "@/modules/ai/ai-config-resolver";
 import { AGENT_LIMIT_KEYS, isValidAgentLimit } from "@/modules/ai/agent-limits";
 import type { AiConfig } from "@/types";
 
@@ -133,6 +133,14 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     }
     if (AGENT_LIMIT_KEYS.some((key) => config.agentConfig?.[key] !== undefined && !isValidAgentLimit(key, config.agentConfig[key]))) {
       throw new Error("Agent 回合额度必须留空或填写有效的正整数，耗时不得超过 2147483647 毫秒");
+    }
+    // 预算必须大于单次输出上限：否则预扣阶段必然失败，连请求都不会发出（日志里只剩一条「预算已耗尽」）。
+    const budgetConflicts = tokenBudgetConflicts(config);
+    if (budgetConflicts.length) {
+      const detail = budgetConflicts.map((item) => `${AI_TASK_LABELS[item.task]} ${item.outputTokens}`).join("、");
+      throw new Error(
+        `「每回合输入及输出 Token 预算」${config.agentConfig?.maxTotalTokens} 必须大于各任务的单次输出上限（输入估算还要另算），否则请求在发出前就会被拒绝且不留请求日志：${detail}。请提高预算或降低这些任务的输出上限。`,
+      );
     }
     const toSave = stripSecrets(config);
     toSave.providerName = normalizeProviderName(toSave.providerName);

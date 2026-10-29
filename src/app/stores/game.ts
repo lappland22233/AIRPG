@@ -47,7 +47,7 @@ import { negotiateTrade as negotiateTradeWithAi, normalizeTradeDeal, type TradeD
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
 import { setActivePluginWorld } from "@/modules/plugin/plugin-storage";
-import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
+import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, ItemInstance, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
 import type { AiProposalRecord } from "@/types/save";
 import type { LootDrop, ResolveLootInput } from "@/types/loot";
 import { previewSkill } from "@/modules/engine/skill-engine";
@@ -98,6 +98,8 @@ export const useGameStore = defineStore("game", () => {
   const promises = ref<PromiseRecord[]>([]);
   /** 已产生但尚未领取的战利品，随权威状态保存。 */
   const pendingLoot = ref<LootDrop[]>([]);
+  /** 物品实例集合，供装备查询与背包追踪 */
+  const itemInstances = ref<ItemInstance[]>([]);
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
@@ -169,6 +171,7 @@ export const useGameStore = defineStore("game", () => {
     combat.value = runtime.getCombat() ? deepClone(runtime.getCombat()!) : null;
     promises.value = state.promises.map((p) => deepClone(p));
     pendingLoot.value = [...state.pendingLoot.values()].map((drop) => deepClone(drop));
+    itemInstances.value = [...state.itemInstances.values()].map((i) => deepClone(i));
     revision.value += 1;
   }
 
@@ -224,6 +227,27 @@ export const useGameStore = defineStore("game", () => {
       if (!definition) return [];
       return [{ definition, learned, ...previewSkill(runtime!.getState(), player.value!.id, learned.skillId, combat.value ?? undefined) }];
     });
+  });
+
+  const equippedGear = computed(() => {
+    void revision.value;
+    if (!player.value) return [];
+    const list: Array<{ slot: string; instanceId: string; itemId: string; name: string; description?: string }> = [];
+    const instMap = new Map(itemInstances.value.map((i) => [i.id, i]));
+    for (const [slot, instanceId] of Object.entries(player.value.equipment)) {
+      if (!instanceId) continue;
+      const inst = instMap.get(instanceId);
+      const itemId = inst?.itemId ?? instanceId;
+      const def = world.value?.items.find((i) => i.id === itemId);
+      list.push({
+        slot,
+        instanceId,
+        itemId,
+        name: def?.name ?? itemId,
+        description: def?.description,
+      });
+    }
+    return list;
   });
 
   const learnableInitialSkills = computed(() => (world.value?.initialSkills ?? []).filter((entry) =>
@@ -1197,6 +1221,7 @@ export const useGameStore = defineStore("game", () => {
     generationPreview.value = null;
     proposals.value = [];
     pendingLoot.value = [];
+    itemInstances.value = [];
     endingId.value = null;
     revision.value += 1;
   }
@@ -1239,6 +1264,8 @@ export const useGameStore = defineStore("game", () => {
     currentLocationLoot,
     resolveLoot,
     playerSkills,
+    equippedGear,
+    itemInstances,
     learnableInitialSkills,
     skillTargets,
     startCombat: startCombatAction,

@@ -1,17 +1,28 @@
 <script setup lang="ts">
 import { computed, onMounted } from "vue";
-import { useRoute } from "vue-router";
-import { MapPin, Navigation } from "@lucide/vue";
+import { useRoute, useRouter } from "vue-router";
+import { Footprints, MapPin, Navigation } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
 import { routeTimeline } from "@/app/timeline-route";
+import { useToast } from "@/app/composables/useToast";
 
 const route = useRoute();
+const router = useRouter();
 const game = useGameStore();
+const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
 onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
 
 const dynamicIds = computed(() => new Set(game.dynamicLocationIds));
+
+const isReachable = (id: string) => game.reachableLocations.some((l) => l.id === id);
+
+async function moveTo(locId: string): Promise<void> {
+  const result = await game.submitAction("move", { toLocationId: locId });
+  if (!result.ok) showError(result.error ?? "无法前往该地点");
+  else await router.push({ name: "game", params: { worldId: worldId.value } });
+}
 
 const locationRows = computed(() =>
   (game.world?.locations ?? []).map((loc) => {
@@ -52,6 +63,14 @@ const connections = computed(() => {
             <span class="chip" :class="row.discovered ? 'chip-success' : 'chip-warning'">{{ row.discovered ? "已发现" : "未探索" }}</span>
             <span v-if="row.generated" class="chip chip-info" title="随剧情由 AI 生成的地点">AI 生成</span>
             <span class="hint">到访 {{ row.visited }} 次</span>
+            <button
+              v-if="!row.current && isReachable(row.loc.id)"
+              class="btn btn-sm btn-primary"
+              :disabled="game.submitting || game.inCombat"
+              @click="moveTo(row.loc.id)"
+            >
+              <Footprints :size="13" /> 前往
+            </button>
           </li>
         </ul>
       </section>

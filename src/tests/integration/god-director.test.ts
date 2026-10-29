@@ -95,4 +95,30 @@ describe("God 模式导演操作", () => {
     expect(loaded.getState().quests.get(quest.id)?.status).toBe("completed");
     expect(loaded.getPlayer()!.experience).toBe(after);
   });
+
+  it("状态型目标不静默覆盖玩家设定的未完成进度", async () => {
+    const world = testWorld();
+    world.godMode = { enabled: true, directives: "" };
+    const questDef = world.quests.find(quest => quest.objectives.some(objective => objective.type === "collect"))!;
+    const objective = questDef.objectives.find(item => item.type === "collect")!;
+    const potion = world.items.find(item => item.maxStack > 1)!;
+    objective.targetId = potion.id;
+    objective.required = 3;
+    const runtime = await startTemplateWorld(world);
+    const player = runtime.getPlayer()!;
+    await runtime.submit({ type: "accept_quest", actorId: player.id, parameters: { questId: questDef.id } });
+    const seq = runtime.getState().lastEventSeq;
+    await expect(applyGodOperation(runtime, { kind: "set_quest_objective", questId: questDef.id, objectiveId: objective.objectiveId, value: 1 })).rejects.toThrow(/背包/);
+    expect(runtime.getState().lastEventSeq).toBe(seq);
+    await applyGodOperation(runtime, { kind: "set_inventory", characterId: player.id, itemId: potion.id, quantity: 1 });
+    expect(runtime.getState().quests.get(questDef.id)?.objectives.find(item => item.objectiveId === objective.objectiveId)?.current).toBe(1);
+    await applyGodOperation(runtime, { kind: "set_quest_objective", questId: questDef.id, objectiveId: objective.objectiveId, value: 3 });
+    expect(runtime.getState().quests.get(questDef.id)?.objectives.find(item => item.objectiveId === objective.objectiveId)?.completed).toBe(true);
+
+    const main = world.quests.find(quest => quest.type === "main")!;
+    await runtime.submit({ type: "accept_quest", actorId: player.id, parameters: { questId: main.id } });
+    const reach = main.stages.flatMap(stage => stage.objectives).find(item => item.type === "reach")!;
+    await applyGodOperation(runtime, { kind: "move_character", characterId: player.id, locationId: reach.targetId! });
+    await expect(applyGodOperation(runtime, { kind: "set_quest_objective", questId: main.id, objectiveId: reach.objectiveId, value: 0 })).rejects.toThrow(/地点/);
+  });
 });

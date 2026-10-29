@@ -119,6 +119,17 @@ export async function applyGodOperation(runtime: GameRuntime, operation: GodOper
       if (!objective) throw new Error("任务目标不存在");
       if (!Number.isSafeInteger(operation.value) || operation.value < 0 || operation.value > objective.required) throw new Error(`目标进度必须是 0 到 ${objective.required} 的整数`);
       if (objective.current === operation.value) throw new Error("目标进度已经是所选数值");
+      // Incomplete state-based goals are recalculated after every commit. Do not
+      // report success for a value the engine would immediately overwrite.
+      if (operation.value < objective.required && objective.targetId) {
+        if (objective.type === "collect") {
+          const actual = Math.min(countInInventory(player, objective.targetId), objective.required);
+          if (operation.value !== actual) throw new Error("收集目标的未完成进度由玩家背包决定，请先调整玩家持有的对应物品数量，或直接完成目标");
+        } else if (objective.type === "reach") {
+          const actual = player.locationId === objective.targetId ? objective.required : 0;
+          if (operation.value !== actual) throw new Error("到达目标的未完成进度由玩家所在地点决定，请先调整玩家位置，或直接完成目标");
+        }
+      }
       events = [{ type: "QUEST_OBJECTIVE_PROGRESS", actorId: player.id, payload: { questId: quest.id, objectiveId: objective.objectiveId, current: operation.value, required: objective.required }, reason, importance: "A" }];
       verifyAsAiProposal = false;
       break;

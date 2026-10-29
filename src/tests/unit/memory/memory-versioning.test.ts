@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { MemoryService } from "@/modules/memory/memory-service";
+import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { applyGodOperation } from "@/modules/god/god-director";
 import { scoreMemory, DEFAULT_WEIGHTS } from "@/modules/memory/retrieval-engine";
-import { resetDatabase } from "@/tests/helpers/engine-test-utils";
+import { resetDatabase, startTemplateWorld, testWorld } from "@/tests/helpers/engine-test-utils";
 import type { GameEvent, MemoryRecord, RetrievalQuery } from "@/types";
 
 const promise = (id: string, promiseId: string, type: "PROMISE_MADE" | "PROMISE_FULFILLED", occurredAt: number): GameEvent => ({
@@ -40,5 +42,29 @@ describe("记忆事实版本", () => {
     const later = scoreMemory(record, { ...query, currentWorldTime: 60 + 60 * 24 * 30 }, new Map(), DEFAULT_WEIGHTS).recency;
     expect(now).toBe(1);
     expect(later).toBe(0);
+  });
+
+  it("God 复活取代死亡状态记忆，重载后仍保留复活事实及死亡历史", async () => {
+    const world = testWorld();
+    world.godMode = { enabled: true, directives: "" };
+    const runtime = await startTemplateWorld(world);
+    const npc = [...runtime.getState().characters.values()].find((character) => character.kind === "npc")!;
+    const service = new MemoryService();
+    await service.load(world.id, runtime.timelineId);
+    runtime.onAfterCommit(async (events) => { await service.onEventsCommitted(world.id, runtime.timelineId, events); });
+
+    await applyGodOperation(runtime, { kind: "set_health", characterId: npc.id, value: 0 });
+    await applyGodOperation(runtime, { kind: "set_health", characterId: npc.id, value: 1 });
+    const versions = (await memoriesRepository.byTimeline(runtime.timelineId)).filter((memory) => memory.category === "death" && memory.subjectIds.includes(npc.id));
+    expect(versions).toHaveLength(2);
+    const death = versions.find((memory) => memory.tags.includes("死亡"))!;
+    const revival = versions.find((memory) => memory.tags.includes("复活"))!;
+    expect(death).toMatchObject({ status: "superseded", supersededBy: revival.id });
+    expect(revival).toMatchObject({ status: "active", factKind: "certain", importanceLevel: "S" });
+
+    await service.load(world.id, runtime.timelineId);
+    const result = service.search({ ...query, worldId: world.id, timelineId: runtime.timelineId, entityIds: [npc.id] });
+    expect(result.hits.filter((hit) => hit.memory.category === "death").map((hit) => hit.memory.id)).toEqual([revival.id]);
+    expect((await GameRuntime.load(world.id, runtime.timelineId))?.getState().characters.get(npc.id)?.alive).toBe(true);
   });
 });

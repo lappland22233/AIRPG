@@ -50,6 +50,21 @@ const EXTRACTORS: Array<{ match: (e: GameEvent) => boolean; extract: Extractor }
     ],
   },
   {
+    // 复活与死亡是同一个角色生命状态的不同版本，保留原死亡事件作为历史。
+    match: (e) => e.type === "CHARACTER_REVIVED",
+    extract: (e) => [
+      memory(e, {
+        category: "death",
+        subjectIds: [String(e.payload.characterId)],
+        content: `${String(e.payload.characterId)} 已复活，目前存活`,
+        importance: 1,
+        importanceLevel: "S",
+        factKind: "certain",
+        tags: ["复活", "存活"],
+      }),
+    ],
+  },
+  {
     // 任务完成/失败（S 级）
     match: (e) => e.type === "QUEST_COMPLETED" || e.type === "QUEST_FAILED",
     extract: (e) => [

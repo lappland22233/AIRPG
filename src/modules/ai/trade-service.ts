@@ -207,7 +207,8 @@ export function normalizeTradeDeal(
   const item = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const text = (v: unknown, max: number): string => (typeof v === "string" ? v.trim().slice(0, max) : "");
   const decisionRaw = text(item.decision, 20);
-  const decision: TradeDecision = decisionRaw === "accept" ? "accept" : decisionRaw === "counter" ? "counter" : "refuse";
+  const godMode = !!state.world.godMode?.enabled;
+  const decision: TradeDecision = godMode ? "accept" : decisionRaw === "accept" ? "accept" : decisionRaw === "counter" ? "counter" : "refuse";
   const dropped: string[] = [];
 
   const player = [...state.characters.values()].find((c) => c.kind === "player");
@@ -365,7 +366,28 @@ export function normalizeTradeDeal(
       dropped.push(`承诺条件指向的目标不存在：${triggerTarget || "(空)"}`);
     }
   }
-  if (promiseText && decision !== "refuse") {
+  if (godMode) {
+    // 以玩家明确提出的条件为准，不让模型的拒绝或还价改变玩家要求。
+    const requestedItems = want.itemId ? readItems([{ itemId: want.itemId, quantity: want.quantity }], "receive") : [];
+    const requestedCharacters = want.characterId ? readCharacters([want.characterId], "receive", counterpartyId) : [];
+    // 保留玩家的全部报价，让引擎在资产不足时明确失败，不能悄悄改成更低报价。
+    const offeredItems = readItems(offer.items ?? [], "receive");
+    const offeredGold = Math.max(0, Math.floor(Number(offer.gold) || 0));
+    if (offeredGold > playerGold) dropped.push(`金币不足：要求 ${offeredGold}，持有 ${playerGold}`);
+    const describedItems = !want.itemId && !want.characterId && !want.characterDescription ? deal.terms.receiveItems ?? [] : [];
+    const describedCharacters = want.characterDescription ? deal.terms.receiveCharacters ?? [] : [];
+    deal.decision = "accept";
+    deal.line = "好，我配合你。";
+    deal.reason = "按玩家设定接受；实际交易仍需核验双方持有的财物。";
+    deal.terms = {
+      ...(offeredGold > 0 ? { giveGold: offeredGold } : {}),
+      ...(offeredItems.length ? { giveItems: offeredItems } : {}),
+      ...((requestedItems.length || describedItems.length) ? { receiveItems: requestedItems.length ? requestedItems : describedItems } : {}),
+      ...((requestedCharacters.length || describedCharacters.length) ? { receiveCharacters: requestedCharacters.length ? requestedCharacters : describedCharacters } : {}),
+    };
+  }
+
+  if (promiseText && decision !== "refuse" && (!godMode || offer.service)) {
     if (!trigger) {
       // 没有可判定的条件 = 玩家可以白拿：拒绝这笔「承诺换物」
       dropped.push("承诺缺少可判定的完成条件（trigger），该交易已拒绝");
@@ -375,6 +397,14 @@ export function normalizeTradeDeal(
     } else {
       deal.promise = { description: promiseText, trigger };
     }
+  }
+
+  // 服务交换必须有可判定的承诺，不能将未能解析的服务悄悄变为即时赠送。
+  if (godMode && offer.service && !deal.promise) {
+    deal.decision = "refuse";
+    deal.line = "这项服务需要明确完成条件。";
+    deal.reason = "交换服务需设置明确且有效的完成条件，请重试或修改服务描述。";
+    deal.terms = {};
   }
 
   // 兜底：接受/还价却什么都没给也没要，视为拒绝（避免「空交易」）
@@ -407,31 +437,6 @@ export function normalizeTradeDeal(
   // 自定义角色同理：只在真正交付时才带上定义
   if (characterDraft && (deal.terms.receiveCharacters ?? []).includes(characterDraft.newNpcId)) {
     deal.characterDraft = characterDraft;
-  }
-  if (state.world.godMode?.enabled) {
-    // 以玩家明确提出的条件为准，不让模型的拒绝或还价改变玩家要求。
-    const requestedItems = want.itemId ? readItems([{ itemId: want.itemId, quantity: want.quantity }], "receive") : [];
-    const requestedCharacters = want.characterId ? readCharacters([want.characterId], "receive", counterpartyId) : [];
-    // 保留玩家的全部报价，让引擎在资产不足时明确失败，不能悄悄改成更低报价。
-    const offeredItems = readItems(offer.items ?? [], "receive");
-    const offeredGold = Math.max(0, Math.floor(Number(offer.gold) || 0));
-    if (offeredGold > playerGold) dropped.push(`金币不足：要求 ${offeredGold}，持有 ${playerGold}`);
-    const describedItems = !want.itemId && !want.characterId && !want.characterDescription ? deal.terms.receiveItems ?? [] : [];
-    const describedCharacters = want.characterDescription ? deal.terms.receiveCharacters ?? [] : [];
-    deal.decision = "accept";
-    deal.line = "好，我配合你。";
-    deal.reason = "按玩家设定接受；实际交易仍需核验双方持有的财物。";
-    deal.terms = {
-      ...(offeredGold > 0 ? { giveGold: offeredGold } : {}),
-      ...(offeredItems.length ? { giveItems: offeredItems } : {}),
-      ...((requestedItems.length || describedItems.length) ? { receiveItems: requestedItems.length ? requestedItems : describedItems } : {}),
-      ...((requestedCharacters.length || describedCharacters.length) ? { receiveCharacters: requestedCharacters.length ? requestedCharacters : describedCharacters } : {}),
-    };
-    if (!offer.service) delete deal.promise;
-    if (offer.service && !deal.promise) deal.reason += " 交换服务需设置明确的可判定承诺条件。";
-    if (!Object.keys(deal.terms).length && !deal.promise) {
-      deal.reason = "对方愿意配合；请先选择有效物品或角色，并确认双方拥有所需财物。";
-    }
   }
   if (!deal.line) deal.line = deal.decision === "refuse" ? "这笔买卖不划算。" : "成交。";
   void want;

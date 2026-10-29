@@ -87,6 +87,84 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     expect((await GameRuntime.load(worldId, timelineId))?.getState().turnCount).toBe(1);
   });
 
+  it("回档读事件后另一标签提交，拒绝使用过期事件链并保留新提交", async () => {
+    await setup(2);
+    const originalRead = eventsRepository.byTimeline.bind(eventsRepository);
+    const before = await originalRead(timelineId);
+    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
+      const stale = await originalRead(id);
+      await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+      return stale;
+    });
+    try {
+      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页修改/);
+    } finally {
+      spy.mockRestore();
+    }
+    const actual = await originalRead(timelineId);
+    expect(actual.length).toBeGreaterThan(before.length);
+    expect(actual.slice(0, before.length)).toEqual(before);
+    expect(actual.map((event) => event.seq)).toEqual(actual.map((_, index) => index + 1));
+    expect((await gameStatesRepository.getHead(worldId, timelineId))?.lastEventSeq).toBe(actual.at(-1)?.seq);
+    expect((await GameRuntime.load(worldId, timelineId))?.getState().turnCount).toBe(3);
+  });
+
+  it("回档读事件后同序号事件被替换，事务检测 ABA 并保留新事件链", async () => {
+    await setup(2);
+    const originalRead = eventsRepository.byTimeline.bind(eventsRepository);
+    const before = await originalRead(timelineId);
+    const last = before.at(-1)!;
+    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
+      const stale = await originalRead(id);
+      await eventsRepository.delete(last.id);
+      await eventsRepository.put({ ...last, id: `${last.id}-replacement` });
+      return stale;
+    });
+    try {
+      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页修改/);
+    } finally {
+      spy.mockRestore();
+    }
+    const actual = await originalRead(timelineId);
+    expect(actual.length).toBe(before.length);
+    expect(actual.at(-1)?.id).toBe(`${last.id}-replacement`);
+    expect(actual.at(-1)?.seq).toBe(last.seq);
+    expect((await gameStatesRepository.getHead(worldId, timelineId))?.lastEventSeq).toBe(last.seq);
+  });
+
+  it("事件链不连续时拒绝回档，避免用损坏日志改写状态头", async () => {
+    await setup(2);
+    const all = await eventsRepository.byTimeline(timelineId);
+    await eventsRepository.delete(all[1].id);
+    const damaged = await eventsRepository.byTimeline(timelineId);
+    const head = await gameStatesRepository.getHead(worldId, timelineId);
+    await expect(rollbackTimeline(worldId, timelineId, all[0].seq)).rejects.toThrow(/检查完整性/);
+    expect(await eventsRepository.byTimeline(timelineId)).toEqual(damaged);
+    expect(await gameStatesRepository.getHead(worldId, timelineId)).toEqual(head);
+  });
+
+  it("修复损坏事件链时仍拒绝读取后的并发修改", async () => {
+    await setup(2);
+    const originalRead = eventsRepository.byTimeline.bind(eventsRepository);
+    const events = await originalRead(timelineId);
+    await eventsRepository.delete(events[1].id);
+    const last = events.at(-1)!;
+    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
+      const stale = await originalRead(id);
+      await eventsRepository.delete(last.id);
+      await eventsRepository.put({ ...last, id: `${last.id}-concurrent` });
+      return stale;
+    });
+    try {
+      await expect(rollbackTimeline(worldId, timelineId, events[0].seq, { repairDamagedLog: true })).rejects.toThrow(/其他标签页修改/);
+    } finally {
+      spy.mockRestore();
+    }
+    const actual = await originalRead(timelineId);
+    expect(actual.at(-1)?.id).toBe(`${last.id}-concurrent`);
+    expect((await gameStatesRepository.getHead(worldId, timelineId))?.lastEventSeq).toBe(last.seq);
+  });
+
   it("回档过程写入失败时事件、快照和状态头均不变", async () => {
     await setup(2);
     const target = (await eventsRepository.byTimeline(timelineId))[0].seq;

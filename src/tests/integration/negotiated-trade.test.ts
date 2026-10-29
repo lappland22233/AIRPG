@@ -248,4 +248,108 @@ describe("协商交易的原子结算", () => {
     expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(100);
   });
 
+  it("God 模式服务换物只在履行承诺后交付，并可重载", async () => {
+    const definition = (await worldsRepository.get(world.id))!;
+    definition.godMode = { enabled: true, directives: "" };
+    await runtime.updateWorldDefinition(definition);
+    const itemId = world.items[0].id;
+    const offer = { service: "去码头", gold: 5 };
+    const { deal } = normalizeTradeDeal({ decision: "accept", terms: { receiveItems: [{ itemId, quantity: 1 }] },
+      promise: { description: "去码头", trigger: { kind: "reach", targetId: world.locations[1].id }, rewardItems: [{ itemId, quantity: 1 }] },
+    }, runtime.getState(), { itemId, quantity: 1 }, offer, npcId);
+    expect(deal.decision).toBe("accept");
+    expect(deal.terms).toEqual({ giveGold: 5 });
+    expect(deal.promise?.rewardItems).toEqual([{ itemId, quantity: 1 }]);
+    const result = await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId],
+      parameters: { terms: deal.terms, promise: deal.promise } });
+    expect(result.events.some((event) => event.type === "PROMISE_MADE")).toBe(true);
+    expect(runtime.getState().promises[0].status).toBe("pending");
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(95);
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(0);
+    await runtime.submit({ type: "move", actorId: playerId, parameters: { toLocationId: world.locations[1].id } });
+    expect(runtime.getState().promises[0].status).toBe("fulfilled");
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(1);
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(1);
+    const loaded = (await GameRuntime.load(world.id, runtime.timelineId))!;
+    expect(loaded.getState().promises[0].status).toBe("fulfilled");
+    expect(countInInventory(loaded.getPlayer()!, itemId)).toBe(1);
+  });
+
+  it("God 模式保留模型拒绝时返回的有效服务承诺，并把玩家指定物品作为报酬", async () => {
+    const definition = (await worldsRepository.get(world.id))!;
+    definition.godMode = { enabled: true, directives: "" };
+    await runtime.updateWorldDefinition(definition);
+    const itemId = world.items[0].id;
+    const { deal } = normalizeTradeDeal({ decision: "refuse", line: "不行", terms: {},
+      promise: { description: "去码头", trigger: { kind: "reach", targetId: world.locations[1].id } },
+    }, runtime.getState(), { itemId, quantity: 1 }, { service: "去码头" }, npcId);
+    expect(deal.decision).toBe("accept");
+    expect(deal.promise?.rewardItems).toEqual([{ itemId, quantity: 1 }]);
+    expect(deal.terms.receiveItems).toBeUndefined();
+    await expect(runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId],
+      parameters: { terms: deal.terms, promise: deal.promise } })).resolves.toMatchObject({ committed: true });
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(0);
+  });
+
+  it.each([
+    ["缺少承诺", undefined],
+    ["缺少触发条件", { description: "去码头" }],
+    ["触发目标不存在", { description: "去码头", trigger: { kind: "reach", targetId: "missing-place" } }],
+  ])("God 模式服务换物%s时不会把报酬变成即时交付", async (_label, promise) => {
+    const definition = (await worldsRepository.get(world.id))!;
+    definition.godMode = { enabled: true, directives: "" };
+    await runtime.updateWorldDefinition(definition);
+    const itemId = world.items[0].id;
+    const { deal } = normalizeTradeDeal({ decision: "accept", terms: { receiveItems: [{ itemId, quantity: 1 }] }, promise },
+      runtime.getState(), { itemId, quantity: 1 }, { service: "去码头", gold: 5 }, npcId);
+    expect(deal.decision).toBe("refuse");
+    expect(deal.terms).toEqual({});
+    expect(deal.promise).toBeUndefined();
+    expect(deal.reason).toMatch(/承诺|条件/);
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(0);
+    expect(runtime.getPlayer()!.currencies[world.currencies[0].id]).toBe(100);
+  });
+
+  it("God 模式描述型物品的承诺奖励保留草稿且不重复", async () => {
+    const definition = (await worldsRepository.get(world.id))!;
+    definition.godMode = { enabled: true, directives: "" };
+    await runtime.updateWorldDefinition(definition);
+    const itemId = "god-draft-reward";
+    const { deal } = normalizeTradeDeal({ decision: "accept", terms: { receiveItems: [{ itemId, quantity: 2 }] },
+      itemDraft: { itemId, name: "信物", description: "特殊信物" },
+      promise: { description: "去码头", trigger: { kind: "reach", targetId: world.locations[1].id }, rewardItems: [{ itemId, quantity: 2 }] },
+    }, runtime.getState(), { description: "特殊信物", quantity: 2 }, { service: "去码头" }, npcId);
+    expect(deal.terms.receiveItems).toBeUndefined();
+    expect(deal.promise?.rewardItems).toEqual([{ itemId, quantity: 2 }]);
+    expect(deal.itemDraft?.itemId).toBe(itemId);
+    await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId],
+      parameters: { terms: deal.terms, promise: deal.promise, itemDraft: deal.itemDraft } });
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(0);
+    await runtime.submit({ type: "move", actorId: playerId, parameters: { toLocationId: world.locations[1].id } });
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(2);
+  });
+
+  it("没有服务承诺时 God 模式物品交易仍即时交付", async () => {
+    const definition = (await worldsRepository.get(world.id))!;
+    definition.godMode = { enabled: true, directives: "" };
+    await runtime.updateWorldDefinition(definition);
+    const itemId = world.items[0].id;
+    const { deal } = normalizeTradeDeal({ decision: "refuse" }, runtime.getState(), { itemId, quantity: 1 }, { gold: 5 }, npcId);
+    expect(deal.promise).toBeUndefined();
+    expect(deal.terms).toEqual({ giveGold: 5, receiveItems: [{ itemId, quantity: 1 }] });
+    await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: { terms: deal.terms } });
+    expect(countInInventory(runtime.getPlayer()!, itemId)).toBe(1);
+  });
+
+  it("普通模式服务交易仍保留延迟奖励", () => {
+    const itemId = world.items[0].id;
+    const { deal } = normalizeTradeDeal({ decision: "accept", terms: { receiveItems: [{ itemId, quantity: 1 }] },
+      promise: { description: "去码头", trigger: { kind: "reach", targetId: world.locations[1].id } },
+    }, runtime.getState(), { itemId, quantity: 1 }, { service: "去码头" }, npcId);
+    expect(deal.decision).toBe("accept");
+    expect(deal.terms.receiveItems).toBeUndefined();
+    expect(deal.promise?.rewardItems).toEqual([{ itemId, quantity: 1 }]);
+  });
+
 });

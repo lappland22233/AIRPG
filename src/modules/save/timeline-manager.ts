@@ -77,6 +77,7 @@ export async function rollbackTimeline(
   worldId: WorldId,
   timelineId: TimelineId,
   targetSeq: number,
+  options: { repairDamagedLog?: boolean } = {},
 ): Promise<RollbackResult> {
   const events = (await eventsRepository.byTimeline(timelineId)).sort((a, b) => a.seq - b.seq);
   const kept = events.filter((e) => e.seq <= targetSeq);
@@ -90,6 +91,14 @@ export async function rollbackTimeline(
     gameStatesRepository.getHead(worldId, timelineId),
   ]);
   if (!world) throw new Error("世界不存在，无法回档");
+  // A head read after the event read can already include another tab's commit.
+  // Never prepare a rollback from a partial or internally inconsistent chain.
+  const sourceSeq = events.at(-1)?.seq ?? 0;
+  const damaged = head?.lastEventSeq !== sourceSeq || events.some((event, index) => event.seq !== index + 1);
+  const keptIsPrefix = kept.every((event, index) => event.seq === index + 1) && (kept.at(-1)?.seq ?? 0) === targetSeq;
+  if (!head || (damaged && (!options.repairDamagedLog || !keptIsPrefix))) {
+    throw new Error("时间线事件日志与状态头不一致或已被其他标签页修改，请刷新并检查完整性后重试。");
+  }
   const staleMemories = memories.filter((m) => m.sourceEventIds.some((id) => removedEventIds.has(id)));
   const staleMemoryIds = new Set(staleMemories.map((memory) => memory.id));
   const restoredMemories = memories.filter((memory) => !staleMemoryIds.has(memory.id) && memory.supersededBy && staleMemoryIds.has(memory.supersededBy)).map((memory) => ({
@@ -133,7 +142,21 @@ export async function rollbackTimeline(
     const headStore = tx.objectStore("gameStates");
     const currentHead = headStore.get(GameStatesRepository.headId(worldId, timelineId));
     currentHead.onsuccess = () => {
-      if ((currentHead.result?.lastEventSeq ?? 0) !== (head?.lastEventSeq ?? 0)) {
+      if (!currentHead.result || currentHead.result.lastEventSeq !== head.lastEventSeq) {
+        concurrentCommit = true;
+        tx.abort();
+      }
+    };
+    // A rollback followed by new events can return to the same head sequence
+    // (ABA). Compare the whole immutable event identity sequence while the
+    // readwrite transaction holds the events store lock, not just the head.
+    const currentEvents = tx.objectStore("events").index("timelineId_seq")
+      .getAll(IDBKeyRange.bound([timelineId, -Infinity], [timelineId, Infinity]));
+    currentEvents.onsuccess = () => {
+      const actual = currentEvents.result as GameEvent[];
+      if (actual.length !== events.length || actual.some((event, index) =>
+        event.id !== events[index].id || event.seq !== events[index].seq
+      )) {
         concurrentCommit = true;
         tx.abort();
       }

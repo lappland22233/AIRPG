@@ -142,7 +142,7 @@ export async function repairTimeline(worldId: WorldId, timelineId: TimelineId): 
   let removedEvents = 0;
   let removedMemories = 0;
   if (lastValid < maxSeq) {
-    const result = await rollbackTimeline(worldId, timelineId, lastValid);
+    const result = await rollbackTimeline(worldId, timelineId, lastValid, { repairDamagedLog: true });
     removedEvents = result.removedEvents;
     removedMemories = result.removedMemories;
     removedSnapshots += result.removedSnapshots;

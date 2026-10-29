@@ -38,9 +38,11 @@ describe("God 模式剧情优先", () => {
     const prompt = buildTradePrompt(state, npc.id, { itemId: world.items[0].id, quantity: 1 }, {});
     expect(prompt.user).toContain("本世界的城主是玩家的朋友");
     expect(prompt.user).toContain("即时交付只能使用该角色实际持有的物品和货币");
+    expect(prompt.user).not.toContain("不能把自由民当货物卖");
     expect(prompt.system).toContain("不拒绝、不还价");
     state.world.godMode!.enabled = false;
     expect(buildTradePrompt(state, npc.id, { itemId: world.items[0].id, quantity: 1 }, {}).user).toContain("本世界的城主是玩家的朋友");
+    expect(buildTradePrompt(state, npc.id, { itemId: world.items[0].id, quantity: 1 }, {}).user).toContain("不能把自由民当货物卖");
   });
 
   it("本地剧情记下导演意图，连续拒绝也会有配合回应", () => {

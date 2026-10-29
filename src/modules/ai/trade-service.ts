@@ -178,9 +178,11 @@ export function buildTradePrompt(
         "itemId（3-64 位小写字母/数字/连字符/下划线）、name（≤30 字）、description（≤300 字）、" +
         "可选 category / rarity(common|uncommon|rare|epic|legendary) / consumable；" +
         "新定义本身不等于 NPC 持有该物品：即时交付必须有可用库存；否则需先建立权威库存，或把物品列为未来承诺的报酬。",
-      "7. 交易标的也可以是「人」：玩家想换一个角色时，用 terms.receiveCharacters 填角色 id（必须是对方有权交出的角色，且符合世界的社会结构——财产、契约仆役、被俘者之类；不能把自由民当货物卖）；" +
-        "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
-        "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
+      state.world.godMode?.enabled
+        ? "7. 按玩家指定的人物和剧情设定给出 terms.receiveCharacters，角色必须存在、在场且能由引擎接入队伍；不要捏造已发生的状态变化。"
+        : "7. 交易标的也可以是「人」：玩家想换一个角色时，用 terms.receiveCharacters 填角色 id（必须是对方有权交出的角色，且符合世界的社会结构——财产、契约仆役、被俘者之类；不能把自由民当货物卖）；" +
+          "玩家拿自己队伍里的人交换时用 terms.giveCharacters；若玩家想换的是「世界里没有现成定义的人」，用 characterDraft 给出定义" +
+          "（newNpcId/name/description/personality/level）。换人必须给出符合设定的交易理由。",
       "8. 若用 promise，必须同时给出 promise.trigger —— 可被引擎判定的完成条件：" +
         "{kind: reach(到达某地点)/talk(与某角色交谈)/kill(击杀某角色)/collect(持有某物品达数量), targetId, required}；targetId 必须是对应地点、角色或物品的已有 ID，collect 的 required 是持有数量；" +
         "没有 trigger 的承诺视为无效（会被拒绝）。",

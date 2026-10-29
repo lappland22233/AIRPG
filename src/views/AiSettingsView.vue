@@ -6,6 +6,7 @@ import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
 import { AI_TASKS, AI_TEXT_TASKS, activeGlobalConfigId, resolveAiConfigForWorld, setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 import { DEFAULT_AGENT_LIMITS, MAX_AGENT_DURATION_MS } from "@/modules/ai/agent-limits";
+import { listAdapters } from "@/modules/ai/providers/adapter-registry";
 import type { AgentLimits, AiConfig, AiTask, AiTextTask } from "@/types";
 
 const store = useAiConfigStore();
@@ -22,6 +23,19 @@ const pendingDelete = ref<AiConfig | null>(null);
 const selectedGlobalId = ref<string | null>(null);
 
 const configs = computed(() => store.configs);
+/** 已注册的适配器 ID：只能从这些值里选，避免手填出「未注册」配置。 */
+const adapterIds = ref<string[]>(listAdapters());
+const adapterOptions = computed<Array<{ id: string; label: string }>>(() => {
+  const ids = adapterIds.value.length ? adapterIds.value : ["openai-compatible"];
+  const current = editing.value?.providerName?.trim();
+  const options = ids.map((id) => ({ id, label: id }));
+  // 旧配置里的未知 ID 仍然列出（标注未注册），由用户显式改成可用值，不做静默替换。
+  return current && !ids.includes(current) ? [{ id: current, label: `（未注册）${current}` }, ...options] : options;
+});
+
+function refreshAdapters(): void {
+  adapterIds.value = listAdapters();
+}
 const taskLabels: Record<AiTask, string> = {
   narration: "旁白", dialogue: "对话", interaction: "交谈行动", memory: "记忆管理",
   npcAgency: "NPC 自主行动", summary: "记忆摘要", embedding: "向量嵌入", worldGen: "世界生成", trade: "交易协商", "world-validation": "世界校验",
@@ -35,6 +49,7 @@ const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
 ];
 
 onMounted(async () => {
+  refreshAdapters();
   await store.loadConfigs();
   await syncActiveConfig();
 });
@@ -53,6 +68,7 @@ async function selectGlobalConfig(config: AiConfig): Promise<void> {
 }
 
 function startNew(): void {
+  refreshAdapters();
   editing.value = store.createDraft();
   keyInput.value = "";
   storeLocally.value = false;
@@ -60,7 +76,11 @@ function startNew(): void {
 }
 
 function startEdit(config: AiConfig): void {
-  editing.value = JSON.parse(JSON.stringify(config)) as AiConfig;
+  refreshAdapters();
+  const draft = JSON.parse(JSON.stringify(config)) as AiConfig;
+  // 下拉框按去空白后的值匹配，否则带空格的历史值会显示为未选中。
+  draft.providerName = draft.providerName?.trim() ?? "";
+  editing.value = draft;
   keyInput.value = "";
   storeLocally.value = config.apiKeyStorage === "local";
   testResult.value = null;
@@ -219,9 +239,11 @@ async function confirmDelete(): Promise<void> {
 
       <div class="form-grid">
         <div class="field">
-          <label class="label" for="cfg-provider">服务商名称（适配器 ID）</label>
-          <input id="cfg-provider" v-model="editing.providerName" class="input" type="text" placeholder="openai-compatible" />
-          <p class="hint">默认 openai-compatible；其他接口形态需注册适配器（阶段 7 插件）。</p>
+          <label class="label" for="cfg-provider">服务商（适配器 ID）</label>
+          <select id="cfg-provider" v-model="editing.providerName" class="select">
+            <option v-for="option in adapterOptions" :key="option.id" :value="option.id">{{ option.label }}</option>
+          </select>
+          <p class="hint">默认 openai-compatible；其他接口形态需由内置插件注册适配器（外链插件不支持该扩展点）。</p>
         </div>
         <div class="field">
           <label class="label" for="cfg-model">模型名称</label>

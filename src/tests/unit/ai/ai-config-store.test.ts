@@ -158,6 +158,28 @@ describe("ai-config store", () => {
     expect((await useAiConfigStore().testConnection(draft, "key")).message).toContain("未注册");
   });
 
+  it("服务商 ID 首尾空白会被规范化：保存与连接测试都不再误报未注册", async () => {
+    const store = useAiConfigStore();
+    const draft = { ...store.createDraft(), providerName: "  openai-compatible  " };
+    await store.saveConfig(draft, "sk-trim-key");
+    expect(store.getConfig(draft.id)!.providerName).toBe("openai-compatible");
+
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ choices: [{ message: { content: "pong" } }] }), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await store.testConnection({ ...store.createDraft(), providerName: " openai-compatible\t" }, "sk-trim-key");
+    expect(result.message).not.toContain("未注册");
+    expect(result.ok).toBe(true);
+  });
+
+  it("旧记录缺少服务商 ID 时回退默认适配器，未知 ID 保持原样", async () => {
+    const { normalizeAiConfig } = await import("@/modules/ai/ai-config-resolver");
+    const draft = useAiConfigStore().createDraft();
+    expect(normalizeAiConfig({ ...draft, providerName: "   " }).providerName).toBe("openai-compatible");
+    expect(normalizeAiConfig({ ...draft, providerName: "plugin-adapter" }).providerName).toBe("plugin-adapter");
+  });
+
   it("删除当前配置会清除持久化选择", async () => {
     const { activeGlobalConfigId, setActiveGlobalConfigId } = await import("@/modules/ai/ai-config-resolver");
     const store = useAiConfigStore();

@@ -15,6 +15,7 @@ const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
 export const AI_TASKS = ["narration", "dialogue", "interaction", "memory", "npcAgency", "summary", "embedding", "worldGen", "trade", "world-validation"] as const;
 export const AI_TEXT_TASKS: readonly AiTextTask[] = AI_TASKS.filter((task): task is AiTextTask => task !== "embedding");
 const LEGACY_WORLD_GENERATION_MIN_TOKENS = 4000;
+export const DEFAULT_PROVIDER_NAME = "openai-compatible";
 const FALLBACK_OUTPUT_TOKENS = 2000;
 export const DEFAULT_DIALOGUE_MAX_SPEAKERS = 3;
 export const DEFAULT_DIALOGUE_MAX_CHARACTERS = 300;
@@ -51,6 +52,9 @@ export function normalizeAiConfig(config: AiConfig): AiConfig {
   })) as AiConfig["taskMaxOutputTokens"];
   return {
     ...config,
+    // 早期记录的 providerName 可能缺失或只有空白（该字段曾经不参与适配器选择），
+    // 这里只补默认值；非空的未知 ID 保持原样，避免把插件适配器静默改到兼容接口。
+    providerName: config.providerName?.trim() || DEFAULT_PROVIDER_NAME,
     // 旧版界面将 select 的布尔值存成字符串，读取时修复而不丢弃其他缓存设置。
     cacheConfig: {
       ...config.cacheConfig,

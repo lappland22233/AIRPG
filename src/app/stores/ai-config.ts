@@ -28,9 +28,15 @@ export interface ConnectionTestResult {
   latencyMs: number;
 }
 
+/** 适配器 ID 一律按去空白后的规范化值处理：带空格/制表符的历史输入不应被判为「未注册」。 */
+export function normalizeProviderName(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 /** 在保存和测试时校验，不能依赖非 form 提交的浏览器控件校验。 */
 function validateConfig(config: AiConfig): void {
-  if (!config.providerName?.trim() || !hasAdapter(config.providerName)) {
+  const providerName = normalizeProviderName(config.providerName);
+  if (!providerName || !hasAdapter(providerName)) {
     throw new Error("AI 适配器未注册，请选择已注册的适配器或启用对应插件");
   }
   if (!config.modelName?.trim()) throw new Error("模型名称不能为空");
@@ -129,7 +135,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       throw new Error("Agent 回合额度必须留空或填写有效的正整数，耗时不得超过 2147483647 毫秒");
     }
     const toSave = stripSecrets(config);
-    toSave.providerName = toSave.providerName.trim();
+    toSave.providerName = normalizeProviderName(toSave.providerName);
     toSave.modelName = toSave.modelName.trim();
     toSave.apiBaseUrl = toSave.apiBaseUrl.trim().replace(/\/+$/, "");
     toSave.updatedAt = Date.now();
@@ -180,7 +186,12 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       const key = keyInput || effectiveKey(config);
       if (!key) return { ok: false, message: "尚未设置 API Key", latencyMs: 0 };
       const baseUrl = config.apiBaseUrl.trim().replace(/\/+$/, "");
-      const adapter = createAdapter({ ...config, apiBaseUrl: baseUrl, apiKey: key });
+      const adapter = createAdapter({
+        ...config,
+        providerName: normalizeProviderName(config.providerName),
+        apiBaseUrl: baseUrl,
+        apiKey: key,
+      });
       const result = await adapter.chat({
         model: config.modelName.trim(),
         messages: [{ role: "user", content: "ping" }],

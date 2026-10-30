@@ -14,6 +14,7 @@ vi.mock("@/app/stores/world", () => ({ useWorldStore: () => ({ saveWorld: vi.fn(
 vi.mock("@/app/composables/useToast", () => ({ useToast: () => ({ showError: mocked.error, showSuccess: mocked.success }) }));
 vi.mock("@/modules/ai/world-gen-service", () => ({
   DEFAULT_LOCATION_COUNT: 1, DEFAULT_NPC_COUNT: 1, DEFAULT_QUEST_COUNT: 1,
+  DEFAULT_ITEM_COUNT: 1, DEFAULT_SKILL_COUNT: 1, DEFAULT_WEEKLY_QUEST_COUNT: 1,
   MAX_LOCATION_COUNT: 10, MAX_NPC_COUNT: 10, MAX_QUEST_COUNT: 10,
   resolveGenerationConfig: async () => ({ providerName: "test", modelName: "test" }),
   generateWorldFromBrief: mocked.generate,
@@ -27,7 +28,7 @@ async function flush(): Promise<void> {
 }
 
 const draft = {
-  world: { name: "已有草稿", description: "保留原预览", era: "旧时代", geography: "旧地点", socialStructure: "旧社会", locations: [], npcs: [], quests: [], attributeDefinitions: [] },
+  world: { name: "已有草稿", description: "保留原预览", era: "旧时代", geography: "旧地点", socialStructure: "旧社会", locations: [], npcs: [], quests: [], items: [], skills: [], endings: [], weeklyQuestPool: [], attributeDefinitions: [] },
   steps: [], notes: [], dropped: [],
 };
 

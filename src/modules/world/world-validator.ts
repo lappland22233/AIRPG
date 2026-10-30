@@ -244,6 +244,19 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
           }
         }
       }
+      // 招募门禁条件校验
+      const recruit = npc.recruitment;
+      if (recruit) {
+        if (recruit.minFavorability !== undefined && (!Number.isFinite(recruit.minFavorability) || recruit.minFavorability < -100 || recruit.minFavorability > 100)) {
+          err(`npcs.${npc.id}.recruitment.minFavorability`, `招募最低好感度必须在 -100..100：${String(recruit.minFavorability)}`);
+        }
+        if (recruit.minTrust !== undefined && (!Number.isFinite(recruit.minTrust) || recruit.minTrust < -100 || recruit.minTrust > 100)) {
+          err(`npcs.${npc.id}.recruitment.minTrust`, `招募最低信任度必须在 -100..100：${String(recruit.minTrust)}`);
+        }
+        if (recruit.maxHostility !== undefined && (!Number.isFinite(recruit.maxHostility) || recruit.maxHostility < -100 || recruit.maxHostility > 100)) {
+          err(`npcs.${npc.id}.recruitment.maxHostility`, `招募最高敌意必须在 -100..100：${String(recruit.maxHostility)}`);
+        }
+      }
     }
     const companions = npcs.filter((npc) => npc.isCompanion);
     if (companions.length > MAX_INITIAL_COMPANIONS) {

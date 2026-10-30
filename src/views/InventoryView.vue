@@ -41,26 +41,40 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
       <h1><Backpack :size="22" /> 背包与装备</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
+    <div v-if="!game.isReady" class="empty-state" role="status" aria-live="polite">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
-      <section class="panel currencies">
-        <span v-for="c in currencies" :key="c.id"><Coins :size="14" /> {{ c.name }} {{ c.amount }}</span>
+      <section class="panel currencies" role="region" aria-label="持有货币">
+        <span v-for="c in currencies" :key="c.id" :aria-label="`${c.name}：${c.amount}`">
+          <Coins :size="14" aria-hidden="true" /> {{ c.name }} {{ c.amount }}
+        </span>
         <span v-if="currencies.length === 0" class="hint">无货币</span>
       </section>
 
       <section v-if="game.pendingLoot.length" class="panel"><LootPanel /></section>
 
-      <section class="panel">
+      <section class="panel" role="region" aria-label="已穿戴装备">
         <h2>已穿戴装备（{{ game.equippedGear.length }}）</h2>
-        <table class="item-table">
-          <thead><tr><th>槽位</th><th>名称</th><th>操作</th></tr></thead>
+        <table class="item-table" aria-label="已穿戴装备列表">
+          <caption class="sr-only">已穿戴装备列表</caption>
+          <thead>
+            <tr>
+              <th scope="col">槽位</th>
+              <th scope="col">名称</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
           <tbody>
             <tr v-for="gear in game.equippedGear" :key="gear.slot">
               <td><span class="chip">{{ gear.slot }}</span></td>
               <td><strong>{{ gear.name }}</strong></td>
               <td class="row-actions">
-                <button class="btn btn-sm btn-ghost" :disabled="game.submitting || game.inCombat" @click="act('unequip', { slot: gear.slot })">
+                <button
+                  class="btn btn-sm btn-ghost"
+                  :disabled="game.submitting || game.inCombat"
+                  :aria-label="`卸下槽位 ${gear.slot} 装备 ${gear.name}`"
+                  @click="act('unequip', { slot: gear.slot })"
+                >
                   卸下
                 </button>
               </td>
@@ -70,10 +84,17 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
         </table>
       </section>
 
-      <section class="panel">
-        <h2>物品</h2>
-        <table class="item-table">
-          <thead><tr><th>名称</th><th>数量</th><th>操作</th></tr></thead>
+      <section class="panel" role="region" aria-label="背包物品">
+        <h2>物品（{{ items.length }}）</h2>
+        <table class="item-table" aria-label="背包物品列表">
+          <caption class="sr-only">背包物品列表</caption>
+          <thead>
+            <tr>
+              <th scope="col">名称</th>
+              <th scope="col">数量</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
           <tbody>
             <tr v-for="entry in items" :key="entry.slot.itemId + (entry.slot.instanceId ?? '')">
               <td>
@@ -82,10 +103,22 @@ async function act(type: string, params: Record<string, unknown>, targetIds: str
               </td>
               <td>{{ entry.slot.quantity }}</td>
               <td class="row-actions">
-                <button v-if="entry.def?.equipSlot" class="btn btn-sm" @click="act('equip', { itemId: entry.slot.itemId })">
-                  <Hand :size="13" /> 装备
+                <button
+                  v-if="entry.def?.equipSlot"
+                  class="btn btn-sm"
+                  :aria-label="`装备 ${entry.def?.name ?? entry.slot.itemId}`"
+                  @click="act('equip', { itemId: entry.slot.itemId })"
+                >
+                  <Hand :size="13" aria-hidden="true" /> 装备
                 </button>
-                <button v-if="entry.def?.consumable" class="btn btn-sm" @click="act('use_item', { itemId: entry.slot.itemId, quantity: 1 })">使用</button>
+                <button
+                  v-if="entry.def?.consumable"
+                  class="btn btn-sm"
+                  :aria-label="`使用 1 个 ${entry.def?.name ?? entry.slot.itemId}`"
+                  @click="act('use_item', { itemId: entry.slot.itemId, quantity: 1 })"
+                >
+                  使用
+                </button>
               </td>
             </tr>
             <tr v-if="items.length === 0"><td colspan="3" class="hint">背包为空</td></tr>

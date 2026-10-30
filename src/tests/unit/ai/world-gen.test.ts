@@ -13,6 +13,18 @@ import {
   generateCompanions,
   generateLocations,
   generateWorldFromBrief,
+  buildItemPrompt,
+  buildSkillPrompt,
+  buildEndingPrompt,
+  buildWeeklyQuestPrompt,
+  generateItems,
+  generateSkills,
+  generateEndings,
+  generateWeeklyQuests,
+  normalizeGeneratedItems,
+  normalizeGeneratedSkills,
+  normalizeGeneratedEndings,
+  normalizeGeneratedWeeklyQuests,
   normalizeGeneratedAttributes,
   normalizeGeneratedLocations,
   normalizeGeneratedNpcs,
@@ -674,5 +686,219 @@ describe("端到端（Mock API）", () => {
     expect(logs[0].status).toBe("error");
     expect(logs[0].turnId).toBe("world-gen");
     expect(logs[0].usage).toMatchObject({ promptTokens: 100, completionTokens: 20 });
+  });
+});
+
+describe("物品生成与校验", () => {
+  it("规范化物品：正确分配分类、稀有度、装备插槽与属性加成", () => {
+    const raw = {
+      items: [
+        {
+          id: "item-rusty-blade",
+          name: "生锈铁剑",
+          category: "weapon",
+          rarity: "common",
+          description: "一把带有锈迹的单手短剑",
+          equipSlot: "main_hand",
+          equipmentBonuses: { [world.attributeDefinitions[0].id]: 5 },
+          buyPrice: 20,
+          sellPrice: 10,
+        },
+        {
+          id: "item-healing-salve",
+          name: "止血草膏",
+          category: "consumable",
+          rarity: "common",
+          description: "涂抹伤口能缓慢止血",
+          buyPrice: 15,
+        },
+        {
+          id: "INVALID_ID!!!",
+          name: "坏格式",
+        },
+      ],
+    };
+    const result = normalizeGeneratedItems(raw, world, 3);
+    expect(result.items).toHaveLength(2);
+    expect(result.items[0].id).toBe("item-rusty-blade");
+    expect(result.items[0].equipSlot).toBe("main_hand");
+    expect(result.items[0].useEffects).toEqual([{ kind: "attributeBonus", attribute: world.attributeDefinitions[0].id, amount: 5, temporary: false }]);
+    expect(result.items[1].consumable).toBe(true);
+    expect(result.items[1].useEffects).toEqual([{ kind: "heal", amount: 20 }]);
+    expect(result.dropped).toHaveLength(1);
+    expect(buildItemPrompt(world, 2).user).toContain("装备属性加成只能使用");
+  });
+});
+
+describe("技能生成与校验", () => {
+  it("规范化主动技能：分配消耗、冷却与效果，并默认选取初始技能", () => {
+    const raw = {
+      skills: [
+        {
+          id: "skill-power-strike",
+          name: "重击",
+          description: "奋力一击，造成额外伤害",
+          target: "enemy",
+          cost: { resource: "stamina", amount: 15 },
+          cooldownTurns: 1,
+          damageMultiplier: "1.5",
+          effects: [{ kind: "damage", amount: 30, damageType: "physical" }],
+        },
+        {
+          id: "skill-first-aid",
+          name: "应急包扎",
+          description: "简单处理伤势",
+          target: "self",
+          cost: { resource: "mp", amount: 10 },
+          effects: [{ kind: "heal", amount: 25 }],
+        },
+      ],
+    };
+    const result = normalizeGeneratedSkills(raw, world, 2);
+    expect(result.skills).toHaveLength(2);
+    expect(result.skills[0].type).toBe("active");
+    expect(result.skills[0].target).toBe("enemy");
+    expect(result.skills[0].effects?.[0]).toEqual({ kind: "damage", amount: 30, damageType: "physical" });
+    expect(result.initialSkills).toEqual([{ skillId: "skill-power-strike", level: 1 }, { skillId: "skill-first-aid", level: 1 }]);
+    expect(buildSkillPrompt(world, 2).user).toContain("主动技能");
+  });
+});
+
+describe("结局与周常任务生成与校验", () => {
+  it("规范化结局：正确生成结局及对应的触发条件", () => {
+    const raw = {
+      endings: [
+        {
+          id: "ending-dawn-new",
+          name: "破晓之时",
+          description: "危机彻底化解，黎明升起。",
+          isGoodEnding: true,
+          conditions: [{ kind: "questStatus", questId: world.quests[0]?.id, status: "completed" }],
+        },
+      ],
+    };
+    const result = normalizeGeneratedEndings(raw, world);
+    expect(result.endings).toHaveLength(1);
+    expect(result.endings[0].name).toBe("破晓之时");
+    expect(result.endings[0].isGoodEnding).toBe(true);
+    expect(result.endingConditions).toHaveLength(1);
+    expect(result.endingConditions[0].endingId).toBe("ending-dawn-new");
+    expect(buildEndingPrompt(world).user).toContain("已有任务");
+  });
+
+  it("规范化周常任务：生成任务目标与引用检查", () => {
+    const raw = {
+      weeklyQuests: [
+        {
+          id: "weekly-patrol-yard",
+          title: "清剿堆场",
+          description: "每周清理堆场出没的游荡者",
+          objectives: [
+            { objectiveId: "obj-reach", description: "前往地点", type: "reach", targetId: homeId(), required: 1 },
+          ],
+          rewards: { experience: 100, gold: 50 },
+        },
+      ],
+    };
+    const result = normalizeGeneratedWeeklyQuests(raw, world, 2);
+    expect(result.weeklyQuests).toHaveLength(1);
+    expect(result.weeklyQuests[0].title).toBe("清剿堆场");
+    expect(result.weeklyQuests[0].objectives[0].targetId).toBe(homeId());
+    expect(buildWeeklyQuestPrompt(world, 2).user).toContain("周任务要求");
+  });
+});
+
+describe("全流程 8 步世界生成 (generateWorldFromBrief)", () => {
+  it("编排完整世界：涵盖世界观、地点、人物、物品、任务、技能、结局与周常池，生成后可启动游玩", async () => {
+    const base = createEmptyWorld("未命名世界");
+    const responses = [
+      // 1) 设定
+      { name: "星火纪元", description: "核冬后的废土世界", style: "post_apocalyptic" },
+      // 2) 地点
+      { locations: [
+        { id: "loc-shelter", name: "避难所", description: "地下坚固掩体", type: "interior", dangerLevel: 1, discoveredByDefault: true },
+        { id: "loc-ruins", name: "地表废墟", description: "被辐射风暴洗劫的遗址", type: "wilderness", dangerLevel: 3, connectFromId: "loc-shelter", travelMinutes: 30 },
+      ] },
+      // 3) NPC
+      { npcs: [
+        { id: "npc-engineer", name: "机械师", description: "掌管避难所水净化系统", locationId: "loc-shelter", level: 2 },
+      ] },
+      // 4) 物品
+      { items: [
+        { id: "item-wrench", name: "重型扳手", category: "weapon", rarity: "common", description: "既是工具也是防身利器", equipSlot: "main_hand", buyPrice: 20 },
+        { id: "item-canned-food", name: "军用罐头", category: "consumable", rarity: "common", description: "提供基础热量", buyPrice: 10 },
+      ] },
+      // 5) 任务
+      { quests: [
+        {
+          id: "quest-filter-repair",
+          title: "净化滤芯",
+          description: "前往地表废墟寻找备用净水滤芯",
+          type: "main",
+          stages: [
+            { title: "探索废墟", description: "前往地表废墟", objectives: [{ objectiveId: "obj-1", description: "抵达地表废墟", type: "reach", targetId: "loc-ruins", required: 1 }] },
+          ],
+          rewards: { experience: 200, gold: 50 },
+        },
+      ] },
+      // 6) 技能
+      { skills: [
+        { id: "skill-overclock", name: "设备过载", description: "临时激活机械潜能", target: "enemy", cost: { resource: "stamina", amount: 10 }, effects: [{ kind: "damage", amount: 25 }] },
+      ] },
+      // 7) 结局
+      { endings: [
+        { id: "ending-oasis", name: "绿洲重生", description: "净水系统全面恢复，避难所成为周边荒原的希望灯塔", isGoodEnding: true, conditions: [{ kind: "questStatus", questId: "quest-filter-repair", status: "completed" }] },
+      ] },
+      // 8) 周常任务池
+      { weeklyQuests: [
+        { id: "weekly-salvage", title: "定期拾荒", description: "每周去地表废墟收集可用零件", objectives: [{ objectiveId: "obj-w1", description: "前往废墟搜寻", type: "reach", targetId: "loc-ruins", required: 1 }], rewards: { experience: 100, gold: 40 } },
+      ] },
+    ];
+
+    let call = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const payload = responses[Math.min(call, responses.length - 1)];
+        call += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify(payload) } }],
+            usage: { prompt_tokens: 300, completion_tokens: 100 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }),
+    );
+
+    const result = await generateWorldFromBrief({
+      brief: "核冬后的废土世界，幸存者在地底与地表废墟求生。",
+      base,
+      config: config(),
+      locationCount: 2,
+      npcCount: 1,
+      questCount: 1,
+      itemCount: 2,
+      skillCount: 1,
+      includeEndings: true,
+      weeklyQuestCount: 1,
+    });
+
+    // 8 步全部产出
+    expect(result.steps).toHaveLength(8);
+    expect(result.world.name).toBe("星火纪元");
+    expect(result.world.locations).toHaveLength(2);
+    expect(result.world.npcs).toHaveLength(1);
+    expect(result.world.items).toHaveLength(2);
+    expect(result.world.quests).toHaveLength(1);
+    expect(result.world.skills).toHaveLength(1);
+    expect(result.world.initialSkills).toHaveLength(1);
+    expect(result.world.endings).toHaveLength(1);
+    expect(result.world.ruleset.endingConditions).toHaveLength(1);
+    expect(result.world.weeklyQuestPool).toHaveLength(1);
+
+    // 严格校验世界结构与启动检查
+    expect(validateWorld(result.world).errors).toEqual([]);
+    expect(checkWorldLaunchable(result.world).ok).toBe(true);
   });
 });

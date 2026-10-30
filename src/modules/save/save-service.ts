@@ -42,19 +42,52 @@ import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from ".
 import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
 import { remapEventReferences, remapSnapshotState } from "./event-reference-remap";
 import { PLUGIN_DATA_LIMITS, pluginDataSize } from "@/modules/plugin/storage-limits";
+import { pluginManager } from "@/modules/plugin/plugin-manager";
+import { sanitizePluginDataForExport, getPluginSaveRedactor } from "@/modules/plugin/plugin-migration";
 
-/** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded·redacted 丢弃） */
+/** 收集插件数据（按各插件 manifest.saveData 策略：included 导出 / excluded 丢弃 / redacted 脱敏清洗） */
 async function collectPluginData(worldId: WorldId): Promise<Record<string, unknown>> {
   const instances = await pluginInstancesRepository.getAll();
   const policy = new Map(instances.map((i) => [i.id, i.manifest.saveData]));
   const records = await pluginDataRepository.byWorld(worldId);
   const out: Record<string, { dataSchemaVersion: number; values: Record<string, unknown> }> = Object.create(null);
+  const byPlugin = new Map<string, typeof records>();
   for (const record of records) {
-    const policyValue = policy.get(record.pluginId) ?? "included";
-    if (policyValue === "excluded" || policyValue === "redacted") continue;
-    const namespace = out[record.pluginId] ??= { dataSchemaVersion: record.dataSchemaVersion ?? 1, values: Object.create(null) };
-    namespace.dataSchemaVersion = Math.max(namespace.dataSchemaVersion, record.dataSchemaVersion ?? 1);
-    namespace.values[record.key] = record.value;
+    const list = byPlugin.get(record.pluginId) ?? [];
+    list.push(record);
+    byPlugin.set(record.pluginId, list);
+  }
+
+  for (const [pluginId, pluginRecords] of byPlugin.entries()) {
+    const policyValue = policy.get(pluginId) ?? "included";
+    if (policyValue === "excluded") continue;
+
+    const dataSchemaVersion = Math.max(...pluginRecords.map((r) => r.dataSchemaVersion ?? 1));
+    const rawValues: Record<string, unknown> = Object.create(null);
+    for (const r of pluginRecords) {
+      rawValues[r.key] = r.value;
+    }
+
+    if (policyValue === "redacted") {
+      const customRedactor = getPluginSaveRedactor(pluginId) ?? pluginManager.getSaveRedactor(pluginId);
+      let sanitizedValues: Record<string, unknown>;
+      if (customRedactor) {
+        sanitizedValues = await customRedactor(rawValues, { worldId, pluginId });
+      } else {
+        sanitizedValues = sanitizePluginDataForExport(rawValues);
+      }
+      if (sanitizedValues && Object.keys(sanitizedValues).length > 0) {
+        out[pluginId] = {
+          dataSchemaVersion,
+          values: sanitizedValues,
+        };
+      }
+    } else {
+      out[pluginId] = {
+        dataSchemaVersion,
+        values: rawValues,
+      };
+    }
   }
   // Do not silently produce an export that our importer would reject, including
   // pre-existing data created before write limits were enforced.

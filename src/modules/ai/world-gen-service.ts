@@ -20,6 +20,14 @@ import type {
   ObjectiveDefinition,
   QuestDefinition,
   QuestStageDefinition,
+  EndingConditionRule,
+  EndingDefinition,
+  ItemDefinition,
+  RuleCondition,
+  RuleEffect,
+  SkillDefinition,
+  SkillEffect,
+  WeeklyQuestTemplate,
   WorldDefinition,
   WorldLore,
   WorldStory,
@@ -87,6 +95,50 @@ const MAX_QUEST_GOLD = 300;
 
 export const DEFAULT_QUEST_COUNT = 3;
 export const MAX_QUEST_COUNT = 6;
+
+export const DEFAULT_ITEM_COUNT = 4;
+export const MAX_ITEM_COUNT = 10;
+export const DEFAULT_SKILL_COUNT = 3;
+export const MAX_SKILL_COUNT = 8;
+export const DEFAULT_WEEKLY_QUEST_COUNT = 3;
+export const MAX_WEEKLY_QUEST_COUNT = 6;
+
+const MAX_ITEM_NAME_LENGTH = 30;
+const MAX_ITEM_DESCRIPTION_LENGTH = 200;
+const MAX_SKILL_NAME_LENGTH = 30;
+const MAX_SKILL_DESCRIPTION_LENGTH = 200;
+const MAX_ENDING_NAME_LENGTH = 40;
+const MAX_ENDING_DESCRIPTION_LENGTH = 300;
+
+export interface GeneratedItems {
+  items: ItemDefinition[];
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
+
+export interface GeneratedSkills {
+  skills: SkillDefinition[];
+  initialSkills: Array<{ skillId: string; level: number }>;
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
+
+export interface GeneratedEndings {
+  endings: EndingDefinition[];
+  endingConditions: EndingConditionRule[];
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
+
+export interface GeneratedWeeklyQuests {
+  weeklyQuests: WeeklyQuestTemplate[];
+  dropped: string[];
+  notes: string[];
+  usage?: TokenUsage;
+}
 
 /** 创作任务用固定温度：偏低以保证结构稳定，上限 1 */
 const GENERATION_TEMPERATURE = 0.8;
@@ -1037,6 +1089,531 @@ export async function generateQuests(options: {
   return { ...normalized, usage: call.usage };
 }
 
+export function buildItemPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
+  const currencyId = world.currencies[0]?.id ?? "gold";
+  const currencyName = world.currencies[0]?.name ?? "金币";
+  const attrLines = world.attributeDefinitions.map((a) => `${a.id} (${a.name})`).join(", ");
+
+  return {
+    system: "你是资深 TRPG 物品与装备数值设计师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
+    user: [
+      "【世界设定】",
+      worldBrief(world),
+      "",
+      `【可用属性】装备属性加成只能使用以下已有属性 ID：${attrLines || "无"}`,
+      `【通用货币】${currencyName} (${currencyId})`,
+      "",
+      `【物品要求】请设计 ${count} 个贴合世界观的特色物品/装备（包含 1-2 件武器、1 件防具、1-2 件消耗品/特殊道具），要求：`,
+      "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 item- 前缀）；",
+      `2. name 不超过 ${MAX_ITEM_NAME_LENGTH} 字；description 不超过 ${MAX_ITEM_DESCRIPTION_LENGTH} 字；`,
+      "3. category：从 weapon / armor / accessory / consumable / material / quest 中选择；",
+      "4. rarity：从 common / uncommon / rare / epic 中选择；",
+      "5. equipSlot：武器填 main_hand，防具填 head/body/legs/feet，饰品填 accessory，非装备留空或 null；",
+      "6. equipmentBonuses：装备属性加成对象，键为可用属性 ID，值为 1-20 整数，非装备留空；",
+      "7. buyPrice (5-500) 与 sellPrice (通常为买价的一半)；",
+      "8. consumable：消耗品填 true，装备与其他填 false；",
+      "",
+      "【输出格式】只输出：",
+      '{"items":[{"id":"item-xxx","name":"…","category":"weapon","rarity":"common","description":"…","equipSlot":"main_hand","equipmentBonuses":{"atk":5},"buyPrice":30,"sellPrice":15,"consumable":false}]}',
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  };
+}
+
+export function normalizeGeneratedItems(raw: unknown, world: WorldDefinition, limit: number): GeneratedItems {
+  const result: GeneratedItems = { items: [], dropped: [], notes: [] };
+  const itemsRaw = asArray(asRecord(raw).items);
+  const currencyId = world.currencies[0]?.id ?? "gold";
+  const validAttributes = new Set(world.attributeDefinitions.map((a) => a.id));
+  const knownItemIds = new Set(world.items.map((i) => i.id));
+
+  const validCategories = new Set(["weapon", "armor", "accessory", "consumable", "material", "quest", "misc"]);
+  const validRarities = new Set(["common", "uncommon", "rare", "epic", "legendary", "unique"]);
+  const validSlots = new Set(["main_hand", "off_hand", "head", "body", "legs", "feet", "accessory"]);
+
+  for (const entry of itemsRaw) {
+    if (result.items.length >= limit) break;
+    const item = asRecord(entry);
+    const id = text(item.id);
+    const name = text(item.name);
+    const description = text(item.description);
+    const categoryRaw = text(item.category).toLowerCase();
+    const rarityRaw = text(item.rarity).toLowerCase();
+
+    if (!id || !LOCATION_ID_RE.test(id)) {
+      result.dropped.push(`物品 ID 格式非法：${id || "(空)"}`);
+      continue;
+    }
+    if (knownItemIds.has(id)) {
+      result.dropped.push(`物品 ID 重复：${id}`);
+      continue;
+    }
+    if (!name) {
+      result.dropped.push(`物品「${id}」缺少名称`);
+      continue;
+    }
+    if (name.length > MAX_ITEM_NAME_LENGTH) {
+      result.dropped.push(`物品「${name}」名称过长（>${MAX_ITEM_NAME_LENGTH} 字）`);
+      continue;
+    }
+
+    const category = validCategories.has(categoryRaw) ? categoryRaw : "misc";
+    const rarity = validRarities.has(rarityRaw) ? (rarityRaw as ItemDefinition["rarity"]) : "common";
+    const isEquipment = category === "weapon" || category === "armor" || category === "accessory";
+    const equipSlotRaw = text(item.equipSlot).toLowerCase();
+    const equipSlot = isEquipment && validSlots.has(equipSlotRaw) ? equipSlotRaw : (category === "weapon" ? "main_hand" : category === "armor" ? "body" : undefined);
+
+    const bonuses: Record<string, number> = {};
+    if (isEquipment && typeof item.equipmentBonuses === "object" && item.equipmentBonuses !== null) {
+      for (const [attrId, val] of Object.entries(item.equipmentBonuses as Record<string, unknown>)) {
+        if (validAttributes.has(attrId) && Number.isFinite(Number(val))) {
+          bonuses[attrId] = Math.min(50, Math.max(1, Math.floor(Number(val))));
+        }
+      }
+    }
+
+    const buyPrice = Math.max(1, Math.min(1000, Math.floor(Number(item.buyPrice) || 10)));
+    const sellPrice = Math.max(1, Math.min(buyPrice, Math.floor(Number(item.sellPrice) || Math.floor(buyPrice / 2))));
+    const consumable = Boolean(item.consumable) || category === "consumable";
+
+    const useEffects: RuleEffect[] = [];
+    if (consumable) {
+      useEffects.push({ kind: "heal", amount: 20 });
+    }
+    for (const [attr, amount] of Object.entries(bonuses)) {
+      useEffects.push({ kind: "attributeBonus", attribute: attr, amount, temporary: false });
+    }
+
+    result.items.push({
+      id,
+      name,
+      description: description.slice(0, MAX_ITEM_DESCRIPTION_LENGTH),
+      category,
+      rarity,
+      weight: isEquipment ? 1.5 : 0.2,
+      maxStack: isEquipment ? 1 : 99,
+      buyPrice,
+      sellPrice,
+      currencyId,
+      equipSlot,
+
+      unique: rarity === "unique",
+      tradeable: true,
+      droppable: true,
+      consumable,
+      useEffects: useEffects.length > 0 ? useEffects : undefined,
+    });
+    knownItemIds.add(id);
+  }
+  return result;
+}
+
+export async function generateItems(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  count?: number;
+  signal?: AbortSignal;
+}): Promise<GeneratedItems> {
+  const count = clampCount(options.count, DEFAULT_ITEM_COUNT, MAX_ITEM_COUNT);
+  const call = await callGenerationModel(
+    options.config,
+    buildItemPrompt(options.world, count),
+    options.world.id,
+    "生成物品",
+    options.signal,
+  );
+  const normalized = normalizeGeneratedItems(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `物品规范化：采用 ${normalized.items.length} 件。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
+}
+
+export function buildSkillPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
+  return {
+    system: "你是资深 TRPG 战斗与法术设计师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
+    user: [
+      "【世界设定】",
+      worldBrief(world),
+      "",
+      `【技能要求】请设计 ${count} 个符合世界风格的主动技能（包含攻击、防御/治疗或战术效果），要求：`,
+      "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 skill- 前缀）；",
+      `2. name 不超过 ${MAX_SKILL_NAME_LENGTH} 字；description 不超过 ${MAX_SKILL_DESCRIPTION_LENGTH} 字；`,
+      "3. target：从 self / enemy / ally / any 中选择（攻击通常为 enemy，治疗通常为 ally 或 self）；",
+      "4. cost：资源消耗，resource 可选 mp 或 stamina，amount 为 5-30 整数；",
+      "5. cooldownTurns：本人行动冷却回合（0-5 整数）；",
+      "6. damageMultiplier：攻击技能伤害倍率公式，如 1.2 或 1.5，辅助/治疗技能填 0 或留空；",
+      "7. effects：数组，包含基础效果：",
+      "   - 伤害：{\"kind\":\"damage\",\"amount\":20,\"damageType\":\"physical\"或\"magical\"}",
+      "   - 治疗：{\"kind\":\"heal\",\"amount\":25}",
+      "   - 恢复：{\"kind\":\"resourceRestore\",\"resource\":\"mp\"或\"stamina\",\"amount\":15}",
+      "",
+      "【输出格式】只输出：",
+      '{"skills":[{"id":"skill-xxx","name":"…","description":"…","target":"enemy","maxLevel":5,"cost":{"resource":"stamina","amount":10},"cooldownTurns":1,"damageMultiplier":"1.2","effects":[{"kind":"damage","amount":20,"damageType":"physical"}]}]}',
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  };
+}
+
+export function normalizeGeneratedSkills(raw: unknown, world: WorldDefinition, limit: number): GeneratedSkills {
+  const result: GeneratedSkills = { skills: [], initialSkills: [], dropped: [], notes: [] };
+  const skillsRaw = asArray(asRecord(raw).skills);
+  const knownSkillIds = new Set(world.skills.map((s) => s.id));
+  const validTargets = new Set(["self", "ally", "enemy", "any"]);
+
+  for (const entry of skillsRaw) {
+    if (result.skills.length >= limit) break;
+    const skill = asRecord(entry);
+    const id = text(skill.id);
+    const name = text(skill.name);
+    const description = text(skill.description);
+    const targetRaw = text(skill.target).toLowerCase();
+
+    if (!id || !LOCATION_ID_RE.test(id)) {
+      result.dropped.push(`技能 ID 格式非法：${id || "(空)"}`);
+      continue;
+    }
+    if (knownSkillIds.has(id)) {
+      result.dropped.push(`技能 ID 重复：${id}`);
+      continue;
+    }
+    if (!name) {
+      result.dropped.push(`技能「${id}」缺少名称`);
+      continue;
+    }
+    if (name.length > MAX_SKILL_NAME_LENGTH) {
+      result.dropped.push(`技能「${name}」名称过长（>${MAX_SKILL_NAME_LENGTH} 字）`);
+      continue;
+    }
+
+    const target = validTargets.has(targetRaw) ? (targetRaw as SkillDefinition["target"]) : "enemy";
+    const costRaw = asRecord(skill.cost);
+    const resRaw = text(costRaw.resource).toLowerCase();
+    const resource = resRaw === "mp" ? "mp" : "stamina";
+    const costAmount = Math.max(0, Math.min(100, Math.floor(Number(costRaw.amount) || 10)));
+    const cooldownTurns = Math.max(0, Math.min(10, Math.floor(Number(skill.cooldownTurns) || 0)));
+
+    const effects: SkillEffect[] = [];
+    for (const effEntry of asArray(skill.effects)) {
+      const eff = asRecord(effEntry);
+      const kind = text(eff.kind);
+      if (kind === "damage") {
+        effects.push({
+          kind: "damage",
+          amount: Math.max(1, Math.min(200, Math.floor(Number(eff.amount) || 20))),
+          damageType: text(eff.damageType) === "magical" ? "magical" : "physical",
+        });
+      } else if (kind === "heal") {
+        effects.push({
+          kind: "heal",
+          amount: Math.max(1, Math.min(200, Math.floor(Number(eff.amount) || 20))),
+        });
+      } else if (kind === "restoreMp" || (kind === "resourceRestore" && text(eff.resource) === "mp")) {
+        effects.push({
+          kind: "restoreMp",
+          amount: Math.max(1, Math.min(100, Math.floor(Number(eff.amount) || 10))),
+        });
+      } else if (kind === "restoreStamina" || (kind === "resourceRestore" && text(eff.resource) === "stamina")) {
+        effects.push({
+          kind: "restoreStamina",
+          amount: Math.max(1, Math.min(100, Math.floor(Number(eff.amount) || 10))),
+        });
+      }
+    }
+    if (effects.length === 0) {
+      effects.push({ kind: "damage", amount: 15, damageType: "physical" });
+    }
+
+    const damageMultiplier = skill.damageMultiplier ? String(skill.damageMultiplier).slice(0, 10) : undefined;
+
+    result.skills.push({
+      id,
+      name,
+      description: description.slice(0, MAX_SKILL_DESCRIPTION_LENGTH),
+      type: "active",
+      target,
+      maxLevel: 5,
+      cost: { resource, amount: costAmount },
+      cooldownTurns,
+      damageMultiplier,
+      effects,
+      trainable: true,
+    });
+    knownSkillIds.add(id);
+  }
+
+  if (result.skills.length > 0) {
+    result.initialSkills = result.skills.slice(0, Math.min(2, result.skills.length)).map((s) => ({ skillId: s.id, level: 1 }));
+  }
+
+  return result;
+}
+
+export async function generateSkills(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  count?: number;
+  signal?: AbortSignal;
+}): Promise<GeneratedSkills> {
+  const count = clampCount(options.count, DEFAULT_SKILL_COUNT, MAX_SKILL_COUNT);
+  const call = await callGenerationModel(
+    options.config,
+    buildSkillPrompt(options.world, count),
+    options.world.id,
+    "生成技能",
+    options.signal,
+  );
+  const normalized = normalizeGeneratedSkills(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `技能规范化：采用 ${normalized.skills.length} 个（初始技能 ${normalized.initialSkills.length} 个）。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
+}
+
+export function buildEndingPrompt(world: WorldDefinition): { system: string; user: string } {
+  const questLines = world.quests.map((q) => `- ${q.id} | ${q.title} (${q.type})`).join("\n");
+  const mainQuest = world.quests.find((q) => q.type === "main") ?? world.quests[0];
+
+  return {
+    system: "你是资深 TRPG 剧情结局策划。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
+    user: [
+      "【世界设定】",
+      worldBrief(world),
+      "",
+      "【已有任务】",
+      questLines || "（无任务）",
+      "",
+      "【结局要求】请设计 2-3 个结局，包含至少 1 个胜利结局（isGoodEnding: true）和 1 个其它结局，要求：",
+      "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 ending- 前缀）；",
+      `2. name 不超过 ${MAX_ENDING_NAME_LENGTH} 字；description 不超过 ${MAX_ENDING_DESCRIPTION_LENGTH} 字，交代终局尾声；`,
+      "3. isGoodEnding: 布尔值；",
+      `4. conditions: 触发条件数组，推荐引用已有主线任务（如 questStatus 条件，questId: "${mainQuest?.id ?? 'quest-1'}", status: "completed"）；`,
+      "",
+      "【输出格式】只输出：",
+      `{"endings":[{"id":"ending-victory","name":"新黎明","description":"完成了所有嘱托，迎来了晨曦。","isGoodEnding":true,"conditions":[{"kind":"questStatus","questId":"${mainQuest?.id ?? 'quest-1'}","status":"completed"}]}]}`,
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  };
+}
+
+export function normalizeGeneratedEndings(raw: unknown, world: WorldDefinition): GeneratedEndings {
+  const result: GeneratedEndings = { endings: [], endingConditions: [], dropped: [], notes: [] };
+  const endingsRaw = asArray(asRecord(raw).endings);
+  const knownEndingIds = new Set(world.endings.map((e) => e.id));
+  const questIds = new Set(world.quests.map((q) => q.id));
+  const fallbackQuestId = world.quests[0]?.id;
+
+  for (const entry of endingsRaw) {
+    if (result.endings.length >= 4) break;
+    const ending = asRecord(entry);
+    const id = text(ending.id);
+    const name = text(ending.name);
+    const description = text(ending.description);
+
+    if (!id || !LOCATION_ID_RE.test(id)) {
+      result.dropped.push(`结局 ID 格式非法：${id || "(空)"}`);
+      continue;
+    }
+    if (knownEndingIds.has(id)) {
+      result.dropped.push(`结局 ID 重复：${id}`);
+      continue;
+    }
+    if (!name) {
+      result.dropped.push(`结局「${id}」缺少名称`);
+      continue;
+    }
+
+    const isGoodEnding = Boolean(ending.isGoodEnding);
+    const conditions: RuleCondition[] = [];
+    for (const condEntry of asArray(ending.conditions)) {
+      const cond = asRecord(condEntry);
+      const kind = text(cond.kind);
+      if (kind === "questStatus") {
+        const qId = text(cond.questId);
+        const targetQ = questIds.has(qId) ? qId : fallbackQuestId;
+        if (targetQ) {
+          conditions.push({ kind: "questStatus", questId: targetQ, status: "completed" });
+        }
+      } else if (kind === "atLocation") {
+        const locId = text(cond.locationId);
+        if (world.locations.some((l) => l.id === locId)) {
+          conditions.push({ kind: "atLocation", entityId: "player", locationId: locId });
+        }
+      }
+    }
+    if (conditions.length === 0 && fallbackQuestId) {
+      conditions.push({ kind: "questStatus", questId: fallbackQuestId, status: "completed" });
+    }
+
+    result.endings.push({
+      id,
+      name,
+      description: description.slice(0, MAX_ENDING_DESCRIPTION_LENGTH),
+      isGoodEnding,
+    });
+    result.endingConditions.push({
+      endingId: id,
+      conditions,
+    });
+    knownEndingIds.add(id);
+  }
+  return result;
+}
+
+export async function generateEndings(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  signal?: AbortSignal;
+}): Promise<GeneratedEndings> {
+  const call = await callGenerationModel(
+    options.config,
+    buildEndingPrompt(options.world),
+    options.world.id,
+    "生成结局",
+    options.signal,
+  );
+  const normalized = normalizeGeneratedEndings(call.payload, options.world);
+  await appendGenerationNormalization(call.logId, `结局规范化：采用 ${normalized.endings.length} 个。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
+}
+
+export function buildWeeklyQuestPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
+  const locLines = world.locations.slice(0, 10).map((l) => `${l.id} (${l.name})`).join(", ");
+  const npcLines = (world.npcs ?? []).slice(0, 10).map((n) => `${n.id} (${n.name})`).join(", ");
+  const itemLines = world.items.slice(0, 10).map((i) => `${i.id} (${i.name})`).join(", ");
+
+  return {
+    system: "你是资深 TRPG 周常任务模板设计师。只输出 JSON 对象，不要解释、寒暄或 Markdown 代码块。",
+    user: [
+      "【世界设定】",
+      worldBrief(world),
+      "",
+      `【可用地点】${locLines || "无"}`,
+      `【可用人物】${npcLines || "无"}`,
+      `【可用物品】${itemLines || "无"}`,
+      "",
+      `【周任务要求】请设计 ${count} 个周常任务候选模板（作为每周循环抽取的轮替任务池），要求：`,
+      "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 weekly- 前缀）；",
+      "2. title 与 description 贴合世界日常委托或巡逻事件；",
+      "3. objectives：目标数组，包含 objectiveId、description、type（reach/talk/collect/kill）、targetId（引用上述真实 ID）与 required 数量；",
+      "4. rewards：experience（80-300）与 gold（50-200）；",
+      "",
+      "【输出格式】只输出：",
+      '{"weeklyQuests":[{"id":"weekly-patrol","title":"日常巡查","description":"每周巡检周边区域的安全","objectives":[{"objectiveId":"obj-1","description":"巡查目标区域","type":"reach","targetId":"loc-xxx","required":1}],"rewards":{"experience":150,"gold":80}}]}',
+    ]
+      .filter((line) => line !== "")
+      .join("\n"),
+  };
+}
+
+export function normalizeGeneratedWeeklyQuests(raw: unknown, world: WorldDefinition, limit: number): GeneratedWeeklyQuests {
+  const result: GeneratedWeeklyQuests = { weeklyQuests: [], dropped: [], notes: [] };
+  const weeklyRaw = asArray(asRecord(raw).weeklyQuests);
+  const knownIds = new Set((world.weeklyQuestPool ?? []).map((w) => w.id));
+  const locationIds = new Set(world.locations.map((l) => l.id));
+  const npcIds = new Set((world.npcs ?? []).map((n) => n.id));
+  const itemIds = new Set(world.items.map((i) => i.id));
+  const currencyId = world.currencies[0]?.id ?? "gold";
+
+  for (const entry of weeklyRaw) {
+    if (result.weeklyQuests.length >= limit) break;
+    const wq = asRecord(entry);
+    const id = text(wq.id);
+    const title = text(wq.title);
+    const description = text(wq.description);
+
+    if (!id || !LOCATION_ID_RE.test(id)) {
+      result.dropped.push(`周常任务 ID 格式非法：${id || "(空)"}`);
+      continue;
+    }
+    if (knownIds.has(id)) {
+      result.dropped.push(`周常任务 ID 重复：${id}`);
+      continue;
+    }
+    if (!title) {
+      result.dropped.push(`周常任务「${id}」缺少标题`);
+      continue;
+    }
+
+    const objectives: ObjectiveDefinition[] = [];
+    for (const objEntry of asArray(wq.objectives)) {
+      const obj = asRecord(objEntry);
+      const objectiveId = text(obj.objectiveId) || `obj-${objectives.length + 1}`;
+      const objType = text(obj.type);
+      const targetId = text(obj.targetId);
+
+      const isValid =
+        objType === "reach" ? locationIds.has(targetId) :
+        objType === "talk" ? npcIds.has(targetId) :
+        objType === "collect" ? itemIds.has(targetId) :
+        objType === "kill" ? true : false;
+
+      if (!isValid && objType !== "kill") {
+        result.dropped.push(`周常任务「${title}」目标 targetId 无效或不存在：${targetId}`);
+        continue;
+      }
+
+      objectives.push({
+        objectiveId,
+        description: text(obj.description).slice(0, MAX_OBJECTIVE_DESCRIPTION_LENGTH) || "周常任务目标",
+        type: (objType as ObjectiveDefinition["type"]) || "reach",
+        targetId: targetId || undefined,
+        required: Math.max(1, Math.min(10, Math.floor(Number(obj.required) || 1))),
+      });
+    }
+
+    if (objectives.length === 0) {
+      const firstLoc = world.locations[0]?.id;
+      if (firstLoc) {
+        objectives.push({
+          objectiveId: "obj-1",
+          description: "巡视主要地点",
+          type: "reach",
+          targetId: firstLoc,
+          required: 1,
+        });
+      }
+    }
+
+    const rewardsRaw = asRecord(wq.rewards);
+    const currenciesRaw = asRecord(rewardsRaw.currencies);
+    const gold = Math.max(0, Math.min(MAX_QUEST_GOLD, Math.floor(Number(rewardsRaw.gold ?? currenciesRaw[currencyId]) || 50)));
+    const experience = Math.max(0, Math.min(MAX_QUEST_EXPERIENCE, Math.floor(Number(rewardsRaw.experience) || 100)));
+
+    result.weeklyQuests.push({
+      id,
+      title: title.slice(0, MAX_QUEST_TITLE_LENGTH),
+      description: description.slice(0, MAX_QUEST_DESCRIPTION_LENGTH),
+      objectives,
+      rewards: {
+        experience,
+        currencies: gold > 0 ? { [currencyId]: gold } : {},
+      },
+    });
+    knownIds.add(id);
+  }
+  return result;
+}
+
+export async function generateWeeklyQuests(options: {
+  world: WorldDefinition;
+  config: AiConfig;
+  count?: number;
+  signal?: AbortSignal;
+}): Promise<GeneratedWeeklyQuests> {
+  const count = clampCount(options.count, DEFAULT_WEEKLY_QUEST_COUNT, MAX_WEEKLY_QUEST_COUNT);
+  const call = await callGenerationModel(
+    options.config,
+    buildWeeklyQuestPrompt(options.world, count),
+    options.world.id,
+    "生成周常任务池",
+    options.signal,
+  );
+  const normalized = normalizeGeneratedWeeklyQuests(call.payload, options.world, count);
+  await appendGenerationNormalization(call.logId, `周常任务规范化：采用 ${normalized.weeklyQuests.length} 条模板。`, normalized.notes, normalized.dropped);
+  return { ...normalized, usage: call.usage };
+}
+
+
 export interface QuickWorldParams {
   /** 作者的一句话/一段设定（可长可短，直接作为创作输入） */
   brief: string;
@@ -1046,6 +1623,10 @@ export interface QuickWorldParams {
   locationCount?: number;
   npcCount?: number;
   questCount?: number;
+  itemCount?: number;
+  skillCount?: number;
+  includeEndings?: boolean;
+  weeklyQuestCount?: number;
   signal?: AbortSignal;
   onProgress?: (stage: string) => void;
 }
@@ -1132,8 +1713,25 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
   steps.push(`③ NPC：采用 ${npcs.npcs.length} 个`);
   working = { ...working, npcs: [...(working.npcs ?? []), ...npcs.npcs] };
 
+  // 4) 物品与装备
+  const shouldGenItems = params.itemCount !== undefined ? params.itemCount > 0 : false;
+  if (shouldGenItems) {
+    params.onProgress?.("锻造世界特色物品与装备");
+    const items = await generateItems({
+      world: working,
+      config: params.config,
+      count: params.itemCount,
+      signal: params.signal,
+    });
+    accumulate(items.usage);
+    dropped.push(...items.dropped);
+    notes.push(...items.notes);
+    steps.push(`④ 物品：采用 ${items.items.length} 件`);
+    working = { ...working, items: [...working.items, ...items.items] };
+  }
+
   params.onProgress?.("编排任务并检查引用");
-  // 4) 任务（目标必须引用真实地点/NPC/物品）
+  // 5) 任务（目标必须引用真实地点/NPC/物品）
   const quests = await generateQuests({
     world: working,
     config: params.config,
@@ -1143,8 +1741,76 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
   accumulate(quests.usage);
   dropped.push(...quests.dropped);
   notes.push(...quests.notes);
-  steps.push(`④ 任务：采用 ${quests.quests.length} 条`);
+  const questStepNum = shouldGenItems ? "⑤" : "④";
+  steps.push(`${questStepNum} 任务：采用 ${quests.quests.length} 条`);
   working = { ...working, quests: [...working.quests, ...quests.quests] };
+
+  // 6) 技能库与初始技能
+  const shouldGenSkills = params.skillCount !== undefined ? params.skillCount > 0 : false;
+  if (shouldGenSkills) {
+    params.onProgress?.("设计世界技能与特技库");
+    const skills = await generateSkills({
+      world: working,
+      config: params.config,
+      count: params.skillCount,
+      signal: params.signal,
+    });
+    accumulate(skills.usage);
+    dropped.push(...skills.dropped);
+    notes.push(...skills.notes);
+    steps.push(`⑥ 技能：采用 ${skills.skills.length} 个（初始技能 ${skills.initialSkills.length} 个）`);
+    working = {
+      ...working,
+      skills: [...working.skills, ...skills.skills],
+      initialSkills: [...(working.initialSkills ?? []), ...skills.initialSkills],
+    };
+  }
+
+  // 7) 结局与判定规则
+  const shouldGenEndings = Boolean(params.includeEndings);
+  if (shouldGenEndings) {
+    params.onProgress?.("构思剧情结局与判定条件");
+    const endings = await generateEndings({
+      world: working,
+      config: params.config,
+      signal: params.signal,
+    });
+    accumulate(endings.usage);
+    dropped.push(...endings.dropped);
+    notes.push(...endings.notes);
+    steps.push(`⑦ 结局：采用 ${endings.endings.length} 个结局`);
+    working = {
+      ...working,
+      endings: [...working.endings, ...endings.endings],
+      ruleset: {
+        ...working.ruleset,
+        endingConditions: [
+          ...(working.ruleset.endingConditions ?? []),
+          ...endings.endingConditions,
+        ],
+      },
+    };
+  }
+
+  // 8) 周常任务候选池
+  const shouldGenWeekly = params.weeklyQuestCount !== undefined ? params.weeklyQuestCount > 0 : false;
+  if (shouldGenWeekly) {
+    params.onProgress?.("配置周常轮替任务候选池");
+    const weekly = await generateWeeklyQuests({
+      world: working,
+      config: params.config,
+      count: params.weeklyQuestCount,
+      signal: params.signal,
+    });
+    accumulate(weekly.usage);
+    dropped.push(...weekly.dropped);
+    notes.push(...weekly.notes);
+    steps.push(`⑧ 周常任务：采用 ${weekly.weeklyQuests.length} 条模板`);
+    working = {
+      ...working,
+      weeklyQuestPool: [...(working.weeklyQuestPool ?? []), ...weekly.weeklyQuests],
+    };
+  }
 
   return { world: working, steps, dropped, notes, usage };
 }

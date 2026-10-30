@@ -59,6 +59,8 @@ export interface PluginManifest {
   /** 兼容引擎版本范围，如 ">=0.1.0 <1.0.0" */
   engineRange: string;
   schemaVersion: number;
+  /** 数据结构架构版本（正整数，默认 1）。当插件升级并且数据结构发生变化时递增。 */
+  dataSchemaVersion?: number;
   /** "builtin:<moduleId>" 或外链 .js URL */
   entry: string;
   permissions: PluginPermission[];
@@ -190,7 +192,7 @@ export interface NarrativeHookPayload {
   timelineId: string;
   turnId: string;
   narrationDraft?: string;
-  action?: { type: string; actorId: EntityId; parameters: Record<string, unknown> };
+  action?: { type: string; actorId: EntityId; parameters: Record<string, unknown> | Promise<Record<string, unknown>>;};
   repetitionReport?: unknown;
 }
 
@@ -242,6 +244,28 @@ export interface SaveMigratorDefinition {
   migrate(save: unknown): unknown;
 }
 
+export interface PluginDataMigrationContext {
+  worldId?: WorldId;
+  fromVersion: number;
+  toVersion: number;
+}
+
+export type PluginDataMigrationHandler = (
+  values: Record<string, unknown>,
+  ctx: PluginDataMigrationContext,
+) => Record<string, unknown> | Promise<Record<string, unknown>>;
+
+export interface PluginDataMigrationStep {
+  fromVersion: number;
+  toVersion: number;
+  migrate: PluginDataMigrationHandler;
+}
+
+export type PluginSaveRedactor = (
+  values: Record<string, unknown>,
+  ctx: { worldId: WorldId; pluginId: string },
+) => Record<string, unknown> | Promise<Record<string, unknown>>;
+
 /** 插件门面：一切引擎能力经此访问 */
 export interface PluginApi {
   readonly pluginId: string;
@@ -258,6 +282,10 @@ export interface PluginApi {
   registerWorldTemplate(def: WorldTemplateDefinition): Disposable;
   registerDebugTab(def: DebugTabDefinition): Disposable;
   registerSaveMigrator(def: SaveMigratorDefinition): Disposable;
+  /** 注册插件内部数据版本迁移器 */
+  registerDataMigrator(step: PluginDataMigrationStep): Disposable;
+  /** 注册存档导出时的脱敏清洗器（当 manifest.saveData 为 "redacted" 时生效） */
+  registerSaveRedactor(redactor: PluginSaveRedactor): Disposable;
   storage: PluginStorage;
   log: PluginLogger;
   hasPermission(p: PluginPermission): boolean;
@@ -268,4 +296,10 @@ export interface PluginModule {
   manifest: PluginManifest;
   setup(api: PluginApi): void | Promise<void>;
   teardown?(): void | Promise<void>;
+  /** 插件数据版本迁移步骤表（按 fromVersion -> toVersion 逐级迁移） */
+  dataMigrators?: PluginDataMigrationStep[];
+  /** 插件数据整体版本迁移函数 */
+  migrateData?: PluginDataMigrationHandler;
+  /** 导出存档时对本插件数据执行脱敏清洗（当 manifest.saveData 为 "redacted" 时触发） */
+  redactSaveData?: PluginSaveRedactor;
 }

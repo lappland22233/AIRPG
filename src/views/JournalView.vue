@@ -13,6 +13,14 @@ const worldId = computed(() => route.params.worldId as string);
 const events = ref<GameEvent[]>([]);
 const tab = ref<"narrative" | "events">("narrative");
 
+// 分页与窗口化显示，避免上千条历史/事件卡顿 DOM
+const PAGE_SIZE = 50;
+const narrativeLimit = ref(PAGE_SIZE);
+const eventsLimit = ref(PAGE_SIZE);
+
+const displayedEntries = computed(() => game.entries.slice(0, narrativeLimit.value));
+const displayedEvents = computed(() => events.value.slice(0, eventsLimit.value));
+
 async function loadEvents(): Promise<void> {
   await game.ensureGame(worldId.value, routeTimeline(route, worldId.value));
   if (game.timelineId) {
@@ -31,28 +39,57 @@ watch(() => game.revision, () => {
   <div class="sub-view">
     <header class="page-header">
       <h1><ScrollText :size="22" /> 日志</h1>
-      <div class="tabs">
-        <button class="btn btn-sm" :class="{ 'btn-primary': tab === 'narrative' }" @click="tab = 'narrative'">叙事流</button>
-        <button class="btn btn-sm" :class="{ 'btn-primary': tab === 'events' }" @click="tab = 'events'"><ListOrdered :size="13" /> 事件（{{ events.length }}）</button>
+      <div class="tabs" role="tablist" aria-label="日志类型切换">
+        <button
+          class="btn btn-sm"
+          role="tab"
+          :aria-selected="tab === 'narrative'"
+          :class="{ 'btn-primary': tab === 'narrative' }"
+          @click="tab = 'narrative'"
+        >
+          叙事流
+        </button>
+        <button
+          class="btn btn-sm"
+          role="tab"
+          :aria-selected="tab === 'events'"
+          :class="{ 'btn-primary': tab === 'events' }"
+          @click="tab = 'events'"
+        >
+          <ListOrdered :size="13" /> 事件（{{ events.length }}）
+        </button>
       </div>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
+    <div v-if="!game.isReady" class="empty-state" role="status" aria-live="polite">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
-      <section v-if="tab === 'narrative'" class="panel">
-        <article v-for="entry in game.entries" :key="entry.id" class="entry">
+      <section v-if="tab === 'narrative'" class="panel" role="region" aria-label="历史叙事流">
+        <article v-for="entry in displayedEntries" :key="entry.id" class="entry">
           <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
           <p class="narration">{{ entry.narration }}</p>
         </article>
+        <div v-if="game.entries.length > narrativeLimit" class="pagination-bar" role="navigation" aria-label="叙事记录分页">
+          <button class="btn btn-sm btn-ghost" @click="narrativeLimit += PAGE_SIZE">
+            加载更早 50 条记录（已显示 {{ displayedEntries.length }}/{{ game.entries.length }}）
+          </button>
+          <button class="btn btn-sm btn-ghost" @click="narrativeLimit = game.entries.length">显示全部</button>
+        </div>
         <p v-if="game.entries.length === 0" class="hint">暂无叙事记录。</p>
       </section>
 
-      <section v-else class="panel">
-        <table class="event-table">
-          <thead><tr><th>seq</th><th>类型</th><th>重要度</th><th>世界时间</th></tr></thead>
+      <section v-else class="panel" role="region" aria-label="底层事件流水">
+        <table class="event-table" aria-label="游戏底层事件流水记录">
+          <thead>
+            <tr>
+              <th scope="col">seq</th>
+              <th scope="col">类型</th>
+              <th scope="col">重要度</th>
+              <th scope="col">世界时间</th>
+            </tr>
+          </thead>
           <tbody>
-            <tr v-for="event in events" :key="event.id">
+            <tr v-for="event in displayedEvents" :key="event.id">
               <td>{{ event.seq }}</td>
               <td><code>{{ event.type }}</code></td>
               <td><span class="chip">{{ event.importance }}</span></td>
@@ -60,6 +97,12 @@ watch(() => game.revision, () => {
             </tr>
           </tbody>
         </table>
+        <div v-if="events.length > eventsLimit" class="pagination-bar" role="navigation" aria-label="事件流水分页">
+          <button class="btn btn-sm btn-ghost" @click="eventsLimit += PAGE_SIZE">
+            加载更早 50 条事件（已显示 {{ displayedEvents.length }}/{{ events.length }}）
+          </button>
+          <button class="btn btn-sm btn-ghost" @click="eventsLimit = events.length">显示全部</button>
+        </div>
       </section>
     </template>
   </div>
@@ -97,6 +140,15 @@ watch(() => game.revision, () => {
 
 .panel {
   padding: var(--space-5);
+}
+
+.pagination-bar {
+  display: flex;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px dashed var(--border-subtle);
 }
 
 .entry {

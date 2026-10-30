@@ -14,8 +14,8 @@ import { routeTimeline } from "@/app/timeline-route";
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
 import { useToast } from "@/app/composables/useToast";
 import { EventStore } from "@/modules/engine/event-store";
-import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
-import { timelinesRepository } from "@/db/repositories/timelines-repository";
+import { getAllRequestLogs } from "@/modules/ai/request-log-management";
+import { getTimeline } from "@/modules/save/timeline-manager";
 import { resolveMemoryPreset } from "@/modules/memory/memory-settings";
 import {
   clearOneTimelineContextCorrection,
@@ -123,7 +123,7 @@ async function loadSelectedWorld(worldId: string, timelineId = mainTimelineId(wo
   activeTimelineId.value = timelineId;
   loading.value = true;
   try {
-    const meta = await timelinesRepository.get(timelineId);
+    const meta = await getTimeline(timelineId);
     if (meta && meta.worldId !== selected.id) throw new Error("所选时间线不属于此世界");
     if (!meta && timelineId !== mainTimelineId(selected.id)) throw new Error("所选时间线不存在");
     const runtime = await GameRuntime.load(selected.id, timelineId);
@@ -158,7 +158,7 @@ async function refreshCorrectionState(): Promise<void> {
     contextCorrections.value = [];
     return;
   }
-  const meta = await timelinesRepository.get(activeTimelineId.value);
+  const meta = await getTimeline(activeTimelineId.value);
   contextCorrections.value = meta?.contextCorrections ?? [];
 }
 
@@ -241,7 +241,7 @@ async function runSearch(): Promise<void> {
 
 async function refreshParseFailureReports(): Promise<void> {
   if (!activeWorldId.value) return;
-  const logs = await requestLogsRepository.getAll();
+  const logs = await getAllRequestLogs();
   parseFailureReports.value = logs
     .filter((log) => log.worldId === activeWorldId.value && log.channel === "memory" && log.diagnostics)
     .filter((log) => /解析失败|校验失败|结构校验失败|字段校验/u.test(log.diagnostics?.localParse ?? ""))
@@ -276,7 +276,7 @@ async function runAiManagement(): Promise<void> {
     if (!config) throw new Error("尚未配置 AI 模型，请先到 AI 设置添加可用配置。");
     activeConfig.value = config;
     const events = await new EventStore(activeWorldId.value, activeTimelineId.value).loadAll();
-    const timeline = await timelinesRepository.get(activeTimelineId.value);
+    const timeline = await getTimeline(activeTimelineId.value);
     const result = await manageMemoriesWithAi({
       worldId: activeWorldId.value,
       timelineId: activeTimelineId.value,

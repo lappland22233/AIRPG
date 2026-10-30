@@ -317,6 +317,18 @@ export interface NpcInitialRelationship {
   favorability?: number;
 }
 
+/** NPC 招募门禁要求（好感度、信任度、最高敌意容忍度） */
+export interface NpcRecruitmentRequirement {
+  /** 最低好感度（-100..100，若配置则招募时好感度需达到此值） */
+  minFavorability?: number;
+  /** 最低信任度（-100..100，若配置则招募时信任度需达到此值） */
+  minTrust?: number;
+  /** 最高敌意容忍度（若当前敌意超过此值则直接拒绝，默认为 20） */
+  maxHostility?: number;
+  /** 拒绝招募时的个性化台词或说明 */
+  rejectionMessage?: string;
+}
+
 /** 世界 NPC 名册条目（开局按名册生成角色，走 CHARACTER_SPAWNED 事件） */
 export interface NpcDefinition {
   id: EntityId;
@@ -333,6 +345,8 @@ export interface NpcDefinition {
   personality?: string;
   /** 对玩家的初始关系（开局即写入角色关系表，之后只能由事件推进） */
   initialRelationship?: NpcInitialRelationship;
+  /** 招募门禁条件（可选）：好感度、信任度门槛与拒绝台词 */
+  recruitment?: NpcRecruitmentRequirement;
   /** 初始队友：开局即加入队伍（随玩家移动、同地点参战、可被召唤） */
   isCompanion?: boolean;
 }

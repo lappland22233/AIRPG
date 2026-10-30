@@ -6,9 +6,9 @@ import { BUILTIN_PLUGIN_MODULES } from "@/modules/plugin/builtin";
 import { pluginManager } from "@/modules/plugin/plugin-manager";
 import { addAllowedHost, listAllowedHosts, removeAllowedHost } from "@/modules/plugin/host-whitelist";
 import { validateEntry } from "@/modules/plugin/manifest";
-import { worldsRepository } from "@/db/repositories/worlds-repository";
-import { pluginDataRepository } from "@/db/repositories/plugin-data-repository";
-import { copyLegacyPluginDataToWorld, deleteLegacyPluginData } from "@/modules/plugin/plugin-storage";
+import { useWorldStore } from "@/app/stores/world";
+
+import { copyLegacyPluginDataToWorld, deleteLegacyPluginData, listLegacyPluginData } from "@/modules/plugin/plugin-storage";
 import { SENSITIVE_PERMISSIONS } from "@/types";
 import type { PluginInstance, PluginPermission, WorldDefinition } from "@/types";
 
@@ -81,10 +81,12 @@ async function load(): Promise<void> {
   await pluginManager.init();
   await pluginManager.restoreEnabled();
   instances.value = pluginManager.list();
-  worlds.value = await worldsRepository.getAll();
+  const worldStore = useWorldStore();
+  await worldStore.loadWorlds();
+  worlds.value = worldStore.worlds;
   const counts: Record<string, number> = {};
   for (const instance of instances.value) {
-    const records = await pluginDataRepository.legacyByPlugin(instance.id);
+    const records = await listLegacyPluginData(instance.id);
     counts[instance.id] = records.length;
   }
   legacyCounts.value = counts;

@@ -26,6 +26,7 @@ import WorldLoreSection from "@/components/world/WorldLoreSection.vue";
 import WorldAttributesSection from "@/components/world/WorldAttributesSection.vue";
 import WorldLocationsSection from "@/components/world/WorldLocationsSection.vue";
 import WorldNpcsSection from "@/components/world/WorldNpcsSection.vue";
+import WorldFactionsSection from "@/components/world/WorldFactionsSection.vue";
 import WorldNarrativeSection from "@/components/world/WorldNarrativeSection.vue";
 import WorldSkillsSection from "@/components/world/WorldSkillsSection.vue";
 import WorldCombatRulesSection from "@/components/world/WorldCombatRulesSection.vue";
@@ -47,6 +48,7 @@ const sections = [
   { key: "combat", label: "战斗规则" },
   { key: "locations", label: "地点与连接" },
   { key: "npcs", label: "NPC 名册" },
+  { key: "factions", label: "势力阵营" },
   { key: "items", label: "物品与装备" },
   { key: "quests", label: "任务" },
   { key: "endings", label: "结局" },
@@ -328,7 +330,7 @@ function exportJson(): void {
           <span v-if="s.key === 'validate' && validation && !validation.ok" class="nav-badge">!</span>
         </button>
         <p class="hint nav-note">
-          属性、技能、战斗规则、地点、NPC、物品装备、任务、结局与周任务均支持可视化配置；模板已预置可直接开局的完整内容。
+          属性、技能、战斗规则、地点、NPC、势力、物品装备、任务、结局与周任务均支持可视化配置；模板已预置可直接开局的完整内容。
         </p>
       </nav>
 
@@ -357,6 +359,7 @@ function exportJson(): void {
         <WorldCombatRulesSection v-else-if="activeSection === 'combat'" v-model="draft" />
         <WorldLocationsSection v-else-if="activeSection === 'locations'" v-model="draft" />
         <WorldNpcsSection v-else-if="activeSection === 'npcs'" v-model="draft" />
+        <WorldFactionsSection v-else-if="activeSection === 'factions'" v-model="draft" />
         <WorldItemsSection v-else-if="activeSection === 'items'" v-model="draft" />
         <WorldQuestsSection v-else-if="activeSection === 'quests'" v-model="draft" />
         <WorldEndingsSection v-else-if="activeSection === 'endings'" v-model="draft" />

@@ -1,7 +1,7 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
-import { ArrowLeft, CheckCircle2, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
+import { ArrowLeft, CheckCircle2, Layers, ScrollText, Sparkles, Users, Wand2, Package, Zap, Trophy, Compass } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { createEmptyWorld } from "@/modules/world/world-schema";
@@ -9,6 +9,9 @@ import {
   DEFAULT_LOCATION_COUNT,
   DEFAULT_NPC_COUNT,
   DEFAULT_QUEST_COUNT,
+  DEFAULT_ITEM_COUNT,
+  DEFAULT_SKILL_COUNT,
+  DEFAULT_WEEKLY_QUEST_COUNT,
   MAX_LOCATION_COUNT,
   MAX_NPC_COUNT,
   MAX_QUEST_COUNT,
@@ -26,6 +29,10 @@ const brief = ref("");
 const locationCount = ref(DEFAULT_LOCATION_COUNT);
 const npcCount = ref(DEFAULT_NPC_COUNT);
 const questCount = ref(DEFAULT_QUEST_COUNT);
+const itemCount = ref(DEFAULT_ITEM_COUNT);
+const skillCount = ref(DEFAULT_SKILL_COUNT);
+const includeEndings = ref(true);
+const weeklyQuestCount = ref(DEFAULT_WEEKLY_QUEST_COUNT);
 const aiConfig = ref<AiConfig | null>(null);
 const configError = ref<string | null>(null);
 const generating = ref(false);
@@ -34,7 +41,16 @@ const stageIndex = ref(0);
 const candidate = ref<QuickWorldResult | null>(null);
 let controller: AbortController | null = null;
 
-const stages = ["世界设定与玩家属性", "地点与旅行路线", "NPC 与初始关系", "任务与引用检查"];
+const stages = [
+  "世界设定与属性",
+  "地点与旅行路线",
+  "NPC 与初始关系",
+  "特色物品与装备",
+  "任务与目标引用",
+  "技能库与初始特技",
+  "剧情结局与判定条件",
+  "周常轮替任务池",
+];
 const stageText = computed(() => stages[stageIndex.value] ?? stages[0]);
 const world = computed(() => candidate.value?.world ?? null);
 
@@ -63,13 +79,20 @@ async function startGeneration(): Promise<void> {
       locationCount: locationCount.value,
       npcCount: npcCount.value,
       questCount: questCount.value,
+      itemCount: itemCount.value,
+      skillCount: skillCount.value,
+      includeEndings: includeEndings.value,
+      weeklyQuestCount: weeklyQuestCount.value,
       signal: controller.signal,
       onProgress: (stage) => {
-        const matchingStage = stages.findIndex((label) => stage.includes(label.split("与")[0]) || label.includes(stage));
-        if (matchingStage >= 0) stageIndex.value = matchingStage;
-        else if (stage.includes("地点")) stageIndex.value = 1;
+        if (stage.includes("地点")) stageIndex.value = 1;
         else if (stage.includes("NPC") || stage.includes("人物")) stageIndex.value = 2;
-        else if (stage.includes("任务")) stageIndex.value = 3;
+        else if (stage.includes("物品") || stage.includes("装备")) stageIndex.value = 3;
+        else if (stage.includes("任务") && !stage.includes("周常")) stageIndex.value = 4;
+        else if (stage.includes("技能") || stage.includes("特技")) stageIndex.value = 5;
+        else if (stage.includes("结局") || stage.includes("判定")) stageIndex.value = 6;
+        else if (stage.includes("周常")) stageIndex.value = 7;
+        else stageIndex.value = 0;
       },
     });
     // Even if a provider completes concurrently with cancellation, retain the
@@ -172,7 +195,11 @@ function clearCandidate(): void {
         <div class="result-counts">
           <span><Layers :size="14" /> {{ world.locations.length }} 个地点</span>
           <span><Users :size="14" /> {{ world.npcs?.length ?? 0 }} 名人物</span>
+          <span><Package :size="14" /> {{ world.items.length }} 件物品</span>
           <span><ScrollText :size="14" /> {{ world.quests.length }} 条任务</span>
+          <span><Zap :size="14" /> {{ world.skills.length }} 个技能</span>
+          <span><Trophy :size="14" /> {{ world.endings.length }} 个结局</span>
+          <span><Compass :size="14" /> {{ world.weeklyQuestPool?.length ?? 0 }} 条周常</span>
         </div>
         <section class="attribute-preview">
           <h3><Sparkles :size="15" /> 世界专属玩家属性</h3>
@@ -207,7 +234,11 @@ function clearCandidate(): void {
           <li><span>01</span><div><strong>世界观与属性</strong><small>历史、法则、剧情骨架与玩家初始数值</small></div></li>
           <li><span>02</span><div><strong>地点与路线</strong><small>相互连接，可供探索的起点</small></div></li>
           <li><span>03</span><div><strong>人物关系</strong><small>符合社会处境的 NPC 名册</small></div></li>
-          <li><span>04</span><div><strong>任务与引用</strong><small>目标对应真实地点和人物</small></div></li>
+          <li><span>04</span><div><strong>特色物品装备</strong><small>武器、防具与消耗品</small></div></li>
+          <li><span>05</span><div><strong>任务体系</strong><small>对应真实地点与物品的目标引用</small></div></li>
+          <li><span>06</span><div><strong>技能库</strong><small>世界主动技能与初始技能</small></div></li>
+          <li><span>07</span><div><strong>结局与判定</strong><small>多走向终局与达成规则</small></div></li>
+          <li><span>08</span><div><strong>周常任务池</strong><small>轮替候选周常委托</small></div></li>
         </ol>
       </aside>
     </main>
@@ -216,9 +247,9 @@ function clearCandidate(): void {
       <div v-if="generating" class="generation-overlay" role="status" aria-live="polite" aria-busy="true">
         <div class="wait-panel panel">
           <div class="wait-animation" aria-hidden="true"><span class="wait-ring ring-a" /><span class="wait-ring ring-b" /><span class="wait-globe"><Sparkles :size="25" /></span><i class="wait-particle particle-a" /><i class="wait-particle particle-b" /><i class="wait-particle particle-c" /></div>
-          <span class="eyebrow">WORLD FORGE · {{ String(stageIndex + 1).padStart(2, "0") }} / 04</span>
+          <span class="eyebrow">WORLD FORGE · {{ String(stageIndex + 1).padStart(2, "0") }} / 08</span>
           <h2>正在生成：{{ stageText }}</h2>
-          <p>正在按你的设定补全世界。四个阶段依次校验地点、人物与任务引用，完成后会显示可审阅的草稿。</p>
+          <p>正在按你的设定补全世界。八个阶段依次校验世界观、地点、人物、物品、任务、技能、结局与周常池，完成后会显示可审阅的完整草稿。</p>
           <ol class="wait-steps">
             <li v-for="(step, index) in stages" :key="step" :class="{ done: index < stageIndex, current: index === stageIndex }"><span>{{ index < stageIndex ? "✓" : `0${index + 1}` }}</span>{{ step }}</li>
           </ol>

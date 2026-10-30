@@ -45,13 +45,8 @@ function itemName(id: string): string {
 
 function _unusedFulfill(promiseId: string): void {
   void promiseId;
-
-  try {
-
-  } finally {
-
-  }
 }
+
 const { goal } = useGoalGuidance();
 const worldId = computed(() => route.params.worldId as string);
 
@@ -133,42 +128,44 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
       <h1><ScrollText :size="22" /> 任务日志</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
+    <div v-if="!game.isReady" class="empty-state" role="status" aria-live="polite">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
       <!-- 顶部：当前目标卡（与 GameView 左栏同源，含目标跳转链） -->
       <CurrentGoalCard :goal="goal" :world-id="worldId" :world="game.world" :characters="game.characters" />
 
-      <section v-if="activePromises.length > 0" class="panel">
-  <h2>交易约定（{{ activePromises.length }}）</h2>
-  <p class="hint">协商交易里答应对方的事。完成后按约定领取报酬（金币/物品），报酬由引擎发放。</p>
-  <ul class="promise-list">
-    <li v-for="promise in activePromises" :key="promise.id">
-      <div>
-        <strong>{{ promise.description }}</strong>
-        <p class="hint">
-          对 {{ npcName(promise.npcId) }}
-          <template v-if="promise.rewardGold"> · 预计报酬 {{ promise.rewardGold }} 金币</template>
-          <template v-if="(promise.rewardItems ?? []).length > 0">
-            · {{ (promise.rewardItems ?? []).map((i) => `${itemName(i.itemId)}×${i.quantity}`).join("、") }}
-          </template>
-        </p>
-      </div>
-      <span class="hint">
-        <template v-if="promise.trigger">完成条件：{{ describeTrigger(promise.trigger) }}（达成后自动结算）</template>
-        <template v-else>（无完成条件：该承诺不成立）</template>
-      </span>
-    </li>
-  </ul>
-</section>
+      <section v-if="activePromises.length > 0" class="panel" role="region" aria-label="交易约定">
+        <h2>交易约定（{{ activePromises.length }}）</h2>
+        <p class="hint">协商交易里答应对方的事。完成后按约定领取报酬（金币/物品），报酬由引擎发放。</p>
+        <ul class="promise-list" aria-label="待履行的交易约定列表">
+          <li v-for="promise in activePromises" :key="promise.id">
+            <div>
+              <strong>{{ promise.description }}</strong>
+              <p class="hint">
+                对 {{ npcName(promise.npcId) }}
+                <template v-if="promise.rewardGold"> · 预计报酬 {{ promise.rewardGold }} 金币</template>
+                <template v-if="(promise.rewardItems ?? []).length > 0">
+                  · {{ (promise.rewardItems ?? []).map((i) => `${itemName(i.itemId)}×${i.quantity}`).join("、") }}
+                </template>
+              </p>
+            </div>
+            <span class="hint">
+              <template v-if="promise.trigger">完成条件：{{ describeTrigger(promise.trigger) }}（达成后自动结算）</template>
+              <template v-else>（无完成条件：该承诺不成立）</template>
+            </span>
+          </li>
+        </ul>
+      </section>
 
-<section v-for="group in grouped" :key="group.status" class="panel">
+      <section v-for="group in grouped" :key="group.status" class="panel" role="region" :aria-label="`${group.label}任务`">
         <h2>{{ group.label }}（{{ group.quests.length }}）</h2>
         <article
           v-for="quest in group.quests"
           :key="quest.id"
           class="quest"
           :class="{ 'quest-main': quest.type === 'main' }"
+          role="article"
+          :aria-label="quest.title"
         >
           <div class="quest-head">
             <strong>{{ quest.title }}</strong>
@@ -183,11 +180,35 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
           <p v-if="formatQuestDeadline(quest, defOf(quest), game.turnCount)" class="hint quest-deadline" role="status">
             {{ formatQuestDeadline(quest, defOf(quest), game.turnCount) }}
           </p>
-          <button v-if="quest.status === 'available'" class="btn btn-primary btn-sm" :disabled="game.submitting || game.generating || game.inCombat" @click="acceptQuest(quest)">接受任务</button>
-          <button v-if="quest.status === 'completed' && defOf(quest)?.repeatable" class="btn btn-sm" :disabled="game.submitting || game.generating || game.inCombat" @click="acceptAgain(quest)">再次接受</button>
+          <button
+            v-if="quest.status === 'available'"
+            class="btn btn-primary btn-sm"
+            :disabled="game.submitting || game.generating || game.inCombat"
+            :aria-label="`接受任务：${quest.title}`"
+            @click="acceptQuest(quest)"
+          >
+            接受任务
+          </button>
+          <button
+            v-if="quest.status === 'completed' && defOf(quest)?.repeatable"
+            class="btn btn-sm"
+            :disabled="game.submitting || game.generating || game.inCombat"
+            :aria-label="`再次接受任务：${quest.title}`"
+            @click="acceptAgain(quest)"
+          >
+            再次接受
+          </button>
 
           <!-- 进度条：当前阶段 objectives 完成比例 -->
-          <div v-if="currentObjectives(quest).length > 0" class="quest-progress">
+          <div
+            v-if="currentObjectives(quest).length > 0"
+            class="quest-progress"
+            role="progressbar"
+            :aria-valuenow="Math.round(stageProgress(quest) * 100)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            :aria-label="`阶段目标进度 ${Math.round(stageProgress(quest) * 100)}%`"
+          >
             <div class="stat-track">
               <div class="stat-fill" :style="{ width: Math.round(stageProgress(quest) * 100) + '%' }"></div>
             </div>
@@ -195,7 +216,7 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
           </div>
 
           <!-- 阶段列表：当前阶段展开 objectives（含目标跳转） -->
-          <ol v-if="stagesOf(quest).length > 0" class="stages">
+          <ol v-if="stagesOf(quest).length > 0" class="stages" aria-label="任务阶段流">
             <li
               v-for="st in stagesOf(quest)"
               :key="st.stageIndex"
@@ -203,18 +224,20 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
               :class="stageClass(quest, st)"
             >
               <span class="stage-title">{{ st.stageIndex + 1 }}. {{ st.title }}</span>
-              <ul v-if="st.stageIndex === quest.stage" class="objectives">
+              <ul v-if="st.stageIndex === quest.stage" class="objectives" aria-label="当前阶段子目标">
                 <li v-for="o in currentObjectives(quest)" :key="o.objectiveId" :class="{ done: o.completed }">
                   {{ o.completed ? "✓" : "○" }} {{ o.description }}（{{ o.current }}/{{ o.required }}）
                   <RouterLink
                     v-if="targetOf(quest, o)?.kind === 'location'"
                     :to="`/game/${worldId}/map`"
                     class="target-link"
+                    :aria-label="`查看目标地点 ${targetOf(quest, o)?.name}`"
                   >📍 {{ targetOf(quest, o)?.name }}</RouterLink>
                   <RouterLink
                     v-else-if="targetOf(quest, o)?.kind === 'character'"
                     :to="`/game/${worldId}/relationships`"
                     class="target-link"
+                    :aria-label="`查看目标角色 ${targetOf(quest, o)?.name}`"
                   >👤 {{ targetOf(quest, o)?.name }}</RouterLink>
                 </li>
                 <li v-if="currentObjectives(quest).length === 0" class="hint">本阶段无子目标</li>
@@ -223,7 +246,7 @@ function targetOf(quest: QuestState, o: ObjectiveProgress): { kind: "location" |
           </ol>
 
           <!-- 定义无阶段时退回扁平目标表 -->
-          <ul v-else class="objectives">
+          <ul v-else class="objectives" aria-label="任务子目标">
             <li v-for="o in quest.objectives" :key="o.objectiveId" :class="{ done: o.completed }">
               {{ o.completed ? "✓" : "○" }} {{ o.description }}（{{ o.current }}/{{ o.required }}）
             </li>

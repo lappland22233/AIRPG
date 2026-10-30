@@ -9,6 +9,7 @@ import { buildUseItemEvents } from "./inventory-engine";
 import { buildCombatRecoveryEvents, canFight } from "./combat-events";
 import { characterActionCompletedEvent } from "./skill-events";
 import { buildSkillEvents } from "./skill-engine";
+import { planCombatAiAction } from "./combat-ai";
 
 export type CombatActionKind = "attack" | "precise_attack" | "power_attack" | "wait" | "skill" | "defend" | "item" | "flee" | "surrender";
 
@@ -163,7 +164,12 @@ export function planCombatTurn(
       actorId = next.turnOrder[next.currentIndex];
     }
     if (actorId === stopAtActorId) break;
-    act({ actorId, kind: "attack", targetId: pickTarget(draft, next, actorId) });
+    const aiAction = planCombatAiAction(draft, next, actorId, random);
+    try {
+      act(aiAction);
+    } catch {
+      act({ actorId, kind: "attack", targetId: pickTarget(draft, next, actorId) });
+    }
   }
   for (const participant of next.participants) participant.hp = draft.characters.get(participant.characterId)?.hp ?? participant.hp;
   return {

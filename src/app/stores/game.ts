@@ -11,13 +11,11 @@ import type { CombatState } from "@/modules/engine/combat-engine";
 import type { CombatActionKind } from "@/modules/engine/combat-turn";
 import type { StartCombatOptions } from "@/modules/engine/turn-pipeline";
 import type { PromiseRecord } from "@/types";
-import { buildProposalId, verifyProposalEvent, verifyProposalEvents } from "@/modules/engine/proposal-verifier";
 import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
-import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { applyGodOperation, type GodOperation } from "@/modules/god/god-director";
 import { deepClone } from "@/db/clone";
@@ -52,12 +50,10 @@ import type { AiProposalRecord } from "@/types/save";
 import type { LootDrop, ResolveLootInput } from "@/types/loot";
 import { previewSkill } from "@/modules/engine/skill-engine";
 
-export interface ActionResult {
-  ok: boolean;
-  narration?: string;
-  error?: string;
-  events?: string[];
-}
+import { useGameProposals, type ActionResult } from "./game-proposals";
+import { useGameCombat } from "./game-combat";
+
+export type { ActionResult };
 
 export const useGameStore = defineStore("game", () => {
   const worldId = ref<string | null>(null);
@@ -84,16 +80,12 @@ export const useGameStore = defineStore("game", () => {
   const lastError = ref<string | null>(null);
   const ready = ref(false);
   const endingId = ref<string | null>(null);
-  /** 待确认的 AI 提议（confirm 级；工作流状态，不进 GameState） */
-  const proposals = ref<AiProposalRecord[]>([]);
   /** 运行时由 AI 新增的地点 id（LOCATION_ADDED 归约产物；地图页据此标注「AI 生成」） */
   const dynamicLocationIds = ref<string[]>([]);
   /** 本世界 AI 用量（含各分支与世界生成；来源是持久化请求日志） */
   const usage = ref<UsageReport | null>(null);
   /** 队伍成员 id（由 COMPANION_RECRUITED / COMPANION_DISMISSED 归约写入权威状态） */
   const partyIds = ref<string[]>([]);
-  /** 当前战斗会话（运行时状态，非事件；结束状态由 COMBAT_ENDED 事件对齐） */
-  const combat = ref<CombatState | null>(null);
   /** 承诺（交易约定）：来自权威状态，任务页展示，可标记完成并领取约定报酬 */
   const promises = ref<PromiseRecord[]>([]);
   /** 已产生但尚未领取的战利品，随权威状态保存。 */
@@ -126,6 +118,47 @@ export const useGameStore = defineStore("game", () => {
       console.warn("[worldloom] 纠错维护未完成：", (error as Error).message);
     }
   }
+
+  const {
+    combat,
+    inCombat,
+    combatActor,
+    combatOrder,
+    combatEnemies,
+    startCombatAction,
+    combatAct,
+  } = useGameCombat({
+    player,
+    characters,
+    submitting,
+    lastAction,
+    lastError,
+    getRuntime: () => runtime,
+    applySnapshot,
+    generateNarration: (events, turnId, opts) => generateNarration(events, turnId, opts),
+    correctRuntimeFailures,
+    setLastEvents: (events) => {
+      lastEvents = events;
+    },
+  });
+
+  const {
+    proposals,
+    refreshProposals,
+    markStaleBeforeTurn,
+    landProposals,
+    confirmProposal,
+    rejectProposal,
+    rejectAllProposals,
+  } = useGameProposals({
+    worldId,
+    timelineId,
+    getRuntime: () => runtime,
+    inCombat,
+    applySnapshot,
+    entries,
+    correctRuntimeFailures,
+  });
 
   const isReady = computed(() => ready.value && player.value !== null);
   const playerLocation = computed(() =>
@@ -174,45 +207,6 @@ export const useGameStore = defineStore("game", () => {
     itemInstances.value = [...state.itemInstances.values()].map((i) => deepClone(i));
     revision.value += 1;
   }
-
-  /** 是否处于进行中的战斗 */
-  const inCombat = computed(() => combat.value?.status === "active");
-  /** 当前行动者（战斗未开始时为 null） */
-  const combatActor = computed(() => {
-    const session = combat.value;
-    if (!session) return null;
-    const id = session.turnOrder[session.currentIndex];
-    return characters.value.find((c) => c.id === id) ?? null;
-  });
-  /** 战斗行动顺序（含阵营、HP、是否当前行动者） */
-  const combatOrder = computed(() => {
-    const session = combat.value;
-    if (!session) return [];
-    return session.turnOrder.map((id) => {
-      const character = characters.value.find((c) => c.id === id);
-      const participant = session.participants.find((p) => p.characterId === id);
-      return {
-        id,
-        name: character?.name ?? id,
-        side: participant?.side ?? "enemy",
-        hp: character?.hp ?? 0,
-        maxHp: character?.maxHp ?? 0,
-        dead: !character?.alive || character.hp <= 0 || character.actionState === "incapacitated",
-        current: session.turnOrder[session.currentIndex] === id,
-        guarding: participant?.guarding === true,
-        actionPoints: participant?.actionPoints ?? 1,
-      };
-    });
-  });
-  /** 可攻击的敌人（存活） */
-  const combatEnemies = computed(() => {
-    const session = combat.value;
-    if (!session) return [];
-    return session.participants
-      .filter((p) => p.side === "enemy")
-      .map((p) => characters.value.find((c) => c.id === p.characterId))
-      .filter((c): c is CharacterState => !!c && c.alive && c.hp > 0 && c.actionState !== "incapacitated");
-  });
 
   const currentLocationLoot = computed(() => pendingLoot.value.filter((drop) =>
     drop.recipientId === player.value?.id && drop.locationId === player.value?.locationId,
@@ -364,66 +358,6 @@ export const useGameStore = defineStore("game", () => {
     return { ok: false, error: "承诺需要达成约定条件后自动完成" };
   }
 
-  /** 进入回合制战斗（同地点的存活队友自动参战）；开战本身也走一次叙事 */
-  async function startCombatAction(enemyIds: string[], options: StartCombatOptions = {}): Promise<{ ok: boolean; error?: string; events?: string[] }> {
-    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
-    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
-    submitting.value = true;
-    try {
-      const result = await runtime.startCombat(enemyIds, options);
-      applySnapshot();
-      lastAction.value = { type: "start_combat", targetIds: [...enemyIds], parameters: { ...options } };
-      lastEvents = result.events;
-      try {
-        await generateNarration(result.events, result.events[0]?.turnId ?? "combat-start", { landProposals: false });
-      } catch (error) {
-        // 开战已提交；叙事失败不能阻止界面进入战斗或诱发重复开战。
-        lastError.value = `战斗已开始，但叙事生成失败：${(error as Error).message}`;
-      }
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      const message = (e as Error).message;
-      lastError.value = message;
-      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
-      return { ok: false, error: message };
-    } finally {
-      submitting.value = false;
-    }
-  }
-
-  /**
-   * 回合制战斗行动：玩家指令 → 引擎结算「玩家行动 + 后续自动回合」→ 叙事。
-   * 引擎保证只有当前行动者能动手；UI 只在那时允许点击。
-   */
-  async function combatAct(
-    kind: CombatActionKind,
-    payload: { targetId?: string; skillId?: string; itemId?: string } = {},
-  ): Promise<{ ok: boolean; error?: string; events?: string[] }> {
-    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
-    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
-    submitting.value = true;
-    try {
-      const result = await runtime.combatAct({ actorId: player.value.id, kind, ...payload, expectedSequence: combat.value?.commandSequence ?? 0 });
-      applySnapshot();
-      lastAction.value = { type: "combat_action", targetIds: payload.targetId ? [payload.targetId] : [], parameters: { kind, ...payload } };
-      lastEvents = result.events;
-      try {
-        await generateNarration(result.events, result.events[0]?.turnId ?? "combat", { landProposals: false });
-      } catch (error) {
-        // 战斗指令已提交，提示叙事失败但保留成功结果和当前回合。
-        lastError.value = `战斗行动已结算，但叙事生成失败：${(error as Error).message}`;
-      }
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      const message = (e as Error).message;
-      lastError.value = message;
-      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
-      return { ok: false, error: message };
-    } finally {
-      submitting.value = false;
-    }
-  }
-
   /** 领取和整理奖励只更新本地事实，不消耗回合或触发 AI 叙事。 */
   async function resolveLoot(input: ResolveLootInput): Promise<ActionResult> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
@@ -517,141 +451,7 @@ export const useGameStore = defineStore("game", () => {
     return `act-${turnId}-${fnv1a32Hex(content)}` as GameAction["id"];
   }
 
-  /** 刷新待确认提议列表（confirm 级 pending） */
-  async function refreshProposals(): Promise<void> {
-    if (!timelineId.value) {
-      proposals.value = [];
-      return;
-    }
-    proposals.value = await aiProposalsRepository.pendingByTimeline(timelineId.value);
-  }
 
-  /**
-   * AI 提议落地（AI 叙事成功后调用；重试叙事后按 turnId 整体替换 pending 卡片）：
-   * - auto + conditional：light/full 分级复核后整批进管道（批次幂等键 `ai-prop-${turnId}`，
-   *   重试叙事后再次落地 = duplicate no-op）；复核逐条剔除、不阻断批；
-   * - confirm：入库待玩家确认（AiProposalRecord，不进 GameState）；
-   * - restricted：拒绝（仅记原因）。
-   * 失败隔离：落地失败只丢 AI 提议批次（整批丢弃），玩家回合与叙事绝不回滚。
-   */
-  async function landProposals(turnId: TurnId, validated: ValidatedProposal, failures: RuntimeFailureIssue[], prepared: { preparedId?: string; expectedSeq?: number } = {}): Promise<GameEvent[]> {
-    if (!runtime || !worldId.value || !timelineId.value) throw new Error("游戏运行时已切换，草稿已取消");
-    let committed: GameEvent[] = [];
-    const landable = validated.decisions.filter(d => d.decision.allowed).map(d => d.event);
-    if (landable.length) {
-      const checked = prepared.preparedId ? { accepted: landable, rejected: [] } : verifyProposalEvents(landable, runtime.getState());
-      const reachable = await filterUnreachableKnowledge(checked.accepted);
-      if (checked.rejected.length || reachable.dropped.length) throw new Error("事件引用或知识来源失效，整批草稿已取消");
-      const result = await runtime.submitProposals({ actionId: `ai-prop-${turnId}`, turnId, events: reachable.accepted, ...prepared });
-      committed = result.events;
-      if (!result.duplicate) applySnapshot();
-    } else if (prepared.expectedSeq !== undefined && runtime.getState().lastEventSeq !== prepared.expectedSeq) throw new Error("世界状态已变化，草稿已过期");
-    const records: AiProposalRecord[] = [];
-    const batchActionId = `ai-prop-${turnId}`;
-    for (const item of validated.decisions) {
-      if (item.decision.tier !== "confirm") continue;
-      const index = item.index ?? validated.decisions.indexOf(item);
-      records.push({ id: await buildProposalId(turnId, index, item.event), worldId: worldId.value,
-        timelineId: timelineId.value, turnId, batchActionId, index, event: item.event, tier: "confirm",
-        confirmPrompt: item.decision.confirmPrompt ?? `AI 提议：${item.event.type}（${item.event.reason}）`, status: "pending", createdAt: Date.now() });
-    }
-    const previous = (await aiProposalsRepository.byTurn(turnId)).filter(p => p.status === "pending" && p.batchActionId === batchActionId);
-    if (previous.length) await aiProposalsRepository.deleteMany(previous.map(p => p.id));
-    if (records.length) await aiProposalsRepository.putMany(records);
-    for (const rejection of validated.rejected) {
-      // Confirm-tier candidates remain pending; they are not failed world facts.
-      if (validated.decisions.some(d => d.index === rejection.index && d.decision.tier === "confirm")) continue;
-      failures.push({ scope: "game", channel: "event-validation", summary: rejection.reason });
-    }
-    await refreshProposals();
-    return committed;
-  }
-
-  /**
-   * 知识可达性检查（P2-7）：`NPC_LEARNED_FACT` 的 `sourceEventId` 必须指向**本时间线真实存在的事件**。
-   * 归约器只做 `String()` 转换，伪造来源即可给任意 NPC 凭空注入知识；这里以事件日志为准逐条剔除。
-   * 无此类事件时不做任何 IO。
-   */
-  async function filterUnreachableKnowledge(events: ProposedEvent[]): Promise<{ accepted: ProposedEvent[]; dropped: string[] }> {
-    const knowledgeEvents = events.filter((e) => e.type === "NPC_LEARNED_FACT");
-    if (knowledgeEvents.length === 0 || !timelineId.value) return { accepted: events, dropped: [] };
-    const existing = new Set((await eventsRepository.byTimeline(timelineId.value)).map((e) => e.id));
-    const dropped: string[] = [];
-    const accepted = events.filter((event) => {
-      if (event.type !== "NPC_LEARNED_FACT") return true;
-      const sourceEventId = String(event.payload.sourceEventId ?? "");
-      const factId = String(event.payload.factId ?? "");
-      if (sourceEventId && existing.has(sourceEventId)) return true;
-      dropped.push(`${factId}（sourceEventId=${sourceEventId || "(空)"} 在事件日志中不存在）`);
-      return false;
-    });
-    return { accepted, dropped };
-  }
-
-  async function confirmProposal(id: string): Promise<ActionResult> {
-    if (!runtime || !worldId.value || !timelineId.value) return { ok: false, error: "游戏尚未就绪" };
-    if (inCombat.value) return { ok: false, error: "战斗结束后再确认剧情提议" };
-    const toast = useToast();
-    const record = await aiProposalsRepository.get(id);
-    if (!record) return { ok: false, error: "提议不存在" };
-    // 幂等：重复点确认 = duplicate no-op（语义：同回合以首次落地为准）
-    if (record.status === "landed") return { ok: true };
-    if (record.status !== "pending") return { ok: false, error: "提议已失效，无法确认" };
-
-    const check = verifyProposalEvent(record.event, runtime.getState());
-    if (!check.ok) {
-      await aiProposalsRepository.put({ ...record, status: "stale", resolvedAt: Date.now() });
-      await refreshProposals();
-      toast.show(`提议已失效：${check.reason}`, "warning");
-      await correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-validation", summary: check.reason }]);
-      return { ok: false, error: check.reason };
-    }
-
-    try {
-      const result = await runtime.submitProposals({
-        actionId: `ai-confirm-${id}` as GameAction["id"],
-        turnId: record.turnId,
-        events: [record.event],
-      });
-      await aiProposalsRepository.put({ ...record, status: "landed", resolvedAt: Date.now() });
-      applySnapshot();
-      if (!result.duplicate) {
-        // 落地结果单独成条本地叙事（与玩家回合并列，不覆盖原叙事）
-        const entry = buildNarrativeEntry(worldId.value, timelineId.value, record.turnId, result.events, runtime.getState());
-        await narrativeHistoryRepository.put(entry);
-        entries.value = [...entries.value, entry];
-      }
-      await refreshProposals();
-      toast.showSuccess("AI 提议已执行");
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      // schema / 归约抛错 → 整批（单条）丢弃：内存状态与事件日志不变，叙事条目不受影响
-      console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
-      toast.show("AI 提议落地失败，已忽略", "warning");
-      await correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-landing", summary: (e as Error).message }]);
-      return { ok: false, error: (e as Error).message };
-    }
-  }
-
-  /** 拒绝 AI 提议（confirm 级）：status="rejected" 入库 */
-  async function rejectProposal(id: string): Promise<void> {
-    const record = await aiProposalsRepository.get(id);
-    if (record && record.status === "pending") {
-      await aiProposalsRepository.put({ ...record, status: "rejected", resolvedAt: Date.now() });
-    }
-    await refreshProposals();
-  }
-
-  /** 分区级「全部拒绝」 */
-  async function rejectAllProposals(): Promise<void> {
-    const pending = proposals.value.filter((p) => p.status === "pending");
-    if (pending.length > 0) {
-      await aiProposalsRepository.putMany(
-        pending.map((p) => ({ ...p, status: "rejected" as const, resolvedAt: Date.now() })),
-      );
-    }
-    await refreshProposals();
-  }
 
   async function ensureGame(id: string, requestedTimelineId?: string): Promise<void> {
     const tl = requestedTimelineId ?? (worldId.value === id ? timelineId.value : null) ?? mainTimelineId(id);
@@ -1137,8 +937,7 @@ export const useGameStore = defineStore("game", () => {
       useTutorialStore().onCommitted(worldId.value!, lastEvents, quests.value, world.value?.intro?.tutorialSteps ?? []);
       // 回合失效：玩家进入新回合后，遗留的待确认提议一律标 stale
       //（AI 提议是对当时状态的断言，状态前进后落地违反连续性）
-      await aiProposalsRepository.markStaleBeforeTurn(timelineId.value!, turnId);
-      await refreshProposals();
+      await markStaleBeforeTurn(turnId);
       await generateNarration(result.events, result.events[0]?.turnId ?? turnId);
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {

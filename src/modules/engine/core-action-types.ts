@@ -455,7 +455,11 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
       description: "让同地点且存活的 NPC 加入队伍（随你移动、参与战斗、可被召唤到身边）",
       parameterSchema: {
         type: "object",
-        properties: { characterId: { type: "string" }, role: { type: "string", maxLength: 20 } },
+        properties: {
+          characterId: { type: "string" },
+          role: { type: "string", maxLength: 20 },
+          persuade: { type: "boolean" },
+        },
         required: ["characterId"],
         additionalProperties: false,
       },
@@ -469,6 +473,53 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         if (!target.alive) throw new Error(`${target.name} 已死亡，无法加入`);
         if (target.locationId !== actor.locationId) throw new Error(`${target.name} 不在当前地点（先去找他）`);
         if (state.party.includes(target.id)) throw new Error(`${target.name} 已在队伍中`);
+        if (state.party.length >= 8) throw new Error("队伍成员已达到上限（8人），无法招募更多队友");
+
+        // 社交意愿与好感度门禁（好感度/信任度门槛与说服机制）
+        const npcDef = state.world.npcs?.find((n) => n.id === target.id);
+        const rel = target.relationships[actor.id];
+        const hostility = rel?.dimensions?.hostility ?? 0;
+        const trust = rel?.dimensions?.trust ?? 0;
+        const favorability = rel?.favorability ?? 0;
+
+        const maxHostility = npcDef?.recruitment?.maxHostility ?? 20;
+        if (hostility > maxHostility) {
+          throw new Error(npcDef?.recruitment?.rejectionMessage ?? `${target.name} 对你心存敌意（敌意度 ${hostility}），拒绝与你同行`);
+        }
+
+        const minFavor = npcDef?.recruitment?.minFavorability;
+        const minTrust = npcDef?.recruitment?.minTrust;
+
+        const favorDeficit = minFavor !== undefined && favorability < minFavor;
+        const trustDeficit = minTrust !== undefined && trust < minTrust;
+
+        if (favorDeficit || trustDeficit) {
+          const isPersuading = input.parameters.persuade === true;
+          // 说服机制：若玩家具有高声望（respect >= 15）或等级超出目标 2 级以上，可破格说服入队
+          const canPersuade = (rel?.dimensions?.respect ?? 0) >= 15 || actor.level >= (target.level ?? 1) + 2;
+          if (isPersuading && canPersuade) {
+            // 说服成功，破格接纳
+          } else if (isPersuading) {
+            const reason = favorDeficit
+              ? `好感度需达到 ${minFavor}（当前 ${favorability}）`
+              : `信任度需达到 ${minTrust}（当前 ${trust}）`;
+            throw new Error(npcDef?.recruitment?.rejectionMessage ?? `${target.name} 对你心存保留（${reason}），你的说服未能奏效`);
+          } else {
+            const reason = favorDeficit
+              ? `好感度需达到 ${minFavor}（当前 ${favorability}）`
+              : `信任度需达到 ${minTrust}（当前 ${trust}）`;
+            throw new Error(npcDef?.recruitment?.rejectionMessage ?? `${target.name} 对你尚不够熟悉（${reason}），暂时不愿加入队伍`);
+          }
+        } else {
+          // 未显式配置门槛但关系极度恶化（负好感或极度不信任）时的保底拒绝
+          if (rel && rel.favorability !== undefined && rel.favorability < -10) {
+            throw new Error(`${target.name} 与你关系冷淡（好感度 ${rel.favorability}），拒绝加入队伍`);
+          }
+          if (rel && rel.dimensions && rel.dimensions.trust < -10) {
+            throw new Error(`${target.name} 对你缺乏信任，拒绝加入队伍`);
+          }
+        }
+
         const events: ProposedEvent[] = [
           {
             type: "COMPANION_RECRUITED",
@@ -483,8 +534,8 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
             importance: "A",
           },
         ];
-        // 并肩同行提升信任（关系只能由事件推进，故入队即写一条关系事件）
-        const currentTrust = target.relationships[actor.id]?.dimensions.trust ?? 0;
+        // 并肩同行提升信任与好感
+        const currentTrust = target.relationships[actor.id]?.dimensions?.trust ?? 0;
         if (currentTrust < DIALOGUE_TRUST_CEILING) {
           events.push({
             type: "RELATION_CHANGED",
@@ -495,6 +546,14 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
             importance: "C",
           });
         }
+        events.push({
+          type: "FAVORABILITY_CHANGED",
+          actorId: actor.id,
+          targetIds: [target.id],
+          payload: { subjectId: target.id, targetId: actor.id, delta: 5 },
+          reason: "结为伙伴提升了好感",
+          importance: "C",
+        });
         return events;
       },
     },

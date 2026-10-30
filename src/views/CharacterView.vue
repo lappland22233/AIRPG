@@ -42,22 +42,37 @@ async function unequip(slot: string): Promise<void> {
       <h1><User :size="22" /> 角色状态</h1>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
+    <div v-if="!game.isReady" class="empty-state" role="status" aria-live="polite">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else-if="game.player">
-      <section class="panel">
+      <section class="panel" role="region" aria-label="角色基本生存状态">
         <div class="vitals">
-          <span><Heart :size="14" /> {{ game.player.hp }}/{{ game.player.maxHp }}</span>
-          <span><Sparkles :size="14" /> {{ game.player.mp }}/{{ game.player.maxMp }}</span>
-          <span><Zap :size="14" /> {{ game.player.stamina }}/{{ game.player.maxStamina }}</span>
-          <span><Shield :size="14" /> Lv{{ game.player.level }} · EXP {{ game.player.experience }}</span>
+          <span :aria-label="`生命值：${game.player.hp} / ${game.player.maxHp}`">
+            <Heart :size="14" aria-hidden="true" /> {{ game.player.hp }}/{{ game.player.maxHp }}
+          </span>
+          <span :aria-label="`魔法值：${game.player.mp} / ${game.player.maxMp}`">
+            <Sparkles :size="14" aria-hidden="true" /> {{ game.player.mp }}/{{ game.player.maxMp }}
+          </span>
+          <span :aria-label="`精力值：${game.player.stamina} / ${game.player.maxStamina}`">
+            <Zap :size="14" aria-hidden="true" /> {{ game.player.stamina }}/{{ game.player.maxStamina }}
+          </span>
+          <span :aria-label="`等级：${game.player.level} 级，经验值：${game.player.experience}`">
+            <Shield :size="14" aria-hidden="true" /> Lv{{ game.player.level }} · EXP {{ game.player.experience }}
+          </span>
         </div>
       </section>
 
-      <section class="panel">
+      <section class="panel" role="region" aria-label="角色属性数值">
         <h2>属性</h2>
-        <table class="attr-table">
-          <thead><tr><th>属性</th><th>基础</th><th>最终</th></tr></thead>
+        <table class="attr-table" aria-label="角色基础与最终属性列表">
+          <caption class="sr-only">角色基础与最终属性列表</caption>
+          <thead>
+            <tr>
+              <th scope="col">属性</th>
+              <th scope="col">基础</th>
+              <th scope="col">最终</th>
+            </tr>
+          </thead>
           <tbody>
             <tr v-for="a in attributes" :key="a.def.id">
               <td>{{ a.def.name }}（{{ a.def.abbreviation }}）</td>
@@ -68,17 +83,27 @@ async function unequip(slot: string): Promise<void> {
         </table>
       </section>
 
-      <section class="panel">
+      <section class="panel" role="region" aria-label="已穿戴装备列表">
         <h2>装备</h2>
-        <ul class="plain-list">
-          <li v-for="e in equipment" :key="e.slot">{{ e.slot }}：{{ e.name }} <button class="btn btn-sm" :disabled="game.submitting" :aria-label="`卸下${e.name}`" @click="unequip(e.slot)">卸下</button></li>
+        <ul class="plain-list" aria-label="已穿戴装备槽位与名称">
+          <li v-for="e in equipment" :key="e.slot">
+            {{ e.slot }}：{{ e.name }}
+            <button
+              class="btn btn-sm"
+              :disabled="game.submitting"
+              :aria-label="`卸下槽位 ${e.slot} 装备 ${e.name}`"
+              @click="unequip(e.slot)"
+            >
+              卸下
+            </button>
+          </li>
           <li v-if="equipment.length === 0" class="hint">未装备任何物品</li>
         </ul>
       </section>
 
-      <section class="panel">
-        <h2><Activity :size="16" /> 状态效果</h2>
-        <ul class="plain-list">
+      <section class="panel" role="region" aria-label="状态效果">
+        <h2><Activity :size="16" aria-hidden="true" /> 状态效果</h2>
+        <ul class="plain-list" aria-label="生效中的增益或减益效果">
           <li v-for="(effect, i) in game.player.statusEffects" :key="i">
             {{ effect.effectId }}
             <span v-if="effect.remainingTurns !== undefined" class="hint">（剩余 {{ effect.remainingTurns }} 回合）</span>
@@ -87,7 +112,7 @@ async function unequip(slot: string): Promise<void> {
         </ul>
       </section>
 
-      <section class="panel"><SkillPanel /></section>
+      <section class="panel" role="region" aria-label="技能列表"><SkillPanel /></section>
     </template>
   </div>
 </template>

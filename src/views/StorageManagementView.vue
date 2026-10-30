@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { Archive, ArrowLeft, ChevronLeft, ChevronRight, Download, HardDrive, RefreshCw, Search, Trash2, X } from "@lucide/vue";
 import { useToast } from "@/app/composables/useToast";
-import { worldsRepository } from "@/db/repositories/worlds-repository";
+import { useWorldStore } from "@/app/stores/world";
 import { estimateStorageUsage } from "@/modules/save/maintenance-service";
 import {
   compressRequestLogs,
@@ -62,7 +62,13 @@ async function refresh(): Promise<void> {
   loading.value = true;
   try {
     const [report, estimate, worlds] = await Promise.all([
-      loadRequestLogStorageReport(), estimateStorageUsage(), worldsRepository.listByUpdated(),
+      loadRequestLogStorageReport(),
+      estimateStorageUsage(),
+      (async () => {
+        const store = useWorldStore();
+        await store.loadWorlds();
+        return store.worlds;
+      })(),
     ]);
     logs.value = report.logs;
     storageUsage.value = estimate?.usage ?? null;

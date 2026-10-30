@@ -81,9 +81,37 @@ watch(streamRef, async (el) => {
 function speakerName(characterId: string): string {
   return game.characters.find((c) => c.id === characterId)?.name ?? "某人";
 }
+
+// ===== 叙事流虚拟滚动 / 窗口化渲染（避免百回合以上长会话 DOM 膨胀） =====
+const STREAM_PAGE_SIZE = 40;
+const historyWindowSize = ref(STREAM_PAGE_SIZE);
+const showAllHistory = ref(false);
+
+const displayedTimelineEntries = computed(() => {
+  if (showAllHistory.value || game.entries.length <= historyWindowSize.value) {
+    return game.entries;
+  }
+  return game.entries.slice(-historyWindowSize.value);
+});
+
+const hasHiddenTimelineEntries = computed(() => {
+  return historyGrouping.value === "timeline" && !showAllHistory.value && game.entries.length > historyWindowSize.value;
+});
+
+async function loadMoreHistory(step = STREAM_PAGE_SIZE): Promise<void> {
+  const el = streamRef.value;
+  const prevScrollHeight = el?.scrollHeight ?? 0;
+  const prevScrollTop = el?.scrollTop ?? 0;
+  historyWindowSize.value = Math.min(historyWindowSize.value + step, game.entries.length);
+  await nextTick();
+  if (el) {
+    el.scrollTop = prevScrollTop + (el.scrollHeight - prevScrollHeight);
+  }
+}
+
 const streamGroups = computed(() => {
   if (historyGrouping.value === "timeline") {
-    return game.entries.map((entry) => ({ key: entry.id, label: "", entries: [entry] }));
+    return displayedTimelineEntries.value.map((entry) => ({ key: entry.id, label: "", entries: [entry] }));
   }
   const groups = new Map<string, { key: string; label: string; entries: typeof game.entries }>();
   for (const entry of game.entries) {
@@ -499,7 +527,20 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
           <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'character'" @click="historyGrouping = 'character'">按人物折叠</button>
           <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'location'" @click="historyGrouping = 'location'">按地点折叠</button>
         </div>
-        <div ref="streamRef" class="stream">
+        <div ref="streamRef" class="stream" role="region" aria-label="叙事与对白流">
+          <div v-if="hasHiddenTimelineEntries" class="stream-window-banner" role="status">
+            <span>已折叠较早历史（当前显示最新 {{ displayedTimelineEntries.length }} 条，共 {{ game.entries.length }} 条）</span>
+            <div class="window-actions">
+              <button class="btn btn-ghost btn-xs" @click="loadMoreHistory(40)">加载更早 40 条</button>
+              <button class="btn btn-ghost btn-xs" @click="showAllHistory = true">展开全部</button>
+            </div>
+          </div>
+          <div v-else-if="historyGrouping === 'timeline' && showAllHistory && game.entries.length > STREAM_PAGE_SIZE" class="stream-window-banner" role="status">
+            <span>已展开全部 {{ game.entries.length }} 条历史记录</span>
+            <div class="window-actions">
+              <button class="btn btn-ghost btn-xs" @click="showAllHistory = false; historyWindowSize = STREAM_PAGE_SIZE">收起更早历史</button>
+            </div>
+          </div>
           <template v-for="group in streamGroups" :key="group.key">
             <details v-if="historyGrouping !== 'timeline'" class="history-group" :open="group.key === streamGroups[streamGroups.length - 1]?.key">
               <summary>{{ group.label }} · {{ group.entries.length }} 条记录</summary>
@@ -1054,6 +1095,24 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
+}
+
+.stream-window-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-subtle);
+  border: 1px dashed var(--border-subtle);
+  border-radius: var(--radius-md);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.window-actions {
+  display: flex;
+  gap: var(--space-2);
 }
 
 .ending-banner {

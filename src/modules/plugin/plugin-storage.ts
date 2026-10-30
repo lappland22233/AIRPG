@@ -25,7 +25,7 @@ export function getActivePluginWorld(): WorldId | undefined {
   return activeWorldId;
 }
 
-function scopedStorage(pluginId: string, worldId: WorldId): PluginStorage {
+function scopedStorage(pluginId: string, worldId: WorldId, getDataSchemaVersion?: () => number): PluginStorage {
   const id = (key: string) => pluginDataId(worldId, pluginId, key);
   return {
     async get<T = unknown>(key: string): Promise<T | undefined> {
@@ -40,7 +40,7 @@ function scopedStorage(pluginId: string, worldId: WorldId): PluginStorage {
         pluginId,
         key,
         worldId,
-        dataSchemaVersion: 1,
+        dataSchemaVersion: getDataSchemaVersion ? getDataSchemaVersion() : 1,
         value,
         updatedAt: Date.now(),
       };
@@ -63,12 +63,12 @@ function scopedStorage(pluginId: string, worldId: WorldId): PluginStorage {
     async keys(): Promise<string[]> {
       return (await pluginDataRepository.byWorldAndPlugin(worldId, pluginId)).map((record) => record.key);
     },
-    forWorld: (nextWorldId) => scopedStorage(pluginId, nextWorldId),
+    forWorld: (nextWorldId) => scopedStorage(pluginId, nextWorldId, getDataSchemaVersion),
   };
 }
 
-export function createPluginStorage(pluginId: string): PluginStorage {
-  const current = (): PluginStorage | undefined => activeWorldId ? scopedStorage(pluginId, activeWorldId) : undefined;
+export function createPluginStorage(pluginId: string, getDataSchemaVersion?: () => number): PluginStorage {
+  const current = (): PluginStorage | undefined => activeWorldId ? scopedStorage(pluginId, activeWorldId, getDataSchemaVersion) : undefined;
   return {
     async get<T = unknown>(key: string): Promise<T | undefined> {
       return current()?.get<T>(key);
@@ -84,7 +84,7 @@ export function createPluginStorage(pluginId: string): PluginStorage {
     async keys(): Promise<string[]> {
       return current()?.keys() ?? [];
     },
-    forWorld: (worldId) => scopedStorage(pluginId, worldId),
+    forWorld: (worldId) => scopedStorage(pluginId, worldId, getDataSchemaVersion),
   };
 }
 
@@ -105,6 +105,11 @@ export async function copyLegacyPluginDataToWorld(pluginId: string, worldId: Wor
     updatedAt: Date.now(),
   })));
   return legacy.length;
+}
+
+/** 查询指定插件的旧全局命名空间数据记录 */
+export async function listLegacyPluginData(pluginId: string): Promise<PluginDataRecord[]> {
+  return pluginDataRepository.legacyByPlugin(pluginId);
 }
 
 /** 只清理用户已确认迁移过的旧全局命名空间。 */

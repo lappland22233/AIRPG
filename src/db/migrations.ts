@@ -34,7 +34,18 @@ export const MIGRATIONS: Migration[] = [
     fromVersion: 3,
     toVersion: 4,
     name: "builtin:3-4-world-scoped-plugin-data",
-    run() { /* legacy global records remain available for explicit migration */ },
+    run() {},
+  },
+  {
+    fromVersion: 4,
+    toVersion: 5,
+    name: "builtin:4-5-remove-empty-relationships-store",
+    run(tx) {
+      if (tx.db.objectStoreNames.contains("relationships")) {
+        tx.db.deleteObjectStore("relationships");
+      }
+    },
+
   },
 ];
 

@@ -227,6 +227,11 @@ export function parseManifest(
     if (typeof m[field] !== "string" || !(m[field] as string)) errors.push(`缺少或将字段类型错误：${field}`);
   }
   if (typeof m.schemaVersion !== "number") errors.push("缺少或将字段类型错误：schemaVersion");
+  if (m.dataSchemaVersion !== undefined) {
+    if (typeof m.dataSchemaVersion !== "number" || !Number.isInteger(m.dataSchemaVersion) || m.dataSchemaVersion < 1) {
+      errors.push("dataSchemaVersion 必须是大于等于 1 的正整数");
+    }
+  }
   if (!Array.isArray(m.permissions)) errors.push("permissions 必须是数组");
   if (!Array.isArray(m.extensionPoints)) errors.push("extensionPoints 必须是数组");
 
@@ -353,6 +358,7 @@ export function parseManifest(
     version: m.version as string,
     engineRange: m.engineRange as string,
     schemaVersion: m.schemaVersion as number,
+    dataSchemaVersion: typeof m.dataSchemaVersion === "number" ? m.dataSchemaVersion : 1,
     entry: m.entry as string,
     permissions: [...seenPermissions] as PluginPermission[],
     extensionPoints,

@@ -41,6 +41,11 @@ export function deriveTurnCount(events: GameEvent[]): number {
   return countPlayerTurns(events);
 }
 
+/** 查询指定时间线元数据记录 */
+export async function getTimeline(timelineId: string): Promise<TimelineMeta | undefined> {
+  return timelinesRepository.get(timelineId);
+}
+
 /** 将运行时权威状态落库（实体文档 + 状态头），使存储与内存一致 */
 export async function persistState(runtime: GameRuntime): Promise<void> {
   const state = runtime.getState();

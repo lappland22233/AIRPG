@@ -51,34 +51,50 @@ const connections = computed(() => {
       <p class="hint">地点仅在发现后展示连接；未发现地点仍列出但标注未探索。</p>
     </header>
 
-    <div v-if="!game.isReady" class="empty-state" role="status">{{ game.error ?? "正在加载…" }}</div>
+    <div v-if="!game.isReady" class="empty-state" role="status" aria-live="polite">{{ game.error ?? "正在加载…" }}</div>
 
     <template v-else>
-      <section class="panel">
+      <section class="panel" role="region" aria-label="世界地点总览">
         <h2>地点（{{ locationRows.length }}）</h2>
-        <ul class="location-list">
-          <li v-for="row in locationRows" :key="row.loc.id" :class="{ current: row.current, undiscovered: !row.discovered }">
-            <span class="loc-name"><MapPin :size="13" /> {{ row.loc.name }}</span>
+        <ul class="location-list" aria-label="世界地点列表">
+          <li
+            v-for="row in locationRows"
+            :key="row.loc.id"
+            :class="{ current: row.current, undiscovered: !row.discovered }"
+            :aria-current="row.current ? 'location' : undefined"
+          >
+            <span class="loc-name"><MapPin :size="13" aria-hidden="true" /> {{ row.loc.name }}</span>
             <span class="chip" v-if="row.current">当前</span>
-            <span class="chip" :class="row.discovered ? 'chip-success' : 'chip-warning'">{{ row.discovered ? "已发现" : "未探索" }}</span>
+            <span class="chip" :class="row.discovered ? 'chip-success' : 'chip-warning'">
+              {{ row.discovered ? "已发现" : "未探索" }}
+            </span>
             <span v-if="row.generated" class="chip chip-info" title="随剧情由 AI 生成的地点">AI 生成</span>
             <span class="hint">到访 {{ row.visited }} 次</span>
             <button
               v-if="!row.current && isReachable(row.loc.id)"
               class="btn btn-sm btn-primary"
               :disabled="game.submitting || game.inCombat"
+              :aria-label="`前往地点 ${row.loc.name}`"
               @click="moveTo(row.loc.id)"
             >
-              <Footprints :size="13" /> 前往
+              <Footprints :size="13" aria-hidden="true" /> 前往
             </button>
           </li>
         </ul>
       </section>
 
-      <section class="panel">
-        <h2><Navigation :size="16" /> 连接（{{ connections.length }}）</h2>
-        <table class="conn-table">
-          <thead><tr><th>从</th><th>到</th><th>耗时(分)</th><th>双向</th></tr></thead>
+      <section class="panel" role="region" aria-label="地点连通网络">
+        <h2><Navigation :size="16" aria-hidden="true" /> 连接（{{ connections.length }}）</h2>
+        <table class="conn-table" aria-label="已探索地点连通路线表">
+          <caption class="sr-only">已探索地点连通路线与耗时</caption>
+          <thead>
+            <tr>
+              <th scope="col">从</th>
+              <th scope="col">到</th>
+              <th scope="col">耗时(分)</th>
+              <th scope="col">双向</th>
+            </tr>
+          </thead>
           <tbody>
             <tr v-for="c in connections" :key="c.id">
               <td>{{ game.world?.locations.find((l) => l.id === c.fromId)?.name ?? c.fromId }}</td>
@@ -151,10 +167,11 @@ const connections = computed(() => {
 }
 
 .loc-name {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--space-1);
-  flex: 1;
+  font-weight: 500;
+  min-width: 120px;
 }
 
 .conn-table {

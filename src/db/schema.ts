@@ -1,12 +1,12 @@
 /**
- * IndexedDB Schema：20 个对象仓库与索引定义。
+ * IndexedDB Schema：19 个对象仓库与索引定义。
  * 升级只允许向前（migration-manager 登记迁移）。
  */
 
 import { applyDatabaseMigrations } from "./migrations";
 
 export const DB_NAME = "worldloom";
-export const DB_VERSION = 4;
+export const DB_VERSION = 5;
 
 export const STORE_NAMES = [
   "worlds",
@@ -17,7 +17,7 @@ export const STORE_NAMES = [
   "locations",
   "items",
   "quests",
-  "relationships",
+
   "events",
   "memories",
   "summaries",
@@ -106,16 +106,6 @@ export const SCHEMA: StoreSchema[] = [
       { name: "worldId", keyPath: "worldId" },
       { name: "timelineId", keyPath: "timelineId" },
       { name: "status", keyPath: "status" },
-    ],
-  },
-  {
-    name: "relationships",
-    keyPath: "id",
-    indexes: [
-      { name: "worldId", keyPath: "worldId" },
-      { name: "timelineId", keyPath: "timelineId" },
-      { name: "subjectId", keyPath: "subjectId" },
-      { name: "targetId", keyPath: "targetId" },
     ],
   },
   {

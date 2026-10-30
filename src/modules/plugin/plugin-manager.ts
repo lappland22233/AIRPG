@@ -11,6 +11,8 @@ import type {
   PluginModule,
   PluginPermission,
   PluginStatus,
+  PluginDataMigrationStep,
+  PluginSaveRedactor,
 } from "@/types";
 import { SENSITIVE_PERMISSIONS } from "@/types";
 import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
@@ -22,6 +24,13 @@ import { ENGINE_VERSION } from "@/modules/save/save-format";
 import { findExtensionConflicts, extensionsOf, releaseExtensions, type ExtensionClaim } from "./extension-registry";
 import { listAllowedHosts } from "./host-whitelist";
 import { SandboxPluginModule } from "./sandbox-module";
+import {
+  executePluginDataMigration,
+  registerPluginDataMigrator,
+  registerPluginSaveRedactor,
+  getPluginSaveRedactor,
+  getPluginDataMigrators,
+} from "./plugin-migration";
 
 export interface InstallOptions {
   /** 外链插件必须经过用户显式信任确认。 */
@@ -53,6 +62,10 @@ export class PluginManager {
   /** 外链插件的沙箱模块（每个插件一个 iframe 会话） */
   private readonly sandboxModules = new Map<string, SandboxPluginModule>();
   private readonly loadedModules = new Map<string, PluginModule>();
+  /** 插件已注册的数据版本迁移器 */
+  private readonly dataMigrators = new Map<string, PluginDataMigrationStep[]>();
+  /** 插件已注册的存档脱敏清洗器 */
+  private readonly saveRedactors = new Map<string, PluginSaveRedactor>();
   /** persisted status='enabled' is an intent; registrations are process-local. */
   private readonly activePlugins = new Set<string>();
   private loaded = false;
@@ -235,6 +248,11 @@ export class PluginManager {
       this.logFor(id),
       (d) => disposables.push(d),
       (error, context) => this.recordFailure(id, error, context),
+      {
+        getDataSchemaVersion: () => this.instances.get(id)?.manifest.dataSchemaVersion ?? 1,
+        onRegisterDataMigrator: (step) => registerPluginDataMigrator(id, step),
+        onRegisterSaveRedactor: (redactor) => registerPluginSaveRedactor(id, redactor),
+      }
     );
     try {
       await module.setup(api);
@@ -295,6 +313,8 @@ export class PluginManager {
     this.instances.delete(id);
     this.failures.delete(id);
     this.logs.delete(id);
+    this.dataMigrators.delete(id);
+    this.saveRedactors.delete(id);
     await pluginInstancesRepository.delete(id);
   }
 
@@ -329,8 +349,39 @@ export class PluginManager {
     };
     this.instances.set(manifest.id, upgraded);
     await pluginInstancesRepository.put(upgraded);
+
+    // 数据版本迁移检查（若 targetDataVersion > currentDataVersion 则执行迁移通道）
+    const currentDataVersion = current.manifest.dataSchemaVersion ?? 1;
+    const nextDataVersion = manifest.dataSchemaVersion ?? 1;
+    if (nextDataVersion > currentDataVersion) {
+      const nextModule = await this.resolveModule(upgraded);
+      const steps = [
+        ...(this.dataMigrators.get(manifest.id) ?? []),
+        ...(nextModule?.dataMigrators ?? []),
+      ];
+      await executePluginDataMigration(
+        manifest.id,
+        currentDataVersion,
+        nextDataVersion,
+        steps,
+        nextModule?.migrateData,
+      );
+      this.logFor(manifest.id).info(`数据架构版本成功迁移：v${currentDataVersion} -> v${nextDataVersion}`);
+    }
     if (wasEnabled) await this.enable(manifest.id);
     return this.instances.get(manifest.id)!;
+  }
+
+  /** 获取插件注册或导出的数据迁移规则列表 */
+  getDataMigrators(id: string): PluginDataMigrationStep[] {
+    const registered = this.dataMigrators.get(id) ?? [];
+    const module = this.loadedModules.get(id);
+    return [...registered, ...(module?.dataMigrators ?? [])];
+  }
+
+  /** 获取插件注册或导出的存档脱敏清洗器 */
+  getSaveRedactor(id: string): PluginSaveRedactor | undefined {
+    return this.saveRedactors.get(id) ?? this.loadedModules.get(id)?.redactSaveData;
   }
 
   /** 授权/撤销敏感权限；启用状态下重新 setup 以生效 */

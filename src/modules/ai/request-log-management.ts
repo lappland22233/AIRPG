@@ -25,6 +25,10 @@ export async function loadRequestLogStorageReport(): Promise<RequestLogStorageRe
   };
 }
 
+export async function getAllRequestLogs(): Promise<RequestLog[]> {
+  return requestLogsRepository.getAll();
+}
+
 export async function deleteRequestLogs(ids: string[]): Promise<void> {
   await requestLogsRepository.deleteMany(ids);
   if (ids.length) notifyLocalStorageUpdated();

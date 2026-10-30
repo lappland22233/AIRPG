@@ -47,4 +47,24 @@ describe("插件 manifest 校验与 semver", () => {
     expect(compareVersions(parseVersion("2.0.0")!, parseVersion("1.9.9")!)).toBeGreaterThan(0);
     expect(parseVersion("bad")).toBeNull();
   });
+
+  it("dataSchemaVersion 校验与默认值", () => {
+    const valid = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: 2 });
+    expect(valid.ok).toBe(true);
+    expect(valid.manifest?.dataSchemaVersion).toBe(2);
+
+    const defaultVal = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: undefined });
+    expect(defaultVal.ok).toBe(true);
+    expect(defaultVal.manifest?.dataSchemaVersion).toBe(1);
+
+    const invalidZero = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: 0 });
+    expect(invalidZero.ok).toBe(false);
+    expect(invalidZero.errors.some((e) => e.includes("dataSchemaVersion"))).toBe(true);
+
+    const invalidNegative = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: -1 });
+    expect(invalidNegative.ok).toBe(false);
+
+    const invalidFloat = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: 1.5 });
+    expect(invalidFloat.ok).toBe(false);
+  });
 });

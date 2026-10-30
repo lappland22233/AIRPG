@@ -240,8 +240,8 @@ install（写入 manifest + 依赖/冲突检查 + engineRange 校验）
 ## 7. 存档集成
 
 - 插件数据存于 `pluginData` 仓库（`[worldId, pluginId, key]` 复合编码主键）。世界之间相互隔离；沙箱插件只能访问当前活动世界。旧版全局记录保留到用户指定目标世界并显式复制，复制成功后仍可单独删除旧副本。卸载插件会删除其所有世界的数据。
-- `dataSchemaVersion` 当前由存储 API 写为 1；插件升级时宿主尚无通用插件数据迁移器，升级代码需自行兼容旧值。存档格式 v2 为导出数据加入命名空间版本包装，导入 v1 存档时自动迁移。
-- 导出 SaveFile 时按各插件 `saveData` 策略处理：`included` 原样导出；`excluded` 不导出；`redacted` **整块丢弃**（当前实现没有「插件提供的脱敏函数」这一机制：脱敏语义由更保守的丢弃代替，缺失任何细粒度脱敏能力）。
+- 插件可在 manifest 中声明 `dataSchemaVersion`（默认 1），存储 API 写入时会自动携带该版本号。插件升级且 `dataSchemaVersion` 递增时，宿主会调用插件注册的迁移器（通过 `dataMigrators` 步骤表、`migrateData` 钩子或 `api.registerDataMigrator`），自动将各世界存储记录逐级迁移至目标架构版本并原子持久化。
+- 导出 SaveFile 时按各插件 `saveData` 策略处理：`included` 原样导出；`excluded` 不导出；`redacted` **脱敏清洗导出**：宿主优先调用插件提供的自定义脱敏清洗器（`PluginModule.redactSaveData` 或 `api.registerSaveRedactor`）；若未声明，则执行默认安全脱敏（递归识别 API Key、令牌、密码、密钥等敏感字段并打码为 `[REDACTED]`），同时完整保留正常的等级、解锁与进度等游戏数据。
 - 导入缺插件的存档：孤儿数据保留在 `pluginData`，UI 标记"缺少插件 X 的数据"，用户安装插件后可恢复，不静默丢弃。
 
 ## 8. 测试与调试

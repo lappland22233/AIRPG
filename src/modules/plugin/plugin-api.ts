@@ -19,6 +19,8 @@ import type {
   WorldTemplateDefinition,
   DebugTabDefinition,
   SaveMigratorDefinition,
+  PluginDataMigrationStep,
+  PluginSaveRedactor,
   PluginExtensionPointKind,
 } from "@/types";
 import type { EventTypeDefinition as CatalogEventTypeDefinition } from "@/modules/engine/event-catalog";
@@ -65,12 +67,19 @@ export const EXTENSION_PERMISSION: Record<string, PluginPermission> = {
 
 const noopDisposable: Disposable = { dispose() {} };
 
+export interface PluginApiOptions {
+  getDataSchemaVersion?: () => number;
+  onRegisterDataMigrator?: (step: PluginDataMigrationStep) => Disposable;
+  onRegisterSaveRedactor?: (redactor: PluginSaveRedactor) => Disposable;
+}
+
 export function createPluginApi(
   pluginId: string,
   granted: ReadonlySet<PluginPermission>,
   log: PluginLogger,
   track: (disposable: Disposable) => void,
   onFailure?: (error: unknown, context: string) => void,
+  options?: PluginApiOptions,
 ): PluginApi {
   const require = (permission: PluginPermission): void => {
     if (!granted.has(permission)) {
@@ -228,9 +237,23 @@ export function createPluginApi(
       return acceptWithClaim("saveMigrator", def.id, () => unregisterSaveMigration(key));
     },
 
+    registerDataMigrator(step: PluginDataMigrationStep): Disposable {
+      if (options?.onRegisterDataMigrator) {
+        return accept(options.onRegisterDataMigrator(step));
+      }
+      return noopDisposable;
+    },
+
+    registerSaveRedactor(redactor: PluginSaveRedactor): Disposable {
+      if (options?.onRegisterSaveRedactor) {
+        return accept(options.onRegisterSaveRedactor(redactor));
+      }
+      return noopDisposable;
+    },
+
     get storage() {
       require("storage:namespaced");
-      return createPluginStorage(pluginId);
+      return createPluginStorage(pluginId, options?.getDataSchemaVersion);
     },
 
     log,

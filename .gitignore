@@ -2,6 +2,7 @@
 node_modules/
 dist/
 dist-*/
+release/
 *.tsbuildinfo
 
 # 运行时与调试产物

@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
+import { createRouter, createWebHistory, createWebHashHistory, type RouteRecordRaw } from "vue-router";
 
 /**
  * 路由表：游戏内子页面（角色/背包/任务/地图/关系/日志/记忆）与调试面板
@@ -140,7 +140,11 @@ const routes: RouteRecordRaw[] = [
 ];
 
 export const router = createRouter({
-  history: createWebHistory(),
+  history:
+    typeof window !== "undefined" &&
+    (window.location.protocol === "file:" || Boolean(window.electronAPI?.isElectron))
+      ? createWebHashHistory()
+      : createWebHistory(),
   routes,
   scrollBehavior(_to, _from, savedPosition) {
     return savedPosition ?? { top: 0 };

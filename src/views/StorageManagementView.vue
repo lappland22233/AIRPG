@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
-import { Archive, ArrowLeft, ChevronLeft, ChevronRight, Download, HardDrive, RefreshCw, Search, Trash2, X } from "@lucide/vue";
+import { Archive, ArrowLeft, ChevronLeft, ChevronRight, Download, FolderOpen, HardDrive, RefreshCw, Search, Trash2, X } from "@lucide/vue";
 import { useToast } from "@/app/composables/useToast";
 import { useWorldStore } from "@/app/stores/world";
 import { estimateStorageUsage } from "@/modules/save/maintenance-service";
@@ -28,6 +28,18 @@ const activeLogId = ref<string | null>(null);
 const loading = ref(true);
 const busy = ref(false);
 const compressionSupported = typeof CompressionStream !== "undefined";
+const isDesktop = computed(() => Boolean(typeof window !== "undefined" && window.electronAPI?.isElectron));
+
+async function openUserDataFolder(): Promise<void> {
+  if (window.electronAPI?.openUserDataFolder) {
+    try {
+      await window.electronAPI.openUserDataFolder();
+      showSuccess("已在 Windows 资源管理器中打开应用数据目录");
+    } catch (e) {
+      showError(`打开目录失败：${(e as Error).message}`);
+    }
+  }
+}
 
 const usageBytes = computed(() => logs.value.reduce((sum, log) => sum + requestLogSizeBytes(log), 0));
 const usagePercent = computed(() => Math.min(100, usageBytes.value / REQUEST_LOG_STORAGE_LIMIT_BYTES * 100));
@@ -156,7 +168,10 @@ onMounted(() => { void refresh(); });
         <RouterLink to="/" class="btn btn-ghost btn-icon" aria-label="返回首页"><ArrowLeft :size="18" /></RouterLink>
         <div><span class="eyebrow">LOCAL DATA</span><h1>存储管理</h1><p class="hint">管理本机保存的 AI 调用诊断记录与导出备份。</p></div>
       </div>
-      <button class="btn" :disabled="loading || busy" @click="refresh"><RefreshCw :size="15" /> 刷新</button>
+      <div style="display: flex; gap: var(--space-2);">
+        <button v-if="isDesktop" class="btn btn-primary" @click="openUserDataFolder"><FolderOpen :size="15" /> 打开数据目录</button>
+        <button class="btn" :disabled="loading || busy" @click="refresh"><RefreshCw :size="15" /> 刷新</button>
+      </div>
     </header>
 
     <section class="storage-overview panel" aria-label="存储用量">

@@ -20,6 +20,6 @@
       "@/*": ["src/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.vue", "tests/**/*.ts"],
-  "exclude": ["node_modules", "dist"]
+  "include": ["src/**/*.ts", "src/**/*.vue", "tests/**/*.ts", "electron/**/*.ts"],
+  "exclude": ["node_modules", "dist", "dist-electron", "release"]
 }

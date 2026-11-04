@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { Moon, Sun, HardDrive, Trash2, RefreshCw, Download } from "@lucide/vue";
+import { Moon, Sun, HardDrive, Trash2, RefreshCw, Download, FolderOpen } from "@lucide/vue";
 import { useSettingsStore } from "@/app/stores/settings";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
@@ -14,6 +14,18 @@ const storageText = ref("—");
 const confirmClear = ref(false);
 
 const worldCount = computed(() => worldStore.worlds.length);
+const isDesktop = computed(() => Boolean(typeof window !== "undefined" && window.electronAPI?.isElectron));
+
+async function openDataFolder(): Promise<void> {
+  if (window.electronAPI?.openUserDataFolder) {
+    try {
+      await window.electronAPI.openUserDataFolder();
+      showSuccess("已在 Windows 资源管理器中打开应用数据目录");
+    } catch (e) {
+      showError(`打开目录失败：${(e as Error).message}`);
+    }
+  }
+}
 
 async function refreshStorage(): Promise<void> {
   storageText.value = await describeStorageUsage();
@@ -87,9 +99,11 @@ async function clearAllData(): Promise<void> {
     <section class="panel settings-block">
       <h2><HardDrive :size="18" /> 本地数据</h2>
       <p class="storage-line">{{ storageText }}</p>
-      <p class="hint">本地世界 {{ worldCount }} 个。存档保存在当前浏览器的 IndexedDB 中；清理浏览器数据会丢失本地存档，请定期导出 JSON 备份。</p>
+      <p v-if="isDesktop" class="hint">本地世界 {{ worldCount }} 个。Windows 桌面客户端运行于独立持久化存储环境，不受浏览器缓存清理影响。</p>
+      <p v-else class="hint">本地世界 {{ worldCount }} 个。存档保存在当前浏览器的 IndexedDB 中；清理浏览器数据会丢失本地存档，请定期导出 JSON 备份。</p>
       <div class="button-row">
         <button class="btn" @click="refreshStorage"><RefreshCw :size="15" /> 刷新存储信息</button>
+        <button v-if="isDesktop" class="btn btn-primary" @click="openDataFolder"><FolderOpen :size="15" /> 打开数据目录</button>
         <RouterLink to="/storage" class="btn"><HardDrive :size="15" /> 管理调用记录</RouterLink>
         <button class="btn" @click="exportAllWorlds"><Download :size="15" /> 导出全部世界</button>
       </div>
@@ -113,10 +127,12 @@ async function clearAllData(): Promise<void> {
     <section class="panel settings-block">
       <h2>关于与安全说明</h2>
       <ul class="about-list">
-        <li>Worldloom Engine v0.1.0 · 纯静态前端，无自建后端。</li>
+        <li v-if="isDesktop">Worldloom Engine · Windows 独立桌面客户端（离线运行，无需外部 Web 服务）。</li>
+        <li v-else>Worldloom Engine v0.1.0 · 纯静态前端，无自建后端。</li>
         <li>AI 服务的 API Key 默认仅保存在会话内存；导出存档与日志均不含密钥。</li>
         <li>浏览器内的 API Key 无法对使用者本人保密，请勿在共享设备上选择"本地保存"。</li>
-        <li>部分服务商可能限制浏览器跨域（CORS）调用，届时请按提示更换服务地址或自建代理。</li>
+        <li v-if="isDesktop">桌面客户端原生支持本地模型（Ollama / LM Studio 等）与云端 API 直连，已免除浏览器跨域（CORS）限制。</li>
+        <li v-else>部分服务商可能限制浏览器跨域（CORS）调用，届时请按提示更换服务地址或自建代理。</li>
       </ul>
     </section>
   </div>

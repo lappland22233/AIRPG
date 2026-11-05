@@ -42,7 +42,19 @@ export default defineConfig(({ mode }) => {
     build: {
       target: "es2022",
       sourcemap: false,
-      chunkSizeWarningLimit: 600,
+      chunkSizeWarningLimit: 800,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes("node_modules/lucide-vue-next")) {
+              return "icons";
+            }
+            if (id.includes("node_modules/pinia") || id.includes("node_modules/vue-router")) {
+              return "framework";
+            }
+          },
+        },
+      },
     },
     worker: {
       format: "es",

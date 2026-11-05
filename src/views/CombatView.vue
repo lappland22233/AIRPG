@@ -41,7 +41,13 @@ function onTabKey(event: KeyboardEvent) {
   tab.value = tabs[next];
   (event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
 }
-function leave() { router.push({ name: 'game', params: { worldId: route.params.worldId } }); }
+function leave() {
+  router.push({
+    name: 'game',
+    params: { worldId: route.params.worldId },
+    query: route.query.timeline ? { timeline: route.query.timeline } : undefined,
+  });
+}
 function hpPercent(hp: number, max: number) { return Math.max(0, Math.min(100, hp / Math.max(1, max) * 100)); }
 </script>
 

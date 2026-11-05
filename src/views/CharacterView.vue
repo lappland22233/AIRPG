@@ -22,14 +22,7 @@ const attributes = computed(() =>
   })),
 );
 
-const equipment = computed(() =>
-  Object.entries(game.player?.equipment ?? {})
-    .filter(([, id]) => !!id)
-    .map(([slot, instanceId]) => {
-      const item = game.getRuntime()?.getState().itemInstances.get(instanceId!);
-      return { slot, instanceId, name: game.world?.items.find((def) => def.id === item?.itemId)?.name ?? item?.itemId ?? "未知装备" };
-    }),
-);
+const equipment = computed(() => game.equippedGear);
 async function unequip(slot: string): Promise<void> {
   const result = await game.submitAction("unequip", { slot });
   if (!result.ok) showError(result.error ?? "卸下装备失败");

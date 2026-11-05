@@ -196,10 +196,10 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
     );
   }
 
-  // 7. 承诺检查（P2-8 实化）：不得声明未兑现承诺已兑现；单纯提及不算冲突
+  // 7. 承诺检查（P2-8 实化）：不得声明未兑现承诺已兑现；单纯提及或明确陈述未完成不算冲突
   //    匹配策略：从承诺描述中提取关键词集合（≥2字的中文词/英文词），
-  //    叙述中出现 ≥50% 关键词即视为「提及」，再检查 ±30 字窗口内是否有完成声明。
-  const completedClaim = /(已完成|已兑现|已经完成|已经兑现|履行了|兑现了)/;
+  //    叙述中出现 ≥50% 关键词即视为「提及」，再检查 ±30 字窗口内是否有肯定形式的完成声明（排除否定前缀）。
+  const completedClaim = /(?<!(?:未|没|尚未|未能|无法|绝不|没有|还没|未曾)\s*)(已完成|已兑现|已经完成|已经兑现|履行了|兑现了)/;
   for (const promise of state.promises) {
     if (promise.status !== "pending") continue;
     const promiseKeywords = extractKeywords(promise.description);

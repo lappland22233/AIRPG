@@ -17,8 +17,7 @@ export class TimelinesRepository extends BaseRepository<TimelineMeta> {
   }
 
   async byWorld(worldId: WorldId): Promise<TimelineMeta[]> {
-    const all = await this.getAll();
-    return all.filter((t) => t.worldId === worldId);
+    return this.byIndex("worldId", worldId);
   }
 
   async ensureMain(worldId: WorldId): Promise<TimelineMeta> {

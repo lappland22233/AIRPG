@@ -15,6 +15,11 @@ export class SaveSlotsRepository extends BaseRepository<SaveSlot> {
     return slots.sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
   }
 
+  async listForTimeline(timelineId: string): Promise<SaveSlot[]> {
+    const all = await this.getAll();
+    return all.filter((s) => s.timelineId === timelineId).sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
+  }
+
   async listAuto(worldId: string): Promise<SaveSlot[]> {
     const slots = await this.listForWorld(worldId);
     return slots.filter((s) => s.slotType === "auto");

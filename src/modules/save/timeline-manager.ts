@@ -12,7 +12,7 @@ import { checksumOf } from "@/db/checksum";
 import { runInTransaction } from "@/db/indexed-db";
 import type { StoreName } from "@/db/schema";
 import type { GameEvent } from "@/types/events";
-import type { BranchOptions, RollbackResult, TimelineMeta } from "@/types/save";
+import type { BranchOptions, RollbackResult, TimelineMeta, Snapshot } from "@/types/save";
 import type { WorldId, TimelineId } from "@/types";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
@@ -25,7 +25,7 @@ import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { countPlayerTurns } from "@/modules/engine/turn-count";
-import { remapEventReferences } from "./event-reference-remap";
+import { remapEventReferences, remapSnapshotState } from "./event-reference-remap";
 import { applyEvents, createEmptyState, deserializeState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
 import { backfillQuestDeadlines } from "@/modules/engine/quest-deadline";
@@ -177,10 +177,41 @@ export async function rollbackTimeline(
     for (const memory of restoredMemories) tx.objectStore("memories").put(deepClone(memory));
     for (const summary of staleSummaries) tx.objectStore("summaries").delete(summary.id);
     for (const proposal of proposals) tx.objectStore("aiProposals").delete(proposal.id);
-    for (const c of state.characters.values()) tx.objectStore("characters").put(deepClone(c));
-    for (const q of state.quests.values()) tx.objectStore("quests").put(deepClone(q));
-    for (const i of state.itemInstances.values()) tx.objectStore("items").put(deepClone(i));
-    for (const l of state.locationRuntime.values()) tx.objectStore("locations").put(deepClone(l));
+
+    // 清理被截断事件新生成的孤儿实体（防止按索引查询时出现幽灵实体）
+    const charStore = tx.objectStore("characters");
+    const charKeys = charStore.index("timelineId").getAllKeys(timelineId);
+    charKeys.onsuccess = () => {
+      for (const id of charKeys.result as string[]) {
+        if (!state.characters.has(id)) charStore.delete(id);
+      }
+    };
+    const questStore = tx.objectStore("quests");
+    const questKeys = questStore.index("timelineId").getAllKeys(timelineId);
+    questKeys.onsuccess = () => {
+      for (const id of questKeys.result as string[]) {
+        if (!state.quests.has(id)) questStore.delete(id);
+      }
+    };
+    const itemStore = tx.objectStore("items");
+    const itemKeys = itemStore.index("timelineId").getAllKeys(timelineId);
+    itemKeys.onsuccess = () => {
+      for (const id of itemKeys.result as string[]) {
+        if (!state.itemInstances.has(id)) itemStore.delete(id);
+      }
+    };
+    const locStore = tx.objectStore("locations");
+    const locKeys = locStore.index("timelineId").getAllKeys(timelineId);
+    locKeys.onsuccess = () => {
+      for (const id of locKeys.result as string[]) {
+        if (!state.locationRuntime.has(id)) locStore.delete(id);
+      }
+    };
+
+    for (const c of state.characters.values()) charStore.put(deepClone(c));
+    for (const q of state.quests.values()) questStore.put(deepClone(q));
+    for (const i of state.itemInstances.values()) itemStore.put(deepClone(i));
+    for (const l of state.locationRuntime.values()) locStore.put(deepClone(l));
     headStore.put({
       id: GameStatesRepository.headId(worldId, timelineId), worldId, timelineId,
       turnCount, lastEventSeq: lastSeq, worldTime: state.worldTime,
@@ -266,6 +297,32 @@ export async function createBranch(
   }
   if (summaryCopies.length > 0) await summariesRepository.putMany(summaryCopies);
 
+  // 继承父时间线有效快照，避免分支加载时从 seq 1 全量回放数千事件导致主线程卡顿
+  const sourceSnapshots = (await snapshotsRepository.byTimeline(sourceTimelineId))
+    .filter((s) => s.seq <= fromSeq)
+    .sort((a, b) => b.seq - a.seq);
+  let branchSnapshotId: string | undefined;
+  if (sourceSnapshots.length > 0) {
+    const baseSnapshot = sourceSnapshots[0];
+    const remappedState = remapSnapshotState(baseSnapshot.state, worldId, newTimelineId, eventIdMap);
+    const checksum = await checksumOf(remappedState);
+    const branchSnapshot: Snapshot = {
+      id: `snap_${uuid()}`,
+      worldId,
+      timelineId: newTimelineId,
+      seq: baseSnapshot.seq,
+      turnCount: baseSnapshot.turnCount,
+      rulesetVersion: baseSnapshot.rulesetVersion,
+      memoryIndexVersion: baseSnapshot.memoryIndexVersion,
+      trigger: "manual",
+      state: remappedState,
+      checksum,
+      createdAt: Date.now(),
+    };
+    await snapshotsRepository.put(branchSnapshot);
+    branchSnapshotId = branchSnapshot.id;
+  }
+
   // 状态头（turnCount 由事件推导），随后事件回放重建并落库
   const world = await worldsRepository.get(worldId);
   await gameStatesRepository.putHead({
@@ -277,6 +334,7 @@ export async function createBranch(
     worldTime: world?.ruleset.time.startWorldTime ?? 0,
     rulesetVersion: world?.ruleset.version ?? 1,
     memoryIndexVersion: 0,
+    lastSnapshotId: branchSnapshotId,
     updatedAt: Date.now(),
   });
 

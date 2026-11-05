@@ -73,7 +73,11 @@ const worldId = computed(() => route.params.worldId as string);
 
 async function keepCombatInDedicatedView(): Promise<void> {
   if (game.inCombat && route.name !== "combat") {
-    await router.replace({ name: "combat", params: { worldId: worldId.value } });
+    await router.replace({
+      name: "combat",
+      params: { worldId: worldId.value },
+      query: route.query.timeline ? { timeline: route.query.timeline } : undefined,
+    });
   }
 }
 
@@ -284,7 +288,13 @@ async function startFight(enemyIds: string | string[]): Promise<void> {
     includeAllies: battleIncludeAllies.value,
   });
   if (!result.ok) showError(result.error ?? "无法开战");
-  else await router.push({ name: "combat", params: { worldId: worldId.value } });
+  else {
+    await router.push({
+      name: "combat",
+      params: { worldId: worldId.value },
+      query: route.query.timeline ? { timeline: route.query.timeline } : undefined,
+    });
+  }
 }
 
 async function runCustom(): Promise<void> {

@@ -18,9 +18,8 @@ export class TimelineScopedRepository<T extends TimelineScopedEntity> extends Ba
   }
 
   /** 按世界与时间线查询实体列表 */
-  async byTimeline(worldId: WorldId, timelineId: string): Promise<T[]> {
-    const all = await this.byIndex("worldId", worldId);
-    return all.filter((entry) => entry.timelineId === timelineId);
+  async byTimeline(_worldId: WorldId, timelineId: string): Promise<T[]> {
+    return this.byIndex("timelineId", timelineId);
   }
 }
 

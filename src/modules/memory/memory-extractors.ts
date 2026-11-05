@@ -27,26 +27,31 @@ const HANDLED_TYPES = new Set([
   "FACTION_REPUTATION_CHANGED", "RELATION_CHANGED", "NPC_LEARNED_FACT",
 ]);
 
-/** 按事件类型生成自然语言描述（替代裸 JSON.stringify 截断） */
+/** 按事件类型生成自然语言描述（优先使用人类可读名称，替代裸 ID） */
 function describeEventNatural(event: GameEvent): string {
   const p = event.payload;
+  const itemLabel = String(p.itemName ?? p.name ?? p.itemId ?? "未知");
+  const locLabel = String(p.locationName ?? p.toLocationName ?? p.name ?? p.toLocationId ?? "未知地点");
+  const charLabel = String(p.characterName ?? p.targetName ?? p.name ?? p.characterId ?? "某人");
+  const questLabel = String(p.questTitle ?? p.questName ?? p.questId ?? "未知任务");
+
   switch (event.type) {
     case "ITEM_ACQUIRED":
-      return `获得了物品 ${String(p.itemId ?? "未知")}（来源：${String(p.source ?? p.reason ?? "未知")}）`;
+      return `获得了物品 ${itemLabel}（来源：${String(p.source ?? p.reason ?? "未知")}）`;
     case "ITEM_REMOVED":
-      return `失去了物品 ${String(p.itemId ?? "未知")}（原因：${String(p.reason ?? "未知")}）`;
+      return `失去了物品 ${itemLabel}（原因：${String(p.reason ?? "未知")}）`;
     case "ITEM_CONSUMED":
-      return `消耗了物品 ${String(p.itemId ?? "未知")}`;
+      return `消耗了物品 ${itemLabel}`;
     case "PLAYER_MOVED":
-      return `前往了 ${String(p.toLocationId ?? "未知地点")}`;
+      return `前往了 ${locLabel}`;
     case "NPC_MOVED":
-      return `${String(p.characterId ?? "某人")} 前往了 ${String(p.toLocationId ?? "未知地点")}`;
+      return `${charLabel} 前往了 ${locLabel}`;
     case "CHARACTER_TALKED":
-      return `与 ${String(p.characterId ?? "某人")} 交谈了关于「${String(p.topic ?? "")}」的内容`;
+      return `与 ${charLabel} 交谈了关于「${String(p.topic ?? "")}」的内容`;
     case "DAMAGE_APPLIED":
-      return `${String(p.targetId ?? "某人")} 受到了 ${Number(p.amount ?? 0)} 点伤害`;
+      return `${String(p.targetName ?? p.targetId ?? "某人")} 受到了 ${Number(p.amount ?? 0)} 点伤害`;
     case "CHARACTER_HEALED":
-      return `${String(p.targetId ?? "某人")} 恢复了生命`;
+      return `${String(p.targetName ?? p.targetId ?? "某人")} 恢复了生命`;
     case "GOLD_CHANGED":
       return `${Number(p.delta) >= 0 ? "获得" : "花费"}了 ${Math.abs(Number(p.delta))} ${String(p.currencyId ?? "金币")}`;
     case "EXPERIENCE_GAINED":
@@ -54,19 +59,23 @@ function describeEventNatural(event: GameEvent): string {
     case "LEVEL_UP":
       return `升到了 ${Number(p.toLevel ?? 0)} 级`;
     case "QUEST_ACCEPTED":
-      return `接受了任务 ${String(p.questId ?? "未知")}`;
+      return `接受了任务「${questLabel}」`;
     case "QUEST_STAGE_CHANGED":
-      return `任务 ${String(p.questId ?? "")} 阶段变化：${String(p.stageId ?? "")}`;
+      return `任务「${questLabel}」阶段变化：${String(p.stageTitle ?? p.stageId ?? "")}`;
+    case "QUEST_COMPLETED":
+      return `完成了任务「${questLabel}」`;
+    case "QUEST_FAILED":
+      return `任务「${questLabel}」失败了`;
     case "WORLD_TIME_ADVANCED":
       return `时间推进到第 ${Math.floor(Number(p.to ?? 0) / (24 * 60)) + 1} 天`;
     case "CHARACTER_INCAPACITATED":
-      return `${String(p.characterId ?? "某人")} 被击倒了`;
+      return `${charLabel} 被击倒了`;
     case "CHARACTER_RECOVERED":
-      return `${String(p.characterId ?? "某人")} 恢复了行动能力`;
+      return `${charLabel} 恢复了行动能力`;
     case "COMPANION_RECRUITED":
-      return `${String(p.characterId ?? "某人")} 加入了队伍`;
+      return `${charLabel} 加入了队伍`;
     case "COMPANION_DISMISSED":
-      return `${String(p.characterId ?? "某人")} 离开了队伍`;
+      return `${charLabel} 离开了队伍`;
     default: {
       // 通用模板：提取 payload 中的关键信息
       const keys = Object.entries(p)

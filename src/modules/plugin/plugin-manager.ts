@@ -299,10 +299,12 @@ export class PluginManager {
       await module?.teardown?.();
     } catch (error) {
       this.recordFailure(id, error, "teardown");
+    } finally {
+      this.sandboxModules.get(id)?.dispose();
+      releaseExtensions(id);
+      this.sandboxModules.delete(id);
+      this.loadedModules.delete(id);
     }
-    releaseExtensions(id);
-    this.sandboxModules.delete(id);
-    this.loadedModules.delete(id);
     await this.setStatus(instance, "disabled");
   }
 

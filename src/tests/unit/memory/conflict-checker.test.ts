@@ -89,6 +89,10 @@ describe("冲突检查器", () => {
     const mentioned = checkConflicts(response({ narration: "你想起「替渔夫找回女儿」这件事还悬着。" }), state);
     expect(mentioned.ok).toBe(true);
 
+    // 明确陈述未完成（否定句）不算冲突
+    const negated = checkConflicts(response({ narration: "老渔夫叹道：替渔夫找回女儿的承诺还没有完成。" }), state);
+    expect(negated.ok).toBe(true);
+
     const claimed = checkConflicts(response({ narration: "「替渔夫找回女儿」这件事已经完成了。" }), state);
     expect(claimed.ok).toBe(false);
     expect(claimed.conflicts[0].kind).toBe("promise_unfulfilled");

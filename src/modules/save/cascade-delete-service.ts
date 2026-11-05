@@ -188,3 +188,118 @@ export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteR
 
   return report;
 }
+
+export interface TimelineCascadeDeleteReport {
+  timelineId: string;
+  eventsDeleted: number;
+  snapshotsDeleted: number;
+  memoriesDeleted: number;
+  narrativesDeleted: number;
+  proposalsDeleted: number;
+  charactersDeleted: number;
+  locationsDeleted: number;
+  itemsDeleted: number;
+  questsDeleted: number;
+  summariesDeleted: number;
+  gameStatesDeleted: number;
+  saveSlotsDeleted: number;
+  timelineDeleted: boolean;
+}
+
+/** 单时间线级联清理：删除指定时间线下的所有从属数据 */
+export async function purgeTimelineCascade(worldId: string, timelineId: string): Promise<TimelineCascadeDeleteReport> {
+  const report: TimelineCascadeDeleteReport = {
+    timelineId,
+    eventsDeleted: 0,
+    snapshotsDeleted: 0,
+    memoriesDeleted: 0,
+    narrativesDeleted: 0,
+    proposalsDeleted: 0,
+    charactersDeleted: 0,
+    locationsDeleted: 0,
+    itemsDeleted: 0,
+    questsDeleted: 0,
+    summariesDeleted: 0,
+    gameStatesDeleted: 0,
+    saveSlotsDeleted: 0,
+    timelineDeleted: false,
+  };
+
+  const events = await eventsRepository.byTimeline(timelineId);
+  if (events.length > 0) {
+    await eventsRepository.deleteMany(events.map((e) => e.id));
+    report.eventsDeleted = events.length;
+  }
+
+  const snapshots = await snapshotsRepository.byTimeline(timelineId);
+  if (snapshots.length > 0) {
+    await snapshotsRepository.deleteMany(snapshots.map((s) => s.id));
+    report.snapshotsDeleted = snapshots.length;
+  }
+
+  const memories = await memoriesRepository.byTimeline(timelineId);
+  if (memories.length > 0) {
+    await memoriesRepository.deleteMany(memories.map((m) => m.id));
+    report.memoriesDeleted = memories.length;
+  }
+
+  const narratives = await narrativeHistoryRepository.byTimeline(timelineId);
+  if (narratives.length > 0) {
+    await narrativeHistoryRepository.deleteMany(narratives.map((n) => n.id));
+    report.narrativesDeleted = narratives.length;
+  }
+
+  const proposals = await aiProposalsRepository.byTimeline(timelineId);
+  if (proposals.length > 0) {
+    await aiProposalsRepository.deleteMany(proposals.map((p) => p.id));
+    report.proposalsDeleted = proposals.length;
+  }
+
+  const summaries = await summariesRepository.byTimeline(timelineId);
+  if (summaries.length > 0) {
+    await summariesRepository.deleteMany(summaries.map((s) => s.id));
+    report.summariesDeleted = summaries.length;
+  }
+
+  const chars = await charactersRepository.byTimeline(worldId, timelineId);
+  if (chars.length > 0) {
+    await charactersRepository.deleteMany(chars.map((c) => c.id));
+    report.charactersDeleted = chars.length;
+  }
+
+  const locs = await locationsRepository.byTimeline(worldId, timelineId);
+  if (locs.length > 0) {
+    await locationsRepository.deleteMany(locs.map((l) => l.id));
+    report.locationsDeleted = locs.length;
+  }
+
+  const items = await itemsRepository.byTimeline(worldId, timelineId);
+  if (items.length > 0) {
+    await itemsRepository.deleteMany(items.map((i) => i.id));
+    report.itemsDeleted = items.length;
+  }
+
+  const quests = await questsRepository.byTimeline(worldId, timelineId);
+  if (quests.length > 0) {
+    await questsRepository.deleteMany(quests.map((q) => q.id));
+    report.questsDeleted = quests.length;
+  }
+
+  const headId = GameStatesRepository.headId(worldId, timelineId);
+  const head = await gameStatesRepository.get(headId);
+  if (head) {
+    await gameStatesRepository.delete(headId);
+    report.gameStatesDeleted = 1;
+  }
+
+  const slots = await saveSlotsRepository.listForTimeline(timelineId);
+  if (slots.length > 0) {
+    await saveSlotsRepository.deleteMany(slots.map((s) => s.id));
+    report.saveSlotsDeleted = slots.length;
+  }
+
+  await timelinesRepository.delete(timelineId);
+  report.timelineDeleted = true;
+
+  return report;
+}

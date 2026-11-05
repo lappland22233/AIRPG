@@ -173,3 +173,11 @@ occurredAt / sourceActionId / rulesetVersion / causationIds / importance(S/A/B/C
 - Playwright：E2E 16 步核心流程。
 - 合成夹具：`tests/fixtures` 生成 1000 回合记忆测试历史与 5000 回合性能历史；100 条模拟叙事做重复检测。
 - 本机沙箱过滤 node/npm stdout：验证以退出码与脚本写入文件的结果为准。
+
+## 15. Electron 桌面外壳与安全架构
+
+- **进程沙箱基线**：主窗口强制启用 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，仅暴露窄范围安全的 `window.electronAPI` 桥接对象。
+- **单实例互斥**：利用 `app.requestSingleInstanceLock()` 保证单实例运行，避免多客户端并发写损坏底层本地数据库。
+- **透明跨域 AI 代理**：通过主进程 `net.fetch` 实现渲染进程无感的透明 HTTP/HTTPS 代理，自动绕过浏览器 CORS 限制，支持流式 SSE 分块推送与客户端主动中断（`ai:abortStream`）。
+- **安全密钥存储**：基于 Chromium `safeStorage` 原生加解密系统凭据，渲染层与持久层不留明文密钥，错误日志实行强制白名单脱敏。
+- **桌面原生适配**：在本地 `file://` 协议打包环境下自动切换为 Web Hash 路由（`createWebHashHistory`），杜绝刷新导致的 404 白屏。

@@ -87,7 +87,7 @@
 ## 2026-10-18 审查修复后仍然存在的结构性事项
 
 - **模块依赖（环已解开，契约层未拆）**：`engine → ai`、`engine → relations` 的反向导入已移除——`engine/proposal-verifier` 自带 `checkReferences`（`ai/output-validator` 反过来从它导入），`relations/favorability` 仅转发 `engine/favorability`。依赖现为单向 `ai → engine`、`relations → engine`；但 ai 仍直接引用 engine 的具体模块（game-state / proposal-verifier / event-type-registry 等），拆成独立契约层的工作尚未完成。
-- **store 未拆分**：`app/stores/game.ts` 仍同时承担回合编排、AI 提议落地、叙事生成与 UI 快照；`turnId` 字典序契约和 `startingGold` 常量仍在 store 内。`game-proposals.ts` / `game-narration.ts` 的拆分尚未进行。
+- **Store 领域拆分完成**：`app/stores/game.ts` 已完成领域解耦，拆解为 `game-proposals.ts`、`game-narrative.ts`、`game-combat.ts`、`game-trade.ts` 等领域子 Composable，状态由单例会话上下文统一协调。
 - **长函数/长文件**：`game-state.applyEvent`（约 430 行 switch）、`AiService.generate`（约 190 行）、`turn-pipeline.ts`（约 800 行）、`game.ts`、`SaveView.vue` / `GameView.vue` 仍未拆分。
 - **待核查的冗余**：部分插件 UI 注册表辅助方法暂无生产调用。用量统计辅助函数和数据库迁移链已接线，不属于未实现项。
 - **可访问性未全量核验**：`global.css` 已有 `:focus-visible` 与 `prefers-reduced-motion` 降级；但 `GameView` / `CharacterView` / `InventoryView` / `QuestView` / `MapView` / `RelationshipsView` / `JournalView` 仍缺 `aria-*` / `<label>` 覆盖，未按 Web Interface Guidelines 逐条审核（对比度、键盘路径、焦点管理、响应式断点）。

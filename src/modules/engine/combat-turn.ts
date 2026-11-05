@@ -159,7 +159,21 @@ export function planCombatTurn(
     return false;
   };
 
-  act(input);
+  const initialActorId = next.turnOrder[next.currentIndex];
+  if (next.round === 1 && input.actorId === initialActorId) {
+    const participant = next.participants.find((p) => p.characterId === initialActorId);
+    if (participant && participant.actionPoints === ap) {
+      const periodicEvents = buildStatusPeriodicEvents(draft, initialActorId, next.mode);
+      if (periodicEvents.length > 0) {
+        record(periodicEvents);
+        finish();
+      }
+    }
+  }
+
+  if (canFight(draft.characters.get(input.actorId)) && !outcome) {
+    act(input);
+  }
   // 自动角色在到达玩家前依次耗完自己的 AP。
   let remaining = next.turnOrder.length * (ap + 1) + 1;
   while (!outcome) {

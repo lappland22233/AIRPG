@@ -223,13 +223,17 @@ export function detectRepetition(
     }
   }
 
-  // 7. 无实质进展（连续多轮无状态变化事件）
+  // 7. 无实质进展（连续多轮无状态变化事件且无角色对白）
+  const isProgressive = (sample: NarrativeSample) =>
+    hasStatefulEvent(sample.eventTypes) ||
+    Boolean(sample.dialogue && sample.dialogue.length > 0);
+
   let stagnant = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    if (hasStatefulEvent(history[i].eventTypes)) break;
+    if (isProgressive(history[i])) break;
     stagnant += 1;
   }
-  const currentHasStateChange = hasStatefulEvent(current.eventTypes);
+  const currentHasStateChange = isProgressive(current);
   if (!currentHasStateChange) stagnant += 1;
   if (stagnant >= stagnationLimit) {
     findings.push({

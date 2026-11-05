@@ -18,13 +18,14 @@ import {
 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
-import { BUILTIN_TEMPLATES } from "@/modules/world";
+import { listTemplates } from "@/modules/world";
 import type { WorldDefinition, WorldStyle } from "@/types";
 import PageHeader from "@/components/common/PageHeader.vue";
 
 const store = useWorldStore();
 const { showError, showSuccess } = useToast();
 const router = useRouter();
+const availableTemplates = computed(() => listTemplates());
 const fileInput = ref<HTMLInputElement | null>(null);
 const pendingDelete = ref<WorldDefinition | null>(null);
 const cascadeDelete = ref(true);
@@ -168,7 +169,7 @@ async function confirmDelete(): Promise<void> {
     <section class="section">
       <h2 class="section-title"><Sparkles :size="18" /> 从模板创建</h2>
       <div class="template-grid">
-        <article v-for="tpl in BUILTIN_TEMPLATES" :key="tpl.id" class="template-card panel">
+        <article v-for="tpl in availableTemplates" :key="tpl.id" class="template-card panel">
           <div class="template-cover" :style="{ background: styleGradient(tpl.style as WorldStyle) }">
             <span class="chip chip-accent">{{ styleLabels[tpl.style as WorldStyle] ?? tpl.style }}</span>
           </div>

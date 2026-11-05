@@ -113,8 +113,29 @@ export function validateEntry(entry: unknown, allowedHosts: readonly string[] = 
     return { ok: false, error: `外链插件只允许 https：${entry}` };
   }
   const host = url.hostname.toLowerCase();
+  const PUBLIC_TENANT_SUFFIXES = new Set([
+    "github.io",
+    "gitlab.io",
+    "vercel.app",
+    "pages.dev",
+    "netlify.app",
+    "workers.dev",
+    "onrender.com",
+  ]);
+
   const allowed = allowedHosts.map((h) => h.trim().toLowerCase()).filter(Boolean);
-  const matched = allowed.some((h) => host === h || host.endsWith(`.${h}`));
+  const matched = allowed.some((h) => {
+    if (host === h) return true;
+    if (h.startsWith("*.")) {
+      const suffix = h.slice(2);
+      return host === suffix || host.endsWith(`.${suffix}`);
+    }
+    // 对已知公共多租户平台禁止全子域隐式通配，防止 evil.github.io 借 github.io 越权
+    if (PUBLIC_TENANT_SUFFIXES.has(h)) {
+      return false;
+    }
+    return host.endsWith(`.${h}`);
+  });
   if (!matched) {
     return {
       ok: false,

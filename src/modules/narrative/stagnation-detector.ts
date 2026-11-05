@@ -20,7 +20,8 @@ export function detectStagnation(
 ): StagnationReport {
   let stagnantTurns = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    if (hasStatefulEvent(history[i].eventTypes)) break;
+    const s = history[i];
+    if (hasStatefulEvent(s.eventTypes)) break;
     stagnantTurns += 1;
   }
   const suggestions: string[] = [];

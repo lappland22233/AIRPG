@@ -390,6 +390,7 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
     await narrativeHistoryRepository.delete(last.id);
     await generateNarration(ctx.getLastEvents(), last.turnId, { landProposals: false });
     ctx.applySnapshot();
+    useToast().show("已重写叙事文本；本回合的状态变化以首次落地为准（不会重复落地）", "info");
   }
 
   function stopGeneration(): void {

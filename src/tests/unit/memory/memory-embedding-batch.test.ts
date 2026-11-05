@@ -20,6 +20,7 @@ vi.mock("@/modules/memory/memory-service", () => ({
     index: {
       add: vi.fn(),
     },
+    indexAddIfActive: vi.fn(),
   },
 }));
 

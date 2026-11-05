@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseManifest, satisfies, compareVersions, parseVersion } from "@/modules/plugin/manifest";
+import { parseManifest, satisfies, compareVersions, parseVersion, validateEntry } from "@/modules/plugin/manifest";
 import { exampleAlchemyPack } from "@/modules/plugin/builtin";
 
 describe("插件 manifest 校验与 semver", () => {
@@ -66,5 +66,20 @@ describe("插件 manifest 校验与 semver", () => {
 
     const invalidFloat = parseManifest({ ...exampleAlchemyPack.manifest, dataSchemaVersion: 1.5 });
     expect(invalidFloat.ok).toBe(false);
+  });
+
+  it("外链插件主机白名单精准匹配与通配加固", () => {
+    // 纯精确域名：github.io 不允许 evil.github.io
+    const allowed = ["github.io", "*.trusted.org"];
+    const exact = validateEntry("https://github.io/plugin.js", allowed);
+    expect(exact.ok).toBe(true);
+
+    const hijacked = validateEntry("https://evil.github.io/plugin.js", allowed);
+    expect(hijacked.ok).toBe(false);
+    expect(hijacked.error).toMatch(/不在插件主机白名单中/);
+
+    // 显式通配域名：*.trusted.org 允许 sub.trusted.org
+    const wildcard = validateEntry("https://sub.trusted.org/plugin.js", allowed);
+    expect(wildcard.ok).toBe(true);
   });
 });

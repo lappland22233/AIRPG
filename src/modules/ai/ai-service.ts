@@ -157,11 +157,20 @@ export class AiService {
     const preset = resolveMemoryPreset(base.world.memoryConfig, config.modelProfile.contextWindow);
     const direction = decideDirection(computeNarrativeState(base, history, action), action, history);
     const scopedCorrections = filterCorrectionsForTimeline(request.promptCorrections, base.timelineId);
-    const corrections = [
+    const rawCorrections = [
       ...scopedCorrections.filter(c => c.scope === "game").map(c => c.instruction),
       ...(request.contextCorrections ?? []).filter(c => c.scope === "game").map(c => c.summary),
       request.promptAddendum,
-    ].filter(Boolean);
+    ].filter(Boolean) as string[];
+    // 纠错规则预算熔断：总字符数限制在 1500 字符以内（约 800 tokens），防止长局累积导致提示词膨胀
+    const MAX_CORRECTIONS_CHARS = 1500;
+    const corrections: string[] = [];
+    let currentCorrectionChars = 0;
+    for (const c of rawCorrections) {
+      if (currentCorrectionChars + c.length > MAX_CORRECTIONS_CHARS && corrections.length > 0) break;
+      corrections.push(c);
+      currentCorrectionChars += c.length;
+    }
     const adapter = createAdapter(config);
     let preparedId: string | undefined;
     let current = base;

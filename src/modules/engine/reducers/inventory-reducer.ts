@@ -185,7 +185,11 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
       const instanceId = String(p.instanceId);
       const slot = String(p.slot);
       const previous = c.equipment[slot];
-      if (previous) c.inventory.push({ itemId: String(p.itemId), instanceId: previous, quantity: 1 });
+      if (previous) {
+        const prevInstance = state.itemInstances.get(previous);
+        const previousItemId = prevInstance?.itemId ?? String(p.itemId);
+        c.inventory.push({ itemId: previousItemId, instanceId: previous, quantity: 1 });
+      }
       if (!state.itemInstances.has(instanceId)) {
         // Initial and legacy inventories may contain an equipment stack without
         // instance IDs. Materialize exactly one item using the event's stable ID.

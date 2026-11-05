@@ -126,6 +126,9 @@ function setupFetchProxy(): void {
     }
   });
 
+  // 中止流式请求控制器表
+  const abortControllers = new Map<string, AbortController>();
+
   // 流式请求：通过 webContents.send 分片推送 SSE 数据
   ipcMain.handle("ai:fetchStream", async (event, request: ProxyFetchRequest) => {
     if (!validateProxyUrl(request.url)) {
@@ -133,11 +136,15 @@ function setupFetchProxy(): void {
     }
     const sender = event.sender;
     const channelId = `ai:stream:${request.id}`;
+    const controller = new AbortController();
+    abortControllers.set(request.id, controller);
+
     try {
       const response = await net.fetch(request.url, {
         method: request.method,
         headers: request.headers,
         body: request.body,
+        signal: controller.signal,
       });
       if (!response.ok) {
         const text = await response.text();
@@ -153,24 +160,31 @@ function setupFetchProxy(): void {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       while (true) {
+        if (controller.signal.aborted) break;
         const { done, value } = await reader.read();
         if (done) break;
         const chunk = decoder.decode(value, { stream: true });
         sender.send(channelId, { type: "chunk", data: chunk });
       }
       // flush 剩余
-      const remaining = decoder.decode();
-      if (remaining) sender.send(channelId, { type: "chunk", data: remaining });
-      sender.send(channelId, { type: "end" });
+      if (!controller.signal.aborted) {
+        const remaining = decoder.decode();
+        if (remaining) sender.send(channelId, { type: "chunk", data: remaining });
+        sender.send(channelId, { type: "end" });
+      }
       return { ok: true, status: response.status };
     } catch (error) {
+      if (controller.signal.aborted) {
+        return { ok: false, error: "流式请求已由客户端中止" };
+      }
       sender.send(channelId, { type: "error", error: error instanceof Error ? error.message : String(error) });
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      abortControllers.delete(request.id);
     }
   });
 
   // 中止流式请求
-  const abortControllers = new Map<string, AbortController>();
   ipcMain.handle("ai:abortStream", async (_event, id: string) => {
     abortControllers.get(id)?.abort();
     abortControllers.delete(id);

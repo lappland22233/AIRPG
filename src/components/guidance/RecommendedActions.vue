@@ -28,14 +28,16 @@ function fireStep(item: RecommendedAction, index: number): void {
 <template>
   <section class="recs">
     <ul class="rec-list">
-      <li v-for="item in items" :key="item.id" class="rec">
+      <li v-for="(item, idx) in items" :key="item.id" class="rec">
         <div class="rec-main">
           <button
             class="btn btn-primary btn-sm"
             :disabled="busy"
             :title="item.reason"
+            :aria-keyshortcuts="idx < 9 ? String(idx + 1) : undefined"
             @click="fire(item)"
           >
+            <kbd v-if="idx < 9" class="key-badge-inline">{{ idx + 1 }}</kbd>
             <Sparkles v-if="item.source === 'ai'" :size="13" />
             <Target v-else :size="13" />
             {{ item.label }}
@@ -130,5 +132,16 @@ function fireStep(item: RecommendedAction, index: number): void {
 .step-done {
   color: var(--text-muted);
   text-decoration: line-through;
+}
+
+.key-badge-inline {
+  display: inline-block;
+  padding: 0 4px;
+  margin-right: 4px;
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
+  font-size: 11px;
+  font-family: monospace;
+  font-weight: bold;
 }
 </style>

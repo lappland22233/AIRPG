@@ -33,6 +33,9 @@ import TokenUsagePanel from "@/components/game/TokenUsagePanel.vue";
 import SkillPanel from "@/components/game/SkillPanel.vue";
 import LootPanel from "@/components/game/LootPanel.vue";
 import GodModePanel from "@/components/game/GodModePanel.vue";
+import NarrativeStream from "@/components/game/NarrativeStream.vue";
+import KeyboardHelpModal from "@/components/game/KeyboardHelpModal.vue";
+import { useGameShortcuts } from "@/app/composables/useGameShortcuts";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
 import CurrentGoalCard from "@/components/guidance/CurrentGoalCard.vue";
 import RecommendedActions from "@/components/guidance/RecommendedActions.vue";
@@ -42,95 +45,6 @@ import { favorabilityOf, favorabilityTier, type FavorabilityTier, type Favorabil
 const route = useRoute();
 const router = useRouter();
 const game = useGameStore();
-/** 剧情流容器（自动滚动目标） */
-const streamRef = ref<HTMLElement | null>(null);
-
-/**
- * 自动滚到最新剧情（修复「主要剧情栏不会自动滚动」）：
- * - 新条目 / 流式增量（revision）都会触发；
- * - 只在用户贴近底部时跟随，避免打断向上回看历史；
- * - 首次加载强制落到底部。
- */
-function scrollStreamToBottom(): void {
-  const el = streamRef.value;
-  if (!el) return;
-  el.scrollTop = el.scrollHeight;
-}
-
-watch(
-  () => [game.entries.length, game.revision] as const,
-  async () => {
-    // The watcher runs before Vue patches the stream: measure the old content,
-    // since a single long update can otherwise make a bottom-pinned reader
-    // appear to have scrolled up.
-    const el = streamRef.value;
-    const follow = !!el && el.scrollHeight - el.scrollTop - el.clientHeight < 160;
-    await nextTick();
-    if (follow && streamRef.value === el) scrollStreamToBottom();
-  },
-);
-
-// The game loads asynchronously, so the stream may not exist at mount time.
-watch(streamRef, async (el) => {
-  if (!el) return;
-  await nextTick();
-  if (streamRef.value === el) scrollStreamToBottom();
-});
-
-/** 台词说话人名字：找不到角色时显示「某人」，不要把内部 id 直接亮给玩家 */
-function speakerName(characterId: string): string {
-  return game.characters.find((c) => c.id === characterId)?.name ?? "某人";
-}
-
-// ===== 叙事流虚拟滚动 / 窗口化渲染（避免百回合以上长会话 DOM 膨胀） =====
-const STREAM_PAGE_SIZE = 40;
-const historyWindowSize = ref(STREAM_PAGE_SIZE);
-const showAllHistory = ref(false);
-
-const displayedTimelineEntries = computed(() => {
-  if (showAllHistory.value || game.entries.length <= historyWindowSize.value) {
-    return game.entries;
-  }
-  return game.entries.slice(-historyWindowSize.value);
-});
-
-const hasHiddenTimelineEntries = computed(() => {
-  return historyGrouping.value === "timeline" && !showAllHistory.value && game.entries.length > historyWindowSize.value;
-});
-
-async function loadMoreHistory(step = STREAM_PAGE_SIZE): Promise<void> {
-  const el = streamRef.value;
-  const prevScrollHeight = el?.scrollHeight ?? 0;
-  const prevScrollTop = el?.scrollTop ?? 0;
-  historyWindowSize.value = Math.min(historyWindowSize.value + step, game.entries.length);
-  await nextTick();
-  if (el) {
-    el.scrollTop = prevScrollTop + (el.scrollHeight - prevScrollHeight);
-  }
-}
-
-const streamGroups = computed(() => {
-  if (historyGrouping.value === "timeline") {
-    return displayedTimelineEntries.value.map((entry) => ({ key: entry.id, label: "", entries: [entry] }));
-  }
-  const groups = new Map<string, { key: string; label: string; entries: typeof game.entries }>();
-  for (const entry of game.entries) {
-    let key: string;
-    let label: string;
-    if (historyGrouping.value === "location") {
-      key = entry.locationId ?? "unknown-location";
-      label = game.world?.locations.find((location) => location.id === entry.locationId)?.name ?? "未知地点";
-    } else {
-      const characterId = [...new Set([...(entry.targetCharacterIds ?? []), ...entry.dialogue.map((line) => line.characterId)])][0];
-      key = characterId ?? "no-character";
-      label = characterId ? `${speakerName(characterId)} 的交谈与行动` : "没有指定人物的行动";
-    }
-    const group = groups.get(key) ?? { key, label, entries: [] as typeof game.entries };
-    group.entries.push(entry);
-    groups.set(key, group);
-  }
-  return [...groups.values()];
-});
 const talkNpc = computed(() => game.npcsHere.find((npc) => npc.id === talkNpcId.value) ?? null);
 const talkTurnCount = computed(() => game.entries.filter((entry) => entry.targetCharacterIds?.includes(talkNpcId.value)).length);
 
@@ -145,6 +59,7 @@ const { showError } = useToast();
 
 const restHours = ref(1);
 const actionTab = ref<"act" | "skills" | "people" | "items" | "extensions">("act");
+const activeMobileTab = ref<"scene" | "stream" | "action">("stream");
 const talkNpcId = ref("");
 const playerMessage = ref("");
 const freeformIntent = ref("");
@@ -194,6 +109,9 @@ const nonConsumables = computed(() =>
 async function run(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<boolean> {
   // P2-4 防连点：结算未完成时的重复点击直接忽略（不产生第二个回合）
   if (game.submitting) return false;
+  if (typeof window !== "undefined" && window.innerWidth < 960) {
+    activeMobileTab.value = "stream";
+  }
   const result = await game.submitAction(type, parameters, targetIds);
   if (!result.ok) showError(result.error ?? "行动失败");
   return result.ok;
@@ -453,6 +371,27 @@ const hlRecommend = computed(() => tutHighlight.value === "suggested-actions");
 const hlActionPanel = computed(() => tutHighlight.value === "action-panel");
 const hlStream = computed(() => tutHighlight.value === "stream");
 const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
+
+const { showHelp: showKeyboardHelp } = useGameShortcuts({
+  onNumberKey: (index) => {
+    const action = displayedRecommendations.value[index];
+    if (action && !game.submitting && !game.generating) {
+      if (action.steps && action.steps.length > 0) {
+        const step = action.steps[0];
+        onRun({ actionType: step.actionType, parameters: step.parameters, targetIds: step.targetIds });
+      } else {
+        onRun({ actionType: action.actionType, parameters: action.parameters, targetIds: action.targetIds });
+      }
+    }
+  },
+  onSubmit: () => {
+    if (actionTab.value === "people" && playerMessage.value.trim() && !game.submitting && !game.generating) {
+      void sendMessage();
+    } else if (freeformIntent.value.trim() && !game.submitting && !game.generating) {
+      void submitIntent();
+    }
+  },
+});
 </script>
 
 <template>
@@ -464,8 +403,41 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
     </div>
 
     <template v-else-if="game.isReady">
+      <!-- 移动端分段工作区控制器 (<960px) -->
+      <nav class="mobile-segmented-control" role="tablist" aria-label="移动端工作区切换">
+        <button
+          class="segmented-btn"
+          role="tab"
+          :aria-selected="activeMobileTab === 'scene'"
+          :class="{ active: activeMobileTab === 'scene' }"
+          @click="activeMobileTab = 'scene'"
+        >
+          <MapPin :size="14" /> 场景与状态
+        </button>
+        <button
+          class="segmented-btn"
+          role="tab"
+          :aria-selected="activeMobileTab === 'stream'"
+          :class="{ active: activeMobileTab === 'stream' }"
+          @click="activeMobileTab = 'stream'"
+        >
+          <ScrollText :size="14" /> 剧情流
+          <span v-if="game.generating" class="badge-dot" title="AI 生成中"></span>
+        </button>
+        <button
+          class="segmented-btn"
+          role="tab"
+          :aria-selected="activeMobileTab === 'action'"
+          :class="{ active: activeMobileTab === 'action' }"
+          @click="activeMobileTab = 'action'"
+        >
+          <Swords :size="14" /> 行动台
+          <span v-if="game.proposals.length > 0" class="badge-count">{{ game.proposals.length }}</span>
+        </button>
+      </nav>
+
       <!-- 左栏：场景与状态 -->
-      <aside class="col col-left panel">
+      <aside class="col col-left panel" :class="{ 'mobile-hidden': activeMobileTab !== 'scene' }">
         <!-- 新手教程卡（未跳过且有当前步骤时显示） -->
         <TutorialCard
           :step="currentTutorialStep"
@@ -496,7 +468,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       </aside>
 
       <!-- 中栏：叙事流 -->
-      <main class="col col-center panel" :class="{ 'tut-hl': hlStream }">
+      <main class="col col-center panel" :class="[{ 'tut-hl': hlStream }, { 'mobile-hidden': activeMobileTab !== 'stream' }]">
         <header class="stream-head">
           <div class="stream-head-meta">
             <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
@@ -508,6 +480,14 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             >
               <Wand2 :size="12" /> God 模式{{ game.world?.godMode?.enabled ? "（已生效）" : "" }}
             </RouterLink>
+            <button
+              class="chip chip-clickable chip-ghost"
+              title="查看键盘快捷键帮助 (?)"
+              aria-label="键盘快捷键帮助"
+              @click="showKeyboardHelp = true"
+            >
+              ⌨️ 快捷键
+            </button>
           </div>
           <div class="stream-head-status">
             <span v-if="game.submitting" class="chip chip-warning">结算中…</span>
@@ -521,82 +501,22 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
             <p>{{ game.currentEnding.description }}</p>
           </div>
         </div>
-        <div class="history-controls" aria-label="历史记录分组">
-          <span class="hint">历史显示</span>
-          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'timeline'" @click="historyGrouping = 'timeline'">时间线</button>
-          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'character'" @click="historyGrouping = 'character'">按人物折叠</button>
-          <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'location'" @click="historyGrouping = 'location'">按地点折叠</button>
-        </div>
-        <div ref="streamRef" class="stream" role="region" aria-label="叙事与对白流">
-          <div v-if="hasHiddenTimelineEntries" class="stream-window-banner" role="status">
-            <span>已折叠较早历史（当前显示最新 {{ displayedTimelineEntries.length }} 条，共 {{ game.entries.length }} 条）</span>
-            <div class="window-actions">
-              <button class="btn btn-ghost btn-xs" @click="loadMoreHistory(40)">加载更早 40 条</button>
-              <button class="btn btn-ghost btn-xs" @click="showAllHistory = true">展开全部</button>
-            </div>
-          </div>
-          <div v-else-if="historyGrouping === 'timeline' && showAllHistory && game.entries.length > STREAM_PAGE_SIZE" class="stream-window-banner" role="status">
-            <span>已展开全部 {{ game.entries.length }} 条历史记录</span>
-            <div class="window-actions">
-              <button class="btn btn-ghost btn-xs" @click="showAllHistory = false; historyWindowSize = STREAM_PAGE_SIZE">收起更早历史</button>
-            </div>
-          </div>
-          <template v-for="group in streamGroups" :key="group.key">
-            <details v-if="historyGrouping !== 'timeline'" class="history-group" :open="group.key === streamGroups[streamGroups.length - 1]?.key">
-              <summary>{{ group.label }} · {{ group.entries.length }} 条记录</summary>
-              <article v-for="entry in group.entries" :key="entry.id" class="entry">
-                <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
-                <p v-if="entry.playerMessage" class="player-message"><strong>你：</strong>{{ entry.playerMessage }}</p>
-                <div v-if="entry.dialogue?.length" class="dialogue">
-                  <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
-                    <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
-                  </p>
-                </div>
-                <p class="narration">{{ entry.narration }}</p>
-                <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
-                  <button v-for="choice in entry.suggestedChoices" :key="choice.id" class="btn btn-sm" :disabled="game.submitting || game.generating" @click="onRun({ actionType: choice.actionType, parameters: choice.parameters, targetIds: choice.targetIds })">{{ choice.text }}</button>
-                </div>
-              </article>
-            </details>
-            <template v-else>
-              <article v-for="entry in group.entries" :key="entry.id" class="entry">
-                <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
-                <p v-if="entry.playerMessage" class="player-message"><strong>你：</strong>{{ entry.playerMessage }}</p>
-                <div v-if="entry.dialogue?.length" class="dialogue">
-                  <p v-for="(line, i) in entry.dialogue" :key="i" class="dialogue-line">
-                    <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
-                  </p>
-                </div>
-                <p class="narration">{{ entry.narration }}</p>
-                <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
-                  <button v-for="choice in entry.suggestedChoices" :key="choice.id" class="btn btn-sm" :disabled="game.submitting || game.generating" @click="onRun({ actionType: choice.actionType, parameters: choice.parameters, targetIds: choice.targetIds })">{{ choice.text }}</button>
-                </div>
-              </article>
-            </template>
-          </template>
-          <article v-if="game.generating && game.generationPreview" class="entry stream-preview" aria-live="polite">
-            <p class="scene-title">本轮处理中 · 已完成内容</p>
-            <div v-if="game.generationPreview.dialogue.length" class="dialogue">
-              <p v-for="(line, i) in game.generationPreview.dialogue" :key="i" class="dialogue-line">
-                <strong class="speaker">{{ speakerName(line.characterId) }}：</strong><span class="line-text">{{ line.text }}</span><span v-if="line.emotion" class="emotion">{{ line.emotion }}</span>
-              </p>
-            </div>
-            <p v-if="game.generationPreview.narration" class="narration">{{ game.generationPreview.narration }}</p>
-            <p v-else class="hint">旁白正在生成…</p>
-          </article>
-          <p v-if="game.entries.length === 0" class="hint">冒险尚未开始。选择右侧的行动开始吧。</p>
-        </div>
-        <footer class="stream-actions">
-          <button class="btn btn-sm" :disabled="!game.generating" @click="game.stopGeneration()"><Square :size="13" /> 停止</button>
-          <button class="btn btn-sm" :disabled="game.generating || game.entries.length === 0" @click="game.retryNarration()">
-            <RotateCw :size="13" /> 重试叙事
-          </button>
-          <span class="hint">{{ game.aiEnabled ? "已配置 AI 叙事" : "离线本地叙事（未配置 AI）" }}</span>
-        </footer>
+        <NarrativeStream
+          :entries="game.entries"
+          :characters="game.characters"
+          :generation-preview="game.generationPreview"
+          :generating="game.generating"
+          :submitting="game.submitting"
+          :ai-enabled="game.aiEnabled"
+          :revision="game.revision"
+          @select-choice="onRun"
+          @retry="game.retryNarration()"
+          @stop="game.stopGeneration()"
+        />
       </main>
 
       <!-- 右栏：行动 -->
-      <aside class="col col-right panel" :class="{ 'tut-hl': hlActionPanel }">
+      <aside class="col col-right panel" :class="[{ 'tut-hl': hlActionPanel }, { 'mobile-hidden': activeMobileTab !== 'action' }]">
         <h2><Swords :size="16" /> 行动</h2>
         <LootPanel v-if="game.pendingLoot.length" />
         <div class="action-tabs" role="tablist" aria-label="行动分类">
@@ -896,6 +816,7 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
       </aside>
 
       <TokenUsagePanel />
+      <KeyboardHelpModal :visible="showKeyboardHelp" @close="showKeyboardHelp = false" />
     </template>
   </div>
 </template>
@@ -1328,7 +1249,11 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   border-radius: var(--radius-md);
 }
 
-@media (min-width: 861px) and (max-width: 1080px) {
+.mobile-segmented-control {
+  display: none;
+}
+
+@media (min-width: 960px) and (max-width: 1100px) {
   .game-view {
     grid-template-columns: minmax(185px, 210px) minmax(260px, 1fr) minmax(250px, 280px);
     padding-right: var(--space-3);
@@ -1336,21 +1261,77 @@ const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 959px) {
+  .mobile-segmented-control {
+    display: flex;
+    grid-column: 1 / -1;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: var(--space-1);
+    gap: var(--space-1);
+    margin-bottom: var(--space-2);
+  }
+  .segmented-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-3);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: all var(--duration-fast) ease;
+  }
+  .segmented-btn:hover {
+    color: var(--text-normal);
+  }
+  .segmented-btn.active {
+    background: var(--bg-elevated);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+  }
+  .segmented-btn .badge-dot {
+    width: 6px;
+    height: 6px;
+    background: var(--accent);
+    border-radius: 50%;
+  }
+  .segmented-btn .badge-count {
+    padding: 1px 5px;
+    font-size: 11px;
+    background: var(--color-danger, #ef4444);
+    color: #fff;
+    border-radius: 10px;
+  }
+
   .game-view {
     width: 100%;
-    height: auto;
-    min-height: calc(100dvh - var(--topbar-h) - var(--tabbar-h));
-    padding: var(--space-3);
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto;
-    overflow: visible;
-  }
-  .col { max-height: none; overflow: visible; }
-  .col-center {
-    height: min(66vh, 680px);
-    min-height: 440px;
+    height: calc(100dvh - var(--topbar-h) - var(--tabbar-h));
+    padding: var(--space-2);
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
+  }
+  .col.mobile-hidden {
+    display: none !important;
+  }
+  .col {
+    flex: 1;
+    height: 100%;
+    min-height: 0;
+    max-height: 100%;
+    overflow-y: auto;
+  }
+  .col-center {
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
   }
 }
 </style>

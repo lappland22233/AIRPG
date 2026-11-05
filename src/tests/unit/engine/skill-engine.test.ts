@@ -324,4 +324,42 @@ describe("主动技能统一结算", () => {
     expect(previewSkill(loaded!.getState(), actorId, f.skill.id).cooldownRemaining).toBe(1);
     await expect(loaded!.submit({ type: "use_skill", actorId, parameters: { skillId: f.skill.id } })).rejects.toThrow(/冷却/);
   });
+
+  it("被动技能属性加成在习得与训练后正确计入角色最终属性", () => {
+    const f = fixture();
+    const passiveSkill: SkillDefinition = {
+      id: "iron-body",
+      name: "钢筋铁骨",
+      description: "体质大幅增强",
+      type: "passive",
+      maxLevel: 5,
+      effects: [
+        { kind: "attributeBonus", attribute: "constitution", amount: 5, temporary: false },
+      ],
+    };
+    f.world.skills.push(passiveSkill);
+    const baseCon = f.player.finalAttributes.constitution;
+
+    // 习得被动技能 1 级 (+5 体质)
+    f.apply([{
+      type: "SKILL_LEARNED",
+      actorId: f.player.id,
+      payload: { characterId: f.player.id, skillId: passiveSkill.id, level: 1 },
+      reason: "领悟被动特技",
+      importance: "B",
+    }]);
+
+    expect(f.player.finalAttributes.constitution).toBe(baseCon + 5);
+
+    // 训练被动技能至 2 级 (+10 体质)
+    f.apply([{
+      type: "SKILL_TRAINED",
+      actorId: f.player.id,
+      payload: { characterId: f.player.id, skillId: passiveSkill.id, level: 2 },
+      reason: "提升被动特技",
+      importance: "B",
+    }]);
+
+    expect(f.player.finalAttributes.constitution).toBe(baseCon + 10);
+  });
 });

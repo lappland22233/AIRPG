@@ -110,3 +110,89 @@ export function buildCombatRecoveryEvents(state: GameState, combat: CombatState)
     }] : [];
   });
 }
+
+
+/**
+ * 纯函数：结算角色持有的持续状态（DoT / HoT，如中毒/流血/灼烧/再生）。
+ * 保持纯函数性，派生标准 DAMAGE_APPLIED 或 CHARACTER_HEALED 权威事件。
+ */
+export function buildStatusPeriodicEvents(
+  state: GameState,
+  characterId: string,
+  combatMode?: CombatMode,
+): ProposedEvent[] {
+  const character = state.characters.get(characterId);
+  if (!character || !canFight(character) || !character.statusEffects?.length) return [];
+
+  const events: ProposedEvent[] = [];
+  let currentHp = character.hp;
+
+  for (const effect of character.statusEffects) {
+    if (currentHp <= 0 || !character.alive || character.actionState === "incapacitated" || character.actionState === "dead") {
+      break;
+    }
+
+    const id = effect.effectId.toLowerCase();
+    const isHot = id.includes("regen") || id.includes("再生") || id.includes("hot") || id.includes("复苏");
+    const isDot = !isHot && (
+      id.includes("poison") || id.includes("中毒") ||
+      id.includes("burn") || id.includes("灼烧") || id.includes("燃烧") ||
+      id.includes("bleed") || id.includes("流血") ||
+      id.startsWith("dot:")
+    );
+
+    if (!isHot && !isDot) continue;
+
+    const fallbackMagnitude = isHot
+      ? 6
+      : id.includes("burn") || id.includes("灼烧") || id.includes("燃烧")
+        ? 6
+        : id.includes("bleed") || id.includes("流血")
+          ? 4
+          : 5;
+    const magnitude = effect.magnitude !== undefined && isFiniteNumber(effect.magnitude)
+      ? Math.max(1, Math.floor(effect.magnitude))
+      : fallbackMagnitude;
+
+    if (isHot) {
+      if (currentHp < character.maxHp) {
+        const healAmount = Math.min(magnitude, character.maxHp - currentHp);
+        if (healAmount > 0) {
+          currentHp += healAmount;
+          const reason = id.includes("regen") || id.includes("再生") ? "再生持续恢复" : "持续恢复";
+          events.push({
+            type: "CHARACTER_HEALED",
+            actorId: undefined,
+            targetIds: [characterId],
+            payload: { targetId: characterId, amount: healAmount, reason },
+            reason: `${character.name}受到${reason}（+${healAmount} HP）`,
+            importance: "C",
+          });
+        }
+      }
+    } else {
+      const damageType =
+        id.includes("poison") || id.includes("中毒") ? "poison" :
+        id.includes("burn") || id.includes("灼烧") || id.includes("燃烧") ? "fire" :
+        id.includes("bleed") || id.includes("流血") ? "bleed" :
+        id.startsWith("dot:") ? id.slice(4) || "dot" : "dot";
+      const reasonLabel =
+        damageType === "poison" ? "中毒持续伤害" :
+        damageType === "fire" ? "灼烧持续伤害" :
+        damageType === "bleed" ? "流血持续伤害" : "持续伤害";
+
+      const dmgEvents = buildDamageEvents(
+        state,
+        undefined,
+        characterId,
+        magnitude,
+        { damageType, reason: `${character.name}受到${reasonLabel}`, combatMode },
+      );
+      events.push(...dmgEvents);
+      const applied = Math.min(currentHp, magnitude);
+      currentHp -= applied;
+    }
+  }
+
+  return events;
+}

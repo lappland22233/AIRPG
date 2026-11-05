@@ -83,6 +83,29 @@ export function startCombat(state: GameState, partyIds: string[], enemyIds: stri
       importance: "A",
     },
   ];
+  for (const p of participants) {
+    const char = state.characters.get(p.characterId);
+    if (!char?.skills) continue;
+    for (const learned of char.skills) {
+      const def = state.world.skills.find((s) => s.id === learned.skillId);
+      if (!def || def.type !== "passive" || !def.effects) continue;
+      for (const eff of def.effects) {
+        if (eff.kind === "addStatus" && eff.effectId) {
+          events.push({
+            type: "STATUS_EFFECT_ADDED",
+            actorId: p.characterId,
+            payload: {
+              characterId: p.characterId,
+              effectId: eff.effectId,
+              remainingTurns: eff.durationTurns ?? 3,
+            },
+            reason: `触发被动特技【${def.name}】`,
+            importance: "B",
+          });
+        }
+      }
+    }
+  }
   return { combat, events, randomState: random.snapshot() };
 }
 

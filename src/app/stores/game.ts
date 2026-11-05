@@ -26,32 +26,28 @@ import { resolveMemoryPreset } from "@/modules/memory/memory-settings";
 import { clearTimelineContextCorrections, handleRuntimeFailures } from "@/modules/memory/error-correction-service";
 import type { RuntimeFailureIssue } from "@/modules/memory/error-correction-service";
 import { attachSnapshotPolicy } from "@/modules/save/snapshot-manager";
-import { buildLocalDialogue, buildNarrativeEntry } from "@/modules/narrative/local-narrator";
-import { runNarrativeHooks } from "@/modules/narrative/narrative-hooks";
-import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
 import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 import { AgentBudget } from "@/modules/ai/agent-runtime";
-import { aiService } from "@/modules/ai/ai-service";
 
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
-import { errorMessage, toAiError } from "@/modules/ai/error-classifier";
+import { toAiError } from "@/modules/ai/error-classifier";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
-import { suggestionToAction, sanitizeFavorDelta } from "@/modules/ai/output-validator";
 import type { ValidatedProposal } from "@/modules/ai/output-validator";
-import { buildGreetings } from "@/modules/relations/greetings";
-import { negotiateTrade as negotiateTradeWithAi, normalizeTradeDeal, type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
+import { type TradeDeal, type TradeOffer, type TradeWant } from "@/modules/ai/trade-service";
 import { useTutorialStore } from "@/app/stores/tutorial";
 import { useToast } from "@/app/composables/useToast";
 import { setActivePluginWorld } from "@/modules/plugin/plugin-storage";
-import type { AIStoryResponse, AiActionChoice, AiConfig, CharacterState, DialogueLine, GameAction, GameEvent, ItemInstance, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
+import type { AiActionChoice, AiConfig, CharacterState, GameAction, GameEvent, ItemInstance, LocationRuntime, NarrativeEntry, ProposedEvent, QuestState, TurnId, WorldDefinition } from "@/types";
 import type { AiProposalRecord } from "@/types/save";
 import type { LootDrop, ResolveLootInput } from "@/types/loot";
 import { previewSkill } from "@/modules/engine/skill-engine";
 
 import { useGameProposals, type ActionResult } from "./game-proposals";
 import { useGameCombat } from "./game-combat";
+import { useGameTrade } from "./game-trade";
+import { useGameNarrative } from "./game-narrative";
 
 export type { ActionResult };
 
@@ -64,14 +60,11 @@ export const useGameStore = defineStore("game", () => {
   const quests = ref<QuestState[]>([]);
   const locations = ref<LocationRuntime[]>([]);
   const entries = ref<NarrativeEntry[]>([]);
-  /** 显示已通过本地清洗的并行 AI 输出，不写入存档，最终条目提交后清除。 */
-  const generationPreview = ref<{ narration: string; dialogue: DialogueLine[]; suggestedChoices: AiActionChoice[] } | null>(null);
   const worldTime = ref(0);
   const turnCount = ref(0);
   const lastEventSeq = ref(0);
   const revision = ref(0);
   const loading = ref(false);
-  const generating = ref(false);
   /** 行动结算中（P2-4）：UI 据此禁用行动按钮，重复提交被直接拒绝 */
   const submitting = ref(false);
   const error = ref<string | null>(null);
@@ -95,7 +88,6 @@ export const useGameStore = defineStore("game", () => {
 
   let runtime: GameRuntime | null = null;
   let aiConfig: AiConfig | null = null;
-  let abortController: AbortController | null = null;
   let lastEvents: GameEvent[] = [];
   const summaryTasks = new Set<string>();
   const memoryMaintenanceInFlight = new Set<string>();
@@ -286,69 +278,22 @@ export const useGameStore = defineStore("game", () => {
     partyMembers.value.filter((c) => c.alive && c.locationId !== player.value?.locationId),
   );
 
-  /** 协商交易：AI 按世界观与 NPC 人格给出接受/还价/拒绝，以及条款（未成交不改变状态） */
-  async function negotiateTrade(
-    npcId: string,
-    want: TradeWant,
-    offer: TradeOffer,
-  ): Promise<{ ok: boolean; deal?: TradeDeal; dropped?: string[]; error?: string }> {
-    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
-    if (inCombat.value) return { ok: false, error: "战斗中无法协商交易" };
-    const config = aiConfig ?? (await resolveAiConfigForWorld(worldId.value ?? undefined));
-    if (!config) {
-      if (!runtime.getState().world.godMode?.enabled) return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
-      if (!want.itemId && !want.characterId) return { ok: false, error: "离线时请先选择已有物品或人物；可在 God 模式中新建设定。" };
-      const result = normalizeTradeDeal({}, runtime.getState(), want, offer, npcId);
-      return { ok: true, deal: result.deal, dropped: result.dropped };
-    }
-    try {
-      const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config });
-      return { ok: true, deal: result.deal, dropped: result.dropped };
-    } catch (e) {
-      await correctRuntimeFailures(undefined, [{ scope: "game", channel: "trade-generation", summary: (e as Error).message }]);
-      return { ok: false, error: (e as Error).message };
-    }
-  }
-
-  /**
-   * 接受协商结果：所有条款经同一次行动原子提交，然后生成叙事。
-   * 因此 AI 只提供「建议」，真正的物权转移仍由引擎校验。
-   */
-  async function acceptTradeDeal(npcId: string, deal: TradeDeal): Promise<{ ok: boolean; error?: string; events?: string[] }> {
-    if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
-    if (inCombat.value) return { ok: false, error: "战斗中无法成交交易" };
-    if (deal.decision === "refuse") return { ok: false, error: "这笔交易已被拒绝" };
-    if (submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
-    const turnId = nextTurnId();
-    submitting.value = true;
-    try {
-      const parameters = {
-        terms: deal.terms,
-        ...(deal.promise ? { promise: deal.promise } : {}),
-        ...(deal.itemDraft ? { itemDraft: deal.itemDraft } : {}),
-        ...(deal.characterDraft ? { characterDraft: deal.characterDraft } : {}),
-      };
-      const result = await runtime.submit({
-        type: "negotiated_trade", actorId: player.value.id, targetIds: [npcId], parameters, turnId,
-        actionId: actionIdOf(turnId, "negotiated_trade", parameters, [npcId]),
-      });
-      applySnapshot();
-      try {
-        await generateNarration(result.events, turnId);
-      } catch (error) {
-        // 交易已提交，叙事失败不能向调用方报告成交失败并诱发重复交易。
-        lastError.value = `交易已成交，但叙事生成失败：${(error as Error).message}`;
-      }
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      const message = (e as Error).message;
-      lastError.value = message;
-      await correctRuntimeFailures(turnId, [{ scope: "game", channel: "event-landing", summary: message }]);
-      return { ok: false, error: message };
-    } finally {
-      submitting.value = false;
-    }
-  }
+  const {
+    negotiateTrade,
+    acceptTradeDeal,
+  } = useGameTrade({
+    worldId,
+    player,
+    inCombat,
+    submitting,
+    lastError,
+    getRuntime: () => runtime,
+    getAiConfig: () => aiConfig,
+    applySnapshot,
+    nextTurnId,
+    generateNarration: (events, turnId) => generateNarration(events, turnId),
+    correctRuntimeFailures,
+  });
 
   /** 完成承诺（交易约定）：写 PROMISE_FULFILLED，并发放约定的报酬 */
   async function completePromise(promiseId: string): Promise<{ ok: boolean; error?: string; events?: string[] }> {
@@ -429,6 +374,31 @@ export const useGameStore = defineStore("game", () => {
       summaryTasks.delete(taskKey);
     }
   }
+
+  const {
+    generating,
+    generationPreview,
+    generateNarration,
+    retryNarration,
+    stopGeneration,
+  } = useGameNarrative({
+    worldId,
+    timelineId,
+    world,
+    player,
+    entries,
+    revision,
+    submitting,
+    lastAction,
+    getLastEvents: () => lastEvents,
+    getRuntime: () => runtime,
+    getAiConfig: () => aiConfig,
+    applySnapshot,
+    refreshUsage,
+    correctRuntimeFailures,
+    landProposals,
+    maybeCreateSummary,
+  });
 
   let turnSeq = 0;
 
@@ -604,330 +574,6 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
-  /**
-   * 生成叙事（本地草稿 → 可选 AI 覆盖）。
-   * `landProposals: false`（重试叙事）时**不重新落地提议与好感度**：同一回合以首次落地为准
-   * （P2-5：修前 auto/conditional 被幂等键吞掉、confirm 卡片却按内容哈希重建 → 文本/状态/卡片三者不一致）。
-   */
-  async function generateNarration(
-    events: GameEvent[],
-    turnId: string,
-    options: { landProposals?: boolean } = {},
-  ): Promise<NarrativeEntry> {
-    const landProposalsEnabled = options.landProposals !== false;
-    const narrativeEvents = events;
-    const state = runtime!.getState();
-    const [latestWorld, timelineMeta] = await Promise.all([
-      worldsRepository.get(state.worldId),
-      timelinesRepository.get(state.timelineId),
-    ]);
-    if (latestWorld) {
-      state.world.memoryConfig = latestWorld.memoryConfig;
-      if (world.value?.id === latestWorld.id) world.value.memoryConfig = latestWorld.memoryConfig;
-    }
-    const memoryPreset = resolveMemoryPreset(state.world.memoryConfig, aiConfig?.modelProfile.contextWindow);
-    const entry = buildNarrativeEntry(worldId.value!, timelineId.value!, turnId, narrativeEvents, state);
-    const runtimeFailures: RuntimeFailureIssue[] = [];
-    let aiGenerationSucceeded = false;
-    const actionSnapshot = lastAction.value;
-    const playerText = actionSnapshot?.parameters.message ?? actionSnapshot?.parameters.intent;
-    entry.playerMessage = typeof playerText === "string" && playerText.trim() ? playerText.trim().slice(0, 1000) : undefined;
-    const targetCharacters = actionSnapshot?.targetIds.filter((id) => state.characters.get(id)?.kind === "npc") ?? [];
-    entry.targetCharacterIds = targetCharacters.length ? [...targetCharacters] : undefined;
-    /** 本地叙述器草稿：AI 叙事被冲突判为拒绝时回退到它（叙事不得与权威事实矛盾） */
-    const localDraft = entry.narration;
-    // AI 提议（AI 叙事成功后才落地；网络/解析失败 = 保留本地叙事、无提议可落地）
-    let validated: ValidatedProposal | null = null;
-    // favorDelta（AI 对话好感度变化；轻校验后转译成 FAVORABILITY_CHANGED 落地，见 landFavorDelta）
-    let favorDelta: AIStoryResponse["favorDelta"];
-    const generationBudget = aiConfig ? new AgentBudget(aiConfig.agentConfig, aiConfig.maxOutputTokens) : undefined;
-    let generationSignal: AbortSignal | undefined;
-    let preparedId: string | undefined;
-    let expectedSeq: number | undefined;
-    /** AI 旁白是否真正采用（失败/冲突/空转时保持 false，用于补本地对白） */
-    let aiApplied = false;
-    // 历史窗口按世界上下文档位保留，既用于叙事提示也用于连续性检测。
-    const narrativeHistory: NarrativeSample[] = entries.value.slice(-memoryPreset.recentTurns).map((item) => ({
-      turnId: item.turnId,
-      narration: item.narration,
-      eventTypes: item.eventTypes ?? [],
-      npcActions: (item.dialogue ?? []).filter((line) => line.text.length >= 6).map((line) => line.text),
-      sceneTitle: item.sceneTitle,
-      playerMessage: item.playerMessage,
-      targetCharacterIds: item.targetCharacterIds,
-      dialogue: item.dialogue.map((line) => ({ characterId: line.characterId, text: line.text })),
-    }));
-    // 每个 NPC 最近三条台词：让对白通道避免口头禅复读（只取长度 ≥6 的有效台词）
-    const recentNpcLines: Record<string, string[]> = {};
-    for (const item of entries.value.slice(-memoryPreset.recentTurns)) {
-      for (const line of item.dialogue ?? []) {
-        if (line.text.length < 6) continue;
-        (recentNpcLines[line.characterId] ??= []).push(line.text);
-      }
-    }
-    for (const id of Object.keys(recentNpcLines)) recentNpcLines[id] = recentNpcLines[id].slice(-3);
-    // 可选 AI 叙事（配置存在时覆盖本地草稿；失败则保留本地叙事）
-    if (aiConfig && lastAction.value) {
-      try {
-        abortController = new AbortController();
-        generationSignal = abortController.signal;
-        generating.value = true;
-        generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
-        const action: GameAction = {
-          id: uuid(),
-          turnId,
-          type: lastAction.value.type,
-          actorId: player.value?.id ?? "",
-          targetIds: lastAction.value.targetIds,
-          parameters: lastAction.value.parameters,
-          source: "player",
-          createdAt: Date.now(),
-          rulesetVersion: state.rulesetVersion,
-        };
-        // 插件叙事钩子（扩展点 narrativeHook）：生成前补充提示词 → 生成后修订草稿 → 重复时提示
-        const hookPayload = {
-          worldId: worldId.value!,
-          timelineId: timelineId.value!,
-          turnId,
-          action: { type: action.type, actorId: action.actorId, parameters: action.parameters },
-        };
-        const beforeHook = await runNarrativeHooks("before_generate", hookPayload);
-        if (beforeHook.failures) {
-          for (const f of beforeHook.failures) {
-            runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `before_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
-          }
-        }
-        const result = await aiService.generate({
-          state,
-          action,
-          config: aiConfig,
-          signal: abortController.signal,
-          budget: generationBudget,
-          events: narrativeEvents,
-          allowProposals: landProposalsEnabled,
-          prepareProposals: landProposalsEnabled ? (events) => runtime!.prepareProposals({ actionId: `ai-prop-${turnId}`, turnId, events, expectedSeq: state.lastEventSeq }) : undefined,
-          discardPreparedProposals: id => runtime?.discardPreparedProposals(id),
-          transformNarration: async text => {
-            const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: text });
-            if (afterHook.failures) {
-              for (const f of afterHook.failures) {
-                runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `after_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
-              }
-            }
-            return afterHook.narration ?? text;
-          },
-          promptAddendum: beforeHook.promptAddendum,
-          promptCorrections: latestWorld?.memoryConfig.promptCorrections ?? [],
-          contextCorrections: timelineMeta?.contextCorrections ?? [],
-          // P0-1：把真实历史窗口接进导演/重复检测；P0-4：对白通道需要每个 NPC 的近期台词
-          narrativeHistory,
-          eventTypes: narrativeEvents.map((event) => event.type),
-          recentNpcLines,
-          onDelta: (delta) => {
-            // 服务端已从 JSON 流中抽取纯旁白；预览不落库，解析失败时不会污染历史。
-            if (generationPreview.value) generationPreview.value.narration += delta;
-            revision.value += 1;
-          },
-          onDialogueReady: (partial) => {
-            // 对白 agent 独立校验完成后马上显示，不等待旁白的质量重试。
-            if (generationPreview.value) {
-              generationPreview.value.dialogue = partial.lines;
-              generationPreview.value.suggestedChoices = partial.suggestedChoices;
-            }
-            revision.value += 1;
-          },
-          onValidationRetry: () => {
-            if (generationPreview.value) generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
-            revision.value += 1;
-          },
-        });
-
-        aiGenerationSucceeded = true;
-        preparedId = result.preparedId; expectedSeq = result.expectedSeq;
-        for (const log of result.logs.filter((item, index, logs) => (item.status === "error" || item.status === "timeout") && !logs.slice(index + 1).some(later => later.channel === item.channel && later.status === "success"))) {
-          runtimeFailures.push({ scope: "game", channel: log.channel ?? "generation", summary: `${log.errorType ?? log.status}：${log.errorMessageSanitized ?? "AI 请求失败"}` });
-        }
-        for (const conflict of result.conflicts.conflicts) {
-          runtimeFailures.push({ scope: "game", channel: "local-consistency", summary: conflict.detail, evidence: conflict.kind });
-        }
-        for (const finding of result.worldValidationFindings ?? []) {
-          if (finding.severity === "hard") {
-            runtimeFailures.push({ scope: "game", channel: "world-validation", summary: finding.detail, evidence: finding.evidence });
-          }
-        }
-        if (result.worldValidationError) {
-          runtimeFailures.push({ scope: "game", channel: "world-validation", summary: result.worldValidationError });
-        }
-        for (const rejection of result.validated.rejected) {
-          runtimeFailures.push({ scope: "game", channel: "event-validation", summary: rejection.reason });
-        }
-        for (const rejection of result.dialogueRejected) {
-          runtimeFailures.push({ scope: "game", channel: "dialogue-validation", summary: rejection.reason });
-        }
-        for (const issue of result.narrationIssues.filter((item) => item.severity === "hard")) {
-          runtimeFailures.push({ scope: "game", channel: "narration-validation", summary: issue.detail });
-        }
-        if (result.unresolvedWorldConflict) {
-          runtimeFailures.push({ scope: "game", channel: "world-validation", summary: "一次定向重写后仍存在有权威依据的硬冲突。" });
-        }
-
-        // 旁白复核硬问题（空/空转）：按「叙事不得含糊」原则回退本地，不让玩家读到无信息段落
-        const hardIssue = result.narrationIssues.find((issue) => issue.severity === "hard");
-        if (hardIssue || !result.response.narration.trim()) {
-          entry.narration = localDraft;
-          // 单次模式的 facts_only 降级会清空旁白但保留对白：不要连带丢掉可用台词
-          entry.dialogue = result.response.dialogue?.length
-            ? result.response.dialogue
-            : buildLocalDialogue(events, state);
-          if (entry.suggestedChoices) delete entry.suggestedChoices;
-          validated = null;
-          favorDelta = undefined;
-          useToast().show(`AI 旁白信息不足，已改用本地叙事：${hardIssue?.detail ?? "旁白为空"}`, "warning");
-        } else {
-          entry.narration = result.response.narration;
-          entry.dialogue = result.response.dialogue ?? [];
-          favorDelta = result.response.favorDelta;
-          validated = result.validated;
-          aiApplied = true;
-          // 对白通道失败：旁白保留，对白改用本地生成（只提示一次）
-          if (result.dialogueFallback) {
-            entry.dialogue = buildLocalDialogue(events, state);
-            useToast().show("NPC 对白未通过生成或复核，本回合改用本地对白", "warning");
-          } else if (result.dialogueRejected.length > 0) {
-            console.warn("[worldloom] 对白复核剔除：", result.dialogueRejected);
-          }
-        }
-        if (result.quality) entry.qualityScore = result.quality;
-
-        // P2-8：冲突检查结果真正被消费——判为 reject 的冲突回退到本地叙事并丢弃本次 AI 提议；
-        // 仅需修正（revise）的冲突给出显式提示，但仍采用 AI 文本。
-        const conflictReport = result.conflicts;
-        if (conflictReport && !conflictReport.ok) {
-          const blocking = conflictReport.conflicts.filter((c) => c.action === "reject");
-          if (blocking.length > 0) {
-            entry.narration = localDraft;
-            entry.dialogue = buildLocalDialogue(events, state);
-            if (entry.suggestedChoices) delete entry.suggestedChoices;
-            validated = null;
-            favorDelta = undefined;
-            aiApplied = false;
-            useToast().show(`AI 叙事与权威事实冲突，已改用本地叙事：${blocking[0].detail}`, "warning");
-          } else {
-            useToast().show(
-              `AI 叙事有 ${conflictReport.conflicts.length} 处需要修正：${conflictReport.conflicts[0].detail}`,
-              "warning",
-            );
-          }
-        }
-        if (result.unresolvedWorldConflict) {
-          entry.narration = localDraft;
-          entry.dialogue = buildLocalDialogue(events, state);
-          delete entry.suggestedChoices;
-          validated = null;
-          favorDelta = undefined;
-          aiApplied = false;
-          useToast().show("校验 Agent 重写后仍发现事实冲突，已回退本地叙事并丢弃 AI 提议", "warning");
-        }
-        if (result.qualityRetries > 0) {
-          const repHook = await runNarrativeHooks("on_repetition", {
-            ...hookPayload,
-            repetitionReport: { qualityRetries: result.qualityRetries },
-          });
-          if (repHook.failures) {
-            for (const f of repHook.failures) {
-              runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `on_repetition 钩子 ${f.hookId} 失败: ${f.reason}` });
-            }
-          }
-        }
-        // AI 建议的下一步选项：随条目持久化（最多 4 条），供 GameView「推荐行动」合并展示；
-        // 仅 UI 建议、不是已发生事实，不产生任何事件。经 suggestionToAction 规范化为可执行三元组。
-        if (aiApplied && result.response?.suggestedChoices?.length) {
-          entry.suggestedChoices = result.response.suggestedChoices.slice(0, 4).map((c) => {
-            const a = suggestionToAction(c, player.value?.id ?? "");
-            return { id: c.id, text: c.text, actionType: a.type, parameters: a.parameters, targetIds: a.targetIds };
-          });
-        }
-      } catch (e) {
-        // P0-3：无论失败原因（含解析失败/中止），叙事必须回到本地草稿——
-        // 修前流式增量已写进 entry.narration，解析失败时会把 `{"narration":…` 原样入库。
-        entry.narration = localDraft;
-        entry.dialogue = buildLocalDialogue(events, state);
-        // 失败必须让玩家看见：修前只写 console.warn，界面上与「AI 未配置」完全无法区分
-        // （表现为「NPC 只会沉默点头」）。分类文案来自白名单，不含供应商原文或密钥。
-        if ((e as Error).name !== "AbortError") {
-          console.warn("[worldloom] AI 叙事失败，使用本地叙事：", e);
-          const aiError = toAiError(e, resolveApiKey(aiConfig) || undefined);
-          useToast().show(`AI 生成失败，本回合改用本地叙事：${errorMessage(aiError.type)}`, "warning");
-          if (aiError.type !== "aborted") {
-            const attachedFindings = (e as Error & { worldValidationFindings?: Array<{ severity: string; detail: string; evidence: string }> }).worldValidationFindings ?? [];
-            runtimeFailures.push(
-              ...attachedFindings.filter((finding) => finding.severity === "hard").map((finding) => ({
-                scope: "game" as const,
-                channel: "world-validation",
-                summary: finding.detail,
-                evidence: finding.evidence,
-              })),
-              { scope: "game", channel: "generation", summary: `${aiError.type}：${aiError.message}` },
-            );
-          }
-        }
-      } finally {
-        generating.value = false;
-        abortController = null;
-        // 用量面板实时刷新：成功与失败都记账（失败调用同样写请求日志，见 AiService.logFailure）
-        await refreshUsage();
-      }
-    }
-    // 离线 / AI 失败 / AI 合法沉默：本地对白兜底只补「空」的情况，不覆盖模型明确给的空数组语义
-    if (!aiApplied && (!entry.dialogue || entry.dialogue.length === 0)) {
-      entry.dialogue = buildLocalDialogue(events, state);
-    }
-    // NPC 主动打招呼注入：本次事件含 PLAYER_MOVED 时，按最后一个 PLAYER_MOVED 的目的地生成招呼，
-    // 并进 entry.dialogue 最前面（AI 对白之前）。离线（无 AI）与 AI 覆盖之后都从这里走，
-    // 保证最终 entry.dialogue = [...招呼, ...AI/本地对白]。
-    // 幂等：随叙事条目持久化，恢复时由 narrativeHistoryRepository.byTimeline 还原，不会重复注入。
-    const lastMove = [...narrativeEvents].reverse().find((e) => e.type === "PLAYER_MOVED");
-    const arriveAt = lastMove ? String(lastMove.payload.toLocationId ?? "") : "";
-    if (arriveAt) {
-      const greetings = buildGreetings(state, arriveAt, 3);
-      // 本地对白兜底可能已经生成了同一批招呼：按「角色 + 文本」去重，避免重复注入
-      const existing = new Set((entry.dialogue ?? []).map((line) => `${line.characterId}#${line.text}`));
-      const fresh = greetings.filter((line) => !existing.has(`${line.characterId}#${line.text}`));
-      if (fresh.length > 0) entry.dialogue = [...fresh, ...(entry.dialogue ?? [])];
-    }
-    // Commit the exact prepared batch before publishing the final narrative entry.
-    if (landProposalsEnabled && validated && aiApplied) {
-      try {
-        const committed = await landProposals(turnId as TurnId, validated, runtimeFailures, { preparedId, expectedSeq });
-        const added = committed.filter(event => !entry.eventIds.includes(event.id));
-        entry.eventIds.push(...added.map(e => e.id));
-        entry.eventTypes = [...(entry.eventTypes ?? []), ...added.map(e => e.type)];
-        entry.seq = runtime!.getState().lastEventSeq;
-      } catch (e) {
-        entry.narration = localDraft;
-        entry.dialogue = buildLocalDialogue(events, runtime!.getState());
-        delete entry.suggestedChoices;
-        useToast().show("世界草稿未提交，已改用本地叙事", "warning");
-        runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
-      }
-    }
-    if (preparedId) runtime?.discardPreparedProposals(preparedId);
-    await narrativeHistoryRepository.put(entry);
-    entries.value = [...entries.value, entry];
-    generationPreview.value = null;
-    if (runtimeFailures.length > 0) await correctRuntimeFailures(turnId, runtimeFailures, generationBudget, generationSignal);
-    else if (aiGenerationSucceeded && timelineMeta?.contextCorrections?.length) {
-      try {
-        await clearTimelineContextCorrections(state.timelineId, "game");
-      } catch (error) {
-        console.warn("[worldloom] 已通过的游戏上下文纠错未能清除：", (error as Error).message);
-      }
-    }
-    if (landProposalsEnabled) {
-      void maybeCreateSummary(turnId).catch((error) => console.warn("[worldloom] 定期摘要未完成：", (error as Error).message));
-    }
-    return entry;
-  }
 
   async function submitAction(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<ActionResult> {
     if (!runtime || !player.value) return { ok: false, error: "游戏尚未就绪" };
@@ -973,27 +619,7 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
-  /**
-   * 重试叙事：只重写叙事文本，**不重新落地提议与好感度**（P2-5）。
-   * 同一回合的状态变化以首次落地为准——否则重试产生的不同提议会让文本与状态、确认卡片三者不一致。
-   */
-  async function retryNarration(): Promise<void> {
-    if (!entries.value.length || !lastAction.value || !runtime) return;
-    if (submitting.value) {
-      useToast().show("上一行动仍在结算中，请稍候", "warning");
-      return;
-    }
-    const last = entries.value[entries.value.length - 1];
-    entries.value = entries.value.slice(0, -1);
-    await narrativeHistoryRepository.delete(last.id);
-    await generateNarration(lastEvents, last.turnId, { landProposals: false });
-    applySnapshot();
-    useToast().show("已重写叙事文本；本回合的状态变化以首次落地为准（不会重复落地）", "info");
-  }
 
-  function stopGeneration(): void {
-    abortController?.abort(new DOMException("用户中止", "AbortError"));
-  }
 
   async function getEditableWorld(): Promise<WorldDefinition> {
     if (!worldId.value) throw new Error("游戏尚未就绪");

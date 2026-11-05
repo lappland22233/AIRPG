@@ -6,7 +6,7 @@ import { applyEvents, cloneGameState } from "./game-state";
 import { uuid } from "@/db/uuid";
 import { actionPointsPerTurn, checkCombatEnd, GUARD_DAMAGE_MULTIPLIER, resolveAttack, type CombatRollRecord } from "./combat-engine";
 import { buildUseItemEvents } from "./inventory-engine";
-import { buildCombatRecoveryEvents, canFight } from "./combat-events";
+import { buildCombatRecoveryEvents, buildStatusPeriodicEvents, canFight } from "./combat-events";
 import { characterActionCompletedEvent } from "./skill-events";
 import { buildSkillEvents } from "./skill-engine";
 import { planCombatAiAction } from "./combat-ai";
@@ -146,7 +146,14 @@ export function planCombatTurn(
         const participant = next.participants.find((p) => p.characterId === id)!;
         participant.actionPoints = ap;
         participant.guarding = false;
-        return true;
+        const periodicEvents = buildStatusPeriodicEvents(draft, id, next.mode);
+        if (periodicEvents.length > 0) {
+          record(periodicEvents);
+          finish();
+        }
+        if (canFight(draft.characters.get(id))) {
+          return true;
+        }
       }
     }
     return false;

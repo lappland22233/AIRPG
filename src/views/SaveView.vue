@@ -11,20 +11,15 @@ import {
   ShieldCheck,
   Wrench,
   Layers,
+  MapPin,
+  ScrollText,
 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { saveService } from "@/modules/save/save-service";
 import type { RepairPlan } from "@/modules/save/integrity-service";
-import { listTimelineRows, loadHead } from "@/modules/save/save-query";
+import { listTimelineRows, loadHead, type TimelineRow } from "@/modules/save/save-query";
 import type { GameStateHead, ImportValidation, SaveDiagnostics, Snapshot, TimelineMeta } from "@/types";
-
-interface TimelineRow {
-  meta: TimelineMeta;
-  turnCount: number;
-  eventCount: number;
-  isMain: boolean;
-}
 
 const store = useWorldStore();
 const router = useRouter();
@@ -333,6 +328,11 @@ async function confirmImport(): Promise<void> {
               <span>事件 {{ row.eventCount }}</span>
               <span v-if="row.meta.parentTimelineId">分支自 seq {{ row.meta.branchFromSeq }}</span>
             </div>
+            <div v-if="row.summary" class="tl-summary">
+              <span v-if="row.summary.locationName" class="summary-pill"><MapPin :size="12" /> {{ row.summary.locationName }}</span>
+              <span v-if="row.summary.playerLevel" class="summary-pill">Lv{{ row.summary.playerLevel }}<template v-if="row.summary.playerMaxHp"> · {{ Math.round((row.summary.playerHp ?? 0) / row.summary.playerMaxHp * 100) }}% 生命</template></span>
+              <span v-if="row.summary.activeQuestsCount" class="summary-pill"><ScrollText :size="12" /> {{ row.summary.activeQuestsCount }} 个进行中任务</span>
+            </div>
           </button>
         </div>
       </section>
@@ -573,6 +573,25 @@ async function confirmImport(): Promise<void> {
 .timeline-card.selected {
   border-color: var(--accent);
   box-shadow: var(--glow-accent);
+}
+
+.tl-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+}
+
+.summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: var(--text-xs);
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
 }
 
 .tl-head {

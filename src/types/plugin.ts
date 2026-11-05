@@ -5,7 +5,9 @@
 
 import type { Disposable, EntityId, Importance, JsonSchema, RandomSource, WorldId } from "./common";
 import type { AiConfig, AiProviderAdapter } from "./ai";
-import type { CharacterState, QuestState, MemoryRecordInput } from "./engine-contract";
+import type { CharacterState } from "./character";
+import type { QuestState } from "./quests";
+import type { MemoryRecordInput } from "./memory-input";
 import type { GameEvent, ProposedEvent } from "./events";
 import type { WorldTemplate } from "./common";
 

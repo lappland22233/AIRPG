@@ -22,7 +22,7 @@ export function recalc(state: GameState, character: CharacterState): void {
     state.world.ruleset,
     state.itemInstances,
     itemDefs,
+    state.world.skills,
   );
   state.characters.set(updated.id, updated);
 }
-

@@ -1,9 +1,9 @@
 /**
- * 属性计算器：基础 + 装备加成 + 临时效果 → 最终属性（分离存储，不重复叠加）。
+ * 属性计算器：基础 + 装备加成 + 临时效果 + 被动特技 → 最终属性（分离存储，不重复叠加）。
  * 衍生属性（HP/MP/体力/攻击/防御上限）由规则公式求值。
  */
 
-import type { AttributeDefinition, ItemDefinition, WorldRuleset } from "@/types/world";
+import type { AttributeDefinition, ItemDefinition, SkillDefinition, WorldRuleset } from "@/types/world";
 import type { CharacterState, InventorySlot } from "@/types/character";
 import type { ItemInstance } from "@/types/character";
 import { formulaEvaluator, type FormulaScope } from "./formula/formula-evaluator";
@@ -13,19 +13,21 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
-/** 最终属性 = clamp(基础 + 装备 + 临时, min, max) */
+/** 最终属性 = clamp(基础 + 装备 + 临时 + 被动, min, max) */
 export function computeFinalAttributes(
   base: Record<string, number>,
   equipmentBonuses: Record<string, number>,
   temporaryBonuses: Record<string, number>,
   definitions: AttributeDefinition[],
+  passiveBonuses?: Record<string, number>,
 ): Record<string, number> {
   const final: Record<string, number> = {};
   for (const def of definitions) {
     const b = base[def.id] ?? def.defaultValue;
     const e = equipmentBonuses[def.id] ?? 0;
     const t = temporaryBonuses[def.id] ?? 0;
-    final[def.id] = clamp(b + e + t, def.min, def.max);
+    const p = passiveBonuses?.[def.id] ?? 0;
+    final[def.id] = clamp(b + e + t + p, def.min, def.max);
   }
   return final;
 }
@@ -48,6 +50,33 @@ export function computeEquipmentBonuses(
     for (const effect of def.useEffects) {
       if (effect.kind === "attributeBonus") {
         bonuses[effect.attribute] = (bonuses[effect.attribute] ?? 0) + effect.amount;
+      }
+    }
+  }
+  return bonuses;
+}
+
+/** 被动特技加成汇总（遍历角色已习得的 passive 技能中的永久属性加成） */
+export function computePassiveBonuses(
+  skills: Array<{ skillId: string; level: number }> | undefined,
+  skillDefs: Map<string, SkillDefinition> | SkillDefinition[] | undefined,
+  attributeIds: string[],
+): Record<string, number> {
+  const bonuses: Record<string, number> = {};
+  for (const id of attributeIds) bonuses[id] = 0;
+  if (!skills || !skillDefs) return bonuses;
+
+  const defMap = Array.isArray(skillDefs)
+    ? new Map(skillDefs.map((s) => [s.id, s]))
+    : skillDefs;
+
+  for (const learned of skills) {
+    const def = defMap.get(learned.skillId);
+    if (!def || def.type !== "passive" || !def.effects) continue;
+    for (const effect of def.effects) {
+      if (effect.kind === "attributeBonus" && !effect.temporary) {
+        const lvl = Math.max(1, learned.level || 1);
+        bonuses[effect.attribute] = (bonuses[effect.attribute] ?? 0) + (effect.amount * lvl);
       }
     }
   }
@@ -85,21 +114,24 @@ export function computeDerivedStats(
   };
 }
 
-/** 全量重算角色的最终属性与衍生上限（装备变更/升级/状态效果后调用） */
+/** 全量重算角色的最终属性与衍生上限（装备变更/升级/技能学习/状态效果后调用） */
 export function recalculateCharacter(
   character: CharacterState,
   definitions: AttributeDefinition[],
   ruleset: WorldRuleset,
   itemInstances: Map<string, ItemInstance>,
   itemDefs: Map<string, ItemDefinition>,
+  skillDefs?: Map<string, SkillDefinition> | SkillDefinition[],
 ): CharacterState {
   const attributeIds = definitions.map((d) => d.id);
   const equipmentBonuses = computeEquipmentBonuses(character.equipment, itemInstances, itemDefs, attributeIds);
+  const passiveBonuses = computePassiveBonuses(character.skills, skillDefs, attributeIds);
   const finalAttributes = computeFinalAttributes(
     character.baseAttributes,
     equipmentBonuses,
     character.temporaryBonuses,
     definitions,
+    passiveBonuses,
   );
   const equipmentAttack = sumEffect(itemInstances, itemDefs, character.equipment, "attack");
   const equipmentDefense = sumEffect(itemInstances, itemDefs, character.equipment, "defense");

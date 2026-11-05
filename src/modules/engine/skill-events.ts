@@ -28,6 +28,7 @@ export const SKILL_STATUS_EVENT_TYPES: EventTypeDefinition[] = [
     payloadSchema: object({ characterId: str, effectId: str, remainingTurns: count,
       attributeBonuses: { type: "array", items: object({ attribute: str, amount: { type: "number" } }, ["attribute", "amount"]) },
       skipNextActionTick: { type: "boolean" },
+      magnitude: { type: "number" },
     }, ["characterId", "effectId"]),
   },
   {
@@ -55,8 +56,17 @@ function refreshAttributes(state: GameState, character: CharacterState, previous
   for (const attribute of new Set([...Object.keys(before), ...Object.keys(after)])) {
     character.temporaryBonuses[attribute] = (character.temporaryBonuses[attribute] ?? 0) - (before[attribute] ?? 0) + (after[attribute] ?? 0);
   }
-  Object.assign(character, recalculateCharacter(character, state.world.attributeDefinitions, state.world.ruleset,
-    state.itemInstances, new Map(state.world.items.map((item) => [item.id, item]))));
+  Object.assign(
+    character,
+    recalculateCharacter(
+      character,
+      state.world.attributeDefinitions,
+      state.world.ruleset,
+      state.itemInstances,
+      new Map(state.world.items.map((item) => [item.id, item])),
+      state.world.skills,
+    ),
+  );
 }
 
 /** 由核心归约器在其 switch 之前调用；不产生新事件或外部副作用。 */
@@ -70,6 +80,7 @@ export function applySkillEvent(state: GameState, event: GameEvent): boolean {
     const level = Number(p.level);
     if (!skill || !Number.isInteger(level) || level < 1 || level > skill.maxLevel) throw new Error("学习技能定义或等级非法");
     if (!character.skills.some((entry) => entry.skillId === skill.id)) character.skills.push({ skillId: skill.id, level });
+    refreshAttributes(state, character, character.statusEffects);
   } else if (event.type === "SKILL_TRAINED") {
     const definition = state.world.skills.find((entry) => entry.id === p.skillId);
     const learned = character.skills.find((entry) => entry.skillId === p.skillId);
@@ -77,6 +88,7 @@ export function applySkillEvent(state: GameState, event: GameEvent): boolean {
     if (!definition || !Number.isInteger(level) || level !== (learned?.level ?? 0) + 1 || level > definition.maxLevel) throw new Error("技能训练条件或等级非法");
     if (learned) learned.level = level;
     else character.skills.push({ skillId: definition.id, level });
+    refreshAttributes(state, character, character.statusEffects);
   } else if (event.type === "SKILL_USED") {
     const learned = character.skills.find((entry) => entry.skillId === p.skillId);
     const until = Number(p.cooldownUntilAction);
@@ -93,6 +105,7 @@ export function applySkillEvent(state: GameState, event: GameEvent): boolean {
       const effectId = String(p.effectId);
       const next: StatusEffectInstance = { effectId, sourceEventId: event.id };
       if (p.remainingTurns !== undefined) next.remainingTurns = Number(p.remainingTurns);
+      if (p.magnitude !== undefined) next.magnitude = Number(p.magnitude);
       if (Array.isArray(p.attributeBonuses)) next.attributeBonuses = p.attributeBonuses.map((bonus) => ({ ...(bonus as { attribute: string; amount: number }) }));
       if (p.skipNextActionTick === true) next.skipNextActionTick = true;
       character.statusEffects = [...previous.filter((effect) => effect.effectId !== effectId), next];

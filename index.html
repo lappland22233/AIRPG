@@ -7,15 +7,19 @@
     <meta name="color-scheme" content="dark light" />
     <!--
       安全加固（P3）：CSP + 不发送 Referrer。
+      - Electron 下由主进程 onHeadersReceived 注入更严格的 CSP（覆盖此 meta）；
+        此 meta 作为浏览器模式的基线。
       - 不需要 unsafe-eval / unsafe-inline(script)：SFC 全部预编译，全库无 v-html / eval / new Function；
         style 的 'unsafe-inline' 仅为 Vue 的 <style scoped> 运行时注入与主题变量切换保留。
-      - connect-src / script-src 放开 https:：AI 供应商端点由用户配置；外链插件在沙箱 iframe 中
-        动态 import 其 https 入口（沙箱本身不透明源隔离宿主存储，见 docs/plugins.md §2.1）。
-      - frame-src 放行 'self' + https:：插件沙箱 iframe（srcdoc）所需。
+      - connect-src：Electron 下 AI 请求走主进程代理，不需要 http:/https:；
+        浏览器模式保留 https: 供 AI 端点直连（http: 本地端点如 Ollama 在浏览器模式受 CSP 限制，
+        需用户自行调整或使用 Electron 模式）。
+      - frame-src 放行 'self' + https: + blob:：插件沙箱 iframe（srcdoc）所需。
+      - frame-ancestors 'self'：防止被第三方页面嵌入。
     -->
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' https:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https: http:; frame-src 'self' https:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'"
+      content="default-src 'self'; script-src 'self' https:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https:; frame-src 'self' https: blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'self'"
     />
     <meta name="referrer" content="no-referrer" />
     <title>Worldloom Engine</title>

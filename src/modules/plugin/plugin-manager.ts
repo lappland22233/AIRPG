@@ -68,6 +68,8 @@ export class PluginManager {
   private readonly saveRedactors = new Map<string, PluginSaveRedactor>();
   /** persisted status='enabled' is an intent; registrations are process-local. */
   private readonly activePlugins = new Set<string>();
+  /** per-plugin enable 互斥锁，防止并发 setup */
+  private readonly enableLocks = new Map<string, Promise<void>>();
   private loaded = false;
 
   /** 从仓库加载已安装插件（应用启动时调用） */
@@ -222,8 +224,21 @@ export class PluginManager {
     return instance;
   }
 
-  /** 启用：执行 setup()，注册扩展点 */
+  /** 启用：执行 setup()，注册扩展点。并发调用经 Promise 锁序列化。 */
   async enable(id: string, options: { silent?: boolean } = {}): Promise<void> {
+    // per-plugin 互斥锁：防止并发 setup 造成重复注册
+    const existing = this.enableLocks.get(id);
+    if (existing) await existing.catch(() => {});
+    const lock = this.doEnable(id, options);
+    this.enableLocks.set(id, lock);
+    try {
+      await lock;
+    } finally {
+      if (this.enableLocks.get(id) === lock) this.enableLocks.delete(id);
+    }
+  }
+
+  private async doEnable(id: string, options: { silent?: boolean }): Promise<void> {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
@@ -384,11 +399,14 @@ export class PluginManager {
     return this.saveRedactors.get(id) ?? this.loadedModules.get(id)?.redactSaveData;
   }
 
-  /** 授权/撤销敏感权限；启用状态下重新 setup 以生效 */
-  async setPermission(id: string, permission: PluginPermission, granted: boolean): Promise<void> {
+  /** 授权/撤销敏感权限；启用状态下重新 setup 以生效。敏感权限授权需显式确认。 */
+  async setPermission(id: string, permission: PluginPermission, granted: boolean, options?: { confirmed?: boolean }): Promise<void> {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
+    if (granted && SENSITIVE_PERMISSIONS.has(permission) && !options?.confirmed) {
+      throw new Error(`授权敏感权限 ${permission} 需要用户显式确认（传入 confirmed: true）`);
+    }
     const set = new Set(instance.grantedPermissions);
     if (granted) set.add(permission);
     else set.delete(permission);
@@ -434,8 +452,9 @@ export class PluginManager {
     this.failures.set(id, count);
     const instance = this.instances.get(id);
     if (instance) {
-      instance.errorInfo = { message: (error as Error).message ?? String(error), at: Date.now(), failures: count };
-      this.logFor(id).error(`${context}: ${instance.errorInfo.message}（失败 ${count}/${FAILURE_THRESHOLD}）`);
+      const message = error instanceof Error ? error.message : String(error);
+      instance.errorInfo = { message, at: Date.now(), failures: count };
+      this.logFor(id).error(`${context}: ${message}（失败 ${count}/${FAILURE_THRESHOLD}）`);
       if (count >= FAILURE_THRESHOLD) {
         void this.isolate(id);
       }

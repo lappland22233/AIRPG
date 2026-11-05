@@ -265,7 +265,10 @@ export async function validateCurrentTurnWithAgent(input: {
     return { findings };
   } catch (error) {
     const aiError = toAiError(error, resolveApiKey(config) || undefined);
+    // 用户取消与预算耗尽属于「必须让上层知道」的硬停止，向上传播。
     if (aiError.type === "aborted" || aiError.type === "agent_budget") throw error;
+    // C10：其余错误（网络/超时/HTTP/Schema 等）降级为「跳过本轮世界校验」，记 warning，不整轮失败。
+    console.warn(`[worldloom] 世界校验跳过（降级为空结论）：${aiError.message}`);
     return { findings: [], error: aiError.message };
   }
 }

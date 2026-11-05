@@ -3,16 +3,11 @@
  */
 
 import type { CharacterState, WorldId } from "@/types";
-import { BaseRepository } from "./base-repository";
+import { TimelineScopedRepository } from "./timeline-scoped-repository";
 
-export class CharactersRepository extends BaseRepository<CharacterState> {
+export class CharactersRepository extends TimelineScopedRepository<CharacterState> {
   constructor() {
     super("characters");
-  }
-
-  async byTimeline(worldId: WorldId, timelineId: string): Promise<CharacterState[]> {
-    const all = await this.byIndex("worldId", worldId);
-    return all.filter((c) => c.timelineId === timelineId);
   }
 
   async player(worldId: WorldId, timelineId: string): Promise<CharacterState | undefined> {

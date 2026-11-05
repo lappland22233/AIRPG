@@ -12,22 +12,22 @@
 
 import { normalizeText } from "./repetition-detector";
 
-/** 高频套话（按长度降序替换，避免短词先吃掉长词） */
+/** 高频套话（按长度降序替换，避免短词先吃掉长词）—— 只删套话短语，不整句删除 */
 const CLICHES: Array<[RegExp, string]> = [
-  [/(仿佛|似乎|好像)在诉说着?[^，。！？]*[，。]/g, "。"],
+  [/(仿佛|似乎|好像)在诉说着?[^，。！？]{0,8}/g, ""],
   // 只删套话外壳，保留具体气味/物件（「铁锈味」不该被一起删掉）
   [/空气中(?:仿佛|似乎)?弥漫着/g, ""],
   [/(不禁|不由得)(?:微微一|微微)?(?:一)?(颤|愣|怔|笑|叹|皱)/g, "$2"],
   [/微微(?:一笑|一愣|一颤|点头|皱眉)/g, "点头"],
   [/一丝(?:不易察觉的)?(?:笑意|苦笑|不安|犹豫|寒意)/g, ""],
   [/嘴角(?:微微)?(?:勾起|上扬)(?:一抹|一丝)?(?:弧度|笑意)?/g, "笑了一下"],
-  [/眼中(?:闪过|划过)(?:一抹|一丝)?[^，。]*[，。]/g, ""],
-  [/心中(?:五味杂陈|百感交集|涌起[^，。]*)/g, ""],
+  [/眼中(?:闪过|划过)(?:一抹|一丝)?[^，。]{0,6}/g, ""],
+  [/心中(?:五味杂陈|百感交集|涌起[^，。]{0,6})/g, ""],
   [/深吸(?:了)?一口气/g, "喘了口气"],
   [/这一切(?:都|似乎|仿佛)?/g, ""],
   [/某种(?:难以言喻|说不清|莫名)的/g, ""],
   [/在这个(?:世界|时代|地方)(?:里)?/g, ""],
-  [/命运的(?:齿轮|轮盘)[^，。]*[，。]/g, ""],
+  [/命运的(?:齿轮|轮盘)[^，。]{0,6}/g, ""],
   [/[，。]{2,}/g, "。"],
 ];
 
@@ -54,14 +54,19 @@ const QUOTE_PATTERN = /[“「"][^”」"]{2,200}[”」"]/;
 /** 至少这么长才算「有实感」的叙述（不含提议事件时） */
 const MIN_SUBSTANTIVE_LENGTH = 90;
 
-/** 剥离「主语 + 说话动词 + 引号台词」整段：旁白不承担台词 */
-function stripQuotedSpeech(text: string): string {
+/** 剥离「主语 + 说话动词 + 引号台词」整段：旁白不承担台词。
+ *  清洗后为空但原文非空时保留原文（降为 soft 问题，不整段丢弃）。 */
+function stripQuotedSpeech(text: string): { cleaned: string; keptOriginal: boolean } {
   const pattern = new RegExp(
     `[^。！？\\n]{0,14}${SPEECH_VERB}(?:道|着|说|：|:)?\\s*[“「"]([^”」"]{1,300})[”」"]`,
     "g",
   );
-  // 台词内容整段删除：保留残余的主语也不能构成有效叙述，交给后续标点清理
-  return text.replace(pattern, "");
+  const cleaned = text.replace(pattern, "");
+  // 清洗后为空但原文非空：保留原文，由调用侧降为 soft 问题
+  if (!cleaned.trim() && text.trim()) {
+    return { cleaned: text, keptOriginal: true };
+  }
+  return { cleaned, keptOriginal: false };
 }
 
 /** 去掉整句只有括号动作的行（如「（他沉默了。）」） */
@@ -117,7 +122,8 @@ export function cleanNarration(text: string): string {
 
   // 4. 台词与舞台说明
   out = stripStageDirectionLines(out);
-  out = stripQuotedSpeech(out);
+  const speechResult = stripQuotedSpeech(out);
+  out = speechResult.cleaned;
   out = stripInlineStageDirections(out);
 
   // 5. 套话
@@ -149,22 +155,32 @@ export interface VaguenessVerdict {
 /**
  * 空转判定：没有对话、没有提议事件、也没有可操作信息的短段落。
  * 判为空转时调用方应回退本地叙述（本地叙述至少会交代动作与结果）。
+ * 收紧具体信息判定：要求与场景实体交集（可选 sceneEntityNames）。
  */
 export function detectVagueness(input: {
   narration: string;
   dialogueCount: number;
   proposedEventCount: number;
+  /** 场景实体名（地点/NPC/物品）；提供时要求叙述与其有交集才算具体 */
+  sceneEntityNames?: string[];
 }): VaguenessVerdict {
   const text = input.narration.trim();
   if (input.dialogueCount > 0 || input.proposedEventCount > 0) return { vague: false };
   if (text.length >= MIN_SUBSTANTIVE_LENGTH) return { vague: false };
-  // 具体动作/物件：覆盖常见叙事动词，避免把「老盐把鱼搬上码头」这类短句误判成空转
+  // 具体动作/物件：覆盖常见叙事动词
   const hasConcrete =
-    /[「」“”"]|\d|拿|走|推|拉|递|放|坐|站|跑|看|说|问|答|打|抓|躲|吃|喝|搬|抬|扛|握|开|关|敲|拽|系|解|切|砍|挖|爬|跳|靠|倚|转|伸|收|接|扔|踢|踩|蹲|跪|躺|醒|睡|摇|挥|擦|洗|煮|烤|倒|盛|装|卸|背|抱|扶|牵|追|逃|拦|挡|攻|守|射|掷|亮|灭|响|晃|漏|滴|流|燃|冒|裂|碎|塌|递|换|买|卖|付|数|翻|合|锁|拴|盖|掀|挑|举|按|摸|碰|拍|攥|捏|撕|缝|磨|钉|锯|点|冲|笑|哭|喊|叫|骂|叹|哼|咳/.test(
+    /[「」“”"]|\d|拿|走|推|拉|递|放|坐|站|跑|看|说|问|答|打|抓|躲|吃|喝|搬|抬|抗|握|开|关|敲|拽|系|解|切|砍|挖|爬|跳|靠|倚|转|伸|收|接|扔|踢|踩|蹲|跪|躺|醒|睡|摇|挥|擦|洗|煮|烤|倒|盛|装|卸|背|抱|扶|牵|追|逃|拦|挡|攻|守|射|掷|亮|灭|响|晃|漏|滴|流|燃|冒|裂|碎|塌|递|换|买|卖|付|数|翻|合|锁|拴|盖|掀|挑|举|按|摸|碰|拍|攒|捏|撕|缝|磨|钉|锯|点|冲|笑|哭|喊|叫|骂|叹|哼|咳/.test(
       text,
     );
-  if (hasConcrete) return { vague: false };
-  return { vague: true, reason: `叙述过短且没有可执行信息（${text.length} 字）` };
+  if (!hasConcrete) return { vague: true, reason: `叙述过短且没有可执行信息（${text.length} 字）` };
+  // 收紧：提供了场景实体名时，要求叙述与其实有交集
+  if (input.sceneEntityNames && input.sceneEntityNames.length > 0) {
+    const hasEntityRef = input.sceneEntityNames.some((name) => name.length >= 2 && text.includes(name));
+    if (!hasEntityRef && text.length < MIN_SUBSTANTIVE_LENGTH) {
+      return { vague: true, reason: `叙述未提及任何场景实体（${text.length} 字）` };
+    }
+  }
+  return { vague: false };
 }
 
 /** 取句首两字（归一化后），用于检测连续同一种开头 */
@@ -192,6 +208,10 @@ export function verifyNarration(input: {
   targetLength: number;
   /** 最近几轮的旁白文本（按时间顺序） */
   history?: string[];
+  /** 对白条数（可选，默认 0；调用侧接线归 #23） */
+  dialogueCount?: number;
+  /** 场景实体名（用于收紧空转判定） */
+  sceneEntityNames?: string[];
 }): NarrationVerification {
   const issues: NarrationIssue[] = [];
   const text = input.narration.trim();
@@ -201,8 +221,9 @@ export function verifyNarration(input: {
   }
   const vague = detectVagueness({
     narration: text,
-    dialogueCount: 0,
+    dialogueCount: input.dialogueCount ?? 0,
     proposedEventCount: input.proposedEventCount,
+    sceneEntityNames: input.sceneEntityNames,
   });
   if (vague.vague) {
     issues.push({ code: "vague", detail: vague.reason ?? "叙述空转", severity: "hard" });
@@ -232,6 +253,7 @@ export function verifyNarration(input: {
   if (QUOTE_PATTERN.test(text)) {
     issues.push({ code: "quoted_speech", detail: "旁白里仍有引号台词", severity: "soft" });
   }
+  // 套话检测：使用新建 RegExp（无 g 标志）避免 lastIndex 状态污染
   const clicheHits = [...CLICHES, ...EXTRA_CLICHES].filter(([pattern]) => new RegExp(pattern.source).test(text)).length;
   if (clicheHits >= 2) {
     issues.push({ code: "cliche", detail: `检测到 ${clicheHits} 处套话句式`, severity: "soft" });

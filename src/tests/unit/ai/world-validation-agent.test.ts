@@ -207,7 +207,7 @@ describe("独立世界事实校验 Agent", () => {
   it.each([0, -1, 1, 0.5])("validates the proposal index independently of a matching evidence value (%s)", async proposalIndex => {
     const { state, playerId } = fixture();
     stubFinding({ severity: "hard", target: "proposal", kind: "proposal", detail: "需要修复提议", proposalIndex, evidencePath: "/current/player/alive", evidenceValue: true });
-    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [{ type: "NPC_MOVED", payload: {}, reason: "测试", importance: 0.2 }] }, proposalOrigins: ["interaction"], config });
+    const result = await validateCurrentTurnWithAgent({ state, action: actionFor(playerId), response: { narration: "", proposedEvents: [{ type: "NPC_MOVED", payload: {}, reason: "测试", importance: "C" }] }, proposalOrigins: ["interaction"], config });
     expect(result.findings[0].proposalIndex).toBe(proposalIndex === 0 ? 0 : undefined);
   });
   it("缺失或不匹配的权威证据会把硬冲突降为未证实", async () => {

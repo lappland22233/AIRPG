@@ -38,7 +38,8 @@ import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
 import { resolveApiKey } from "./secure-config";
-import { extractJsonPayload } from "./output-schema";
+import { parseJsonPayload } from "./output-schema";
+import { applyPromptVariants } from "./prompts/shared";
 import { toAiError } from "./error-classifier";
 import { enforceRequestLogStorageLimit, writeRequestLog } from "./request-log";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
@@ -109,6 +110,30 @@ const MAX_SKILL_NAME_LENGTH = 30;
 const MAX_SKILL_DESCRIPTION_LENGTH = 200;
 const MAX_ENDING_NAME_LENGTH = 40;
 const MAX_ENDING_DESCRIPTION_LENGTH = 300;
+
+/**
+ * 物品/技能/任务/结局的枚举与数值范围（B5）：提示词与本地校验共用同一来源，
+ * 避免「提示词告诉模型 A 范围、校验却按 B 范围裁剪」的静默不一致。
+ */
+const ITEM_CATEGORIES = ["weapon", "armor", "accessory", "consumable", "material", "quest", "misc"] as const;
+const ITEM_RARITIES = ["common", "uncommon", "rare", "epic", "legendary", "unique"] as const;
+const ITEM_EQUIP_SLOTS = ["main_hand", "off_hand", "head", "body", "legs", "feet", "accessory"] as const;
+const EQUIPMENT_BONUS_MIN = 1;
+const EQUIPMENT_BONUS_MAX = 50;
+const ITEM_BUY_PRICE_MIN = 1;
+const ITEM_BUY_PRICE_MAX = 1000;
+const SKILL_TARGETS = ["self", "ally", "enemy", "any"] as const;
+const SKILL_COST_MIN = 0;
+const SKILL_COST_MAX = 100;
+const SKILL_COOLDOWN_MIN = 0;
+const SKILL_COOLDOWN_MAX = 10;
+const OBJECTIVE_TYPES = ["reach", "talk", "collect", "kill"] as const;
+const MAX_STAGES_PER_QUEST = 6;
+const OBJECTIVE_REQUIRED_MIN = 1;
+const OBJECTIVE_REQUIRED_MAX = 99;
+const MAX_WEEKLY_OBJECTIVE_REQUIRED = 10;
+const MIN_ENDINGS = 2;
+const MAX_ENDINGS = 4;
 
 export interface GeneratedItems {
   items: ItemDefinition[];
@@ -251,7 +276,7 @@ export function buildNpcPrompt(world: WorldDefinition, count: number): { system:
       "3. locationId 必须是【已有地点】里的 id；level 为 1-10 的整数；",
       "4. factionId 只能取【阵营】里的 id，没有合适阵营就省略该字段；",
       "5. 至少 1 个 NPC 是「线索 / 委托提供者」（能给出目标或任务方向），确保剧情可以推进；",
-      "6. personality：每个 NPC 一句个性提示词（≤60 字，写给模型看：说话风格、价值观、忌讳、习惯），用于长篇叙事中保持人格一致；",
+      `6. personality：每个 NPC 一句个性提示词（≤${MAX_PERSONALITY_LENGTH} 字，写给模型看：说话风格、价值观、忌讳、习惯），用于长篇叙事中保持人格一致；`,
       "7. initialRelationship：对玩家的初始关系，给出 trust/hostility/respect/favorability（-100..100，陌生人全 0；同行者一般为 trust 10-40、favorability 5-30）；",
       "8. 其中 **1-2 个设为开局队友**（isCompanion: true），并说明他们为什么愿意跟着玩家（同行理由写进 description）；",
       "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
@@ -547,7 +572,7 @@ async function callGenerationModel(
     // 先解析再记成功日志：否则「返回不可解析内容」会同时留下成功与失败两条日志（同一次调用记两笔）
     let payload: unknown;
     try {
-      payload = JSON.parse(extractJsonPayload(response.content));
+      payload = parseJsonPayload(response.content);
       localParse = "JSON 解析通过；随后由本地规则器校验字段、范围与引用。";
     } catch (error) {
       localParse = `JSON 解析失败：${(error as Error).message}`;
@@ -613,23 +638,25 @@ export async function generateLocations(options: {
  */
 export function buildCompanionPrompt(world: WorldDefinition, count: number): { system: string; user: string } {
   const base = buildNpcPrompt(world, count);
-  return {
-    system: base.system,
-    user: base.user
-      .replace("【任务】请生成", "【任务】请生成可作为**开局队友**的角色（all isCompanion: true）：共")
-      .replace(
-        "8. 其中 **1-2 个设为开局队友**（isCompanion: true），并说明他们为什么愿意跟着玩家（同行理由写进 description）；",
-        "8. 每个角色都必须设为开局队友（isCompanion: true），并在 description 里说明愿意同行的理由；",
-      )
-      .replace(
-        "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
-        [
-          "9. 每个角色都必须写清「为什么愿意跟着玩家」（救命之恩、共同目标、交易、被驯养、契约、无处可去等），并体现在 description 里；",
-          "10. 队友之间要有差异与摩擦点（性格冲突、立场不同），不要做成一队同质工具人；",
-          "11. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
-        ].join("\n"),
-      ),
-  };
+  // B4/B5：结构化替换取代脆弱的 String.replace 链——任一目标缺失即 throw，避免队友提示静默退化成普通 NPC 提示。
+  const user = applyPromptVariants(base.user, [
+    { target: "【任务】请生成", replacement: "【任务】请生成可作为**开局队友**的角色（all isCompanion: true）：共", label: "world-gen/companion·任务开头" },
+    {
+      target: "8. 其中 **1-2 个设为开局队友**（isCompanion: true），并说明他们为什么愿意跟着玩家（同行理由写进 description）；",
+      replacement: "8. 每个角色都必须设为开局队友（isCompanion: true），并在 description 里说明愿意同行的理由；",
+      label: "world-gen/companion·队友要求",
+    },
+    {
+      target: "9. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
+      replacement: [
+        "9. 每个角色都必须写清「为什么愿意跟着玩家」（救命之恩、共同目标、交易、被驯养、契约、无处可去等），并体现在 description 里；",
+        "10. 队友之间要有差异与摩擦点（性格冲突、立场不同），不要做成一队同质工具人；",
+        "11. 严格贴合世界设定：人物要体现该时代的社会结构与生存处境，不要出现设定里不存在的科技或魔法。",
+      ].join("\n"),
+      label: "world-gen/companion·贴合设定",
+    },
+  ]);
+  return { system: base.system, user };
 }
 
 /** 生成 NPC 名册（必须落在已有地点上） */
@@ -907,10 +934,10 @@ export function buildQuestPrompt(world: WorldDefinition, count: number): { syste
       `【任务】请设计 ${count} 条任务（其中 1 条 main 主线，其余 side 支线），要求：`,
       "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 quest- 前缀）；",
       `2. title 不超过 ${MAX_QUEST_TITLE_LENGTH} 字；description 不超过 ${MAX_QUEST_DESCRIPTION_LENGTH} 字，写清委托来源与目标；`,
-      "3. stages：1-3 个阶段，每阶段给 title、description 与该阶段的 objectives；",
-      "4. 每个 objective 给 objectiveId（英文短横线风格）、description（不超过 60 字）、type（reach/talk/collect/kill）、targetId（reach 填地点 id、talk/kill 填 NPC id、collect 填物品 id）、required（整数，通常 1-3）；",
+      `3. stages：1-${MAX_STAGES_PER_QUEST} 个阶段，每阶段给 title、description 与该阶段的 objectives；`,
+      `4. 每个 objective 给 objectiveId（英文短横线风格）、description（不超过 ${MAX_OBJECTIVE_DESCRIPTION_LENGTH} 字）、type（${OBJECTIVE_TYPES.join("/")}）、targetId（reach 填地点 id、talk/kill 填 NPC id、collect 填物品 id；**kill 必须给出要击杀的 NPC id**）、required（整数 ${OBJECTIVE_REQUIRED_MIN}-${OBJECTIVE_REQUIRED_MAX}，通常 1-3）；`,
       "5. 主线任务的目标要覆盖至少 2 个不同地点，能引导玩家走遍世界；支线聚焦某个地点或某个 NPC；",
-      "6. rewards：experience（50-500）、gold（0-300）；",
+      `6. rewards：experience（0-${MAX_QUEST_EXPERIENCE}）、gold（0-${MAX_QUEST_GOLD}）；`,
       "7. 严格贴合世界设定，目标必须引用上面列出的真实 id，不要编造地点或 NPC。",
       "",
       "【输出格式】只输出：",
@@ -968,14 +995,14 @@ export function normalizeGeneratedQuests(raw: unknown, world: WorldDefinition, l
     const stages: QuestStageDefinition[] = [];
     const flatObjectives: ObjectiveDefinition[] = [];
     const seenObjectiveIds = new Set<string>();
-    for (const stageEntry of asArray(item.stages).slice(0, MAX_OBJECTIVES_PER_QUEST)) {
+    for (const stageEntry of asArray(item.stages).slice(0, MAX_STAGES_PER_QUEST)) {
       const stage = asRecord(stageEntry);
       const stageObjectives: ObjectiveDefinition[] = [];
       for (const objectiveEntry of asArray(stage.objectives).slice(0, MAX_OBJECTIVES_PER_QUEST)) {
         const objectiveRaw = asRecord(objectiveEntry);
         const objectiveId = text(objectiveRaw.objectiveId) || `obj-${flatObjectives.length + 1}`;
         const objectiveType = text(objectiveRaw.type);
-        if (!["kill", "collect", "talk", "reach"].includes(objectiveType)) {
+        if (!(OBJECTIVE_TYPES as readonly string[]).includes(objectiveType)) {
           result.dropped.push(`任务「${title}」目标类型非法：${objectiveType || "(空)"}`);
           continue;
         }
@@ -991,7 +1018,8 @@ export function normalizeGeneratedQuests(raw: unknown, world: WorldDefinition, l
             result.dropped.push(`任务「${title}」的目标不存在（${objectiveType}）：${targetId}`);
             continue;
           }
-        } else if (objectiveType !== "kill") {
+        } else {
+          // B5：kill 目标同样必填 targetId（指向具体 NPC/怪物），否则无法判定完成
           result.dropped.push(`任务「${title}」的 ${objectiveType} 目标缺少 targetId`);
           continue;
         }
@@ -1000,7 +1028,7 @@ export function normalizeGeneratedQuests(raw: unknown, world: WorldDefinition, l
           objectiveId,
           description: text(objectiveRaw.description).slice(0, MAX_OBJECTIVE_DESCRIPTION_LENGTH) || `${objectiveType} 目标`,
           type: objectiveType as ObjectiveDefinition["type"],
-          required: Number.isFinite(requiredRaw) ? Math.min(99, Math.max(1, Math.floor(requiredRaw))) : 1,
+          required: Number.isFinite(requiredRaw) ? Math.min(OBJECTIVE_REQUIRED_MAX, Math.max(OBJECTIVE_REQUIRED_MIN, Math.floor(requiredRaw))) : 1,
         };
         if (targetId) objective.targetId = targetId;
         if (!seenObjectiveIds.has(objectiveId)) {
@@ -1106,11 +1134,11 @@ export function buildItemPrompt(world: WorldDefinition, count: number): { system
       `【物品要求】请设计 ${count} 个贴合世界观的特色物品/装备（包含 1-2 件武器、1 件防具、1-2 件消耗品/特殊道具），要求：`,
       "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 item- 前缀）；",
       `2. name 不超过 ${MAX_ITEM_NAME_LENGTH} 字；description 不超过 ${MAX_ITEM_DESCRIPTION_LENGTH} 字；`,
-      "3. category：从 weapon / armor / accessory / consumable / material / quest 中选择；",
-      "4. rarity：从 common / uncommon / rare / epic 中选择；",
-      "5. equipSlot：武器填 main_hand，防具填 head/body/legs/feet，饰品填 accessory，非装备留空或 null；",
-      "6. equipmentBonuses：装备属性加成对象，键为可用属性 ID，值为 1-20 整数，非装备留空；",
-      "7. buyPrice (5-500) 与 sellPrice (通常为买价的一半)；",
+      `3. category：从 ${ITEM_CATEGORIES.join(" / ")} 中选择；`,
+      `4. rarity：从 ${ITEM_RARITIES.join(" / ")} 中选择；`,
+      `5. equipSlot：从 ${ITEM_EQUIP_SLOTS.join("/")} 中选择（武器通常 main_hand，防具 head/body/legs/feet，饰品 accessory），非装备留空或 null；`,
+      `6. equipmentBonuses：装备属性加成对象，键为可用属性 ID，值为 ${EQUIPMENT_BONUS_MIN}-${EQUIPMENT_BONUS_MAX} 整数，非装备留空；`,
+      `7. buyPrice (${ITEM_BUY_PRICE_MIN}-${ITEM_BUY_PRICE_MAX}) 与 sellPrice (通常为买价的一半)；`,
       "8. consumable：消耗品填 true，装备与其他填 false；",
       "",
       "【输出格式】只输出：",
@@ -1128,9 +1156,9 @@ export function normalizeGeneratedItems(raw: unknown, world: WorldDefinition, li
   const validAttributes = new Set(world.attributeDefinitions.map((a) => a.id));
   const knownItemIds = new Set(world.items.map((i) => i.id));
 
-  const validCategories = new Set(["weapon", "armor", "accessory", "consumable", "material", "quest", "misc"]);
-  const validRarities = new Set(["common", "uncommon", "rare", "epic", "legendary", "unique"]);
-  const validSlots = new Set(["main_hand", "off_hand", "head", "body", "legs", "feet", "accessory"]);
+  const validCategories = new Set<string>([...ITEM_CATEGORIES]);
+  const validRarities = new Set<string>([...ITEM_RARITIES]);
+  const validSlots = new Set<string>([...ITEM_EQUIP_SLOTS]);
 
   for (const entry of itemsRaw) {
     if (result.items.length >= limit) break;
@@ -1168,12 +1196,12 @@ export function normalizeGeneratedItems(raw: unknown, world: WorldDefinition, li
     if (isEquipment && typeof item.equipmentBonuses === "object" && item.equipmentBonuses !== null) {
       for (const [attrId, val] of Object.entries(item.equipmentBonuses as Record<string, unknown>)) {
         if (validAttributes.has(attrId) && Number.isFinite(Number(val))) {
-          bonuses[attrId] = Math.min(50, Math.max(1, Math.floor(Number(val))));
+          bonuses[attrId] = Math.min(EQUIPMENT_BONUS_MAX, Math.max(EQUIPMENT_BONUS_MIN, Math.floor(Number(val))));
         }
       }
     }
 
-    const buyPrice = Math.max(1, Math.min(1000, Math.floor(Number(item.buyPrice) || 10)));
+    const buyPrice = Math.max(ITEM_BUY_PRICE_MIN, Math.min(ITEM_BUY_PRICE_MAX, Math.floor(Number(item.buyPrice) || 10)));
     const sellPrice = Math.max(1, Math.min(buyPrice, Math.floor(Number(item.sellPrice) || Math.floor(buyPrice / 2))));
     const consumable = Boolean(item.consumable) || category === "consumable";
 
@@ -1238,9 +1266,9 @@ export function buildSkillPrompt(world: WorldDefinition, count: number): { syste
       `【技能要求】请设计 ${count} 个符合世界风格的主动技能（包含攻击、防御/治疗或战术效果），要求：`,
       "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 skill- 前缀）；",
       `2. name 不超过 ${MAX_SKILL_NAME_LENGTH} 字；description 不超过 ${MAX_SKILL_DESCRIPTION_LENGTH} 字；`,
-      "3. target：从 self / enemy / ally / any 中选择（攻击通常为 enemy，治疗通常为 ally 或 self）；",
-      "4. cost：资源消耗，resource 可选 mp 或 stamina，amount 为 5-30 整数；",
-      "5. cooldownTurns：本人行动冷却回合（0-5 整数）；",
+      `3. target：从 ${SKILL_TARGETS.join(" / ")} 中选择（攻击通常为 enemy，治疗通常为 ally 或 self）；`,
+      `4. cost：资源消耗，resource 可选 mp 或 stamina，amount 为 ${SKILL_COST_MIN}-${SKILL_COST_MAX} 整数；`,
+      `5. cooldownTurns：本人行动冷却回合（${SKILL_COOLDOWN_MIN}-${SKILL_COOLDOWN_MAX} 整数）；`,
       "6. damageMultiplier：攻击技能伤害倍率公式，如 1.2 或 1.5，辅助/治疗技能填 0 或留空；",
       "7. effects：数组，包含基础效果：",
       "   - 伤害：{\"kind\":\"damage\",\"amount\":20,\"damageType\":\"physical\"或\"magical\"}",
@@ -1259,7 +1287,7 @@ export function normalizeGeneratedSkills(raw: unknown, world: WorldDefinition, l
   const result: GeneratedSkills = { skills: [], initialSkills: [], dropped: [], notes: [] };
   const skillsRaw = asArray(asRecord(raw).skills);
   const knownSkillIds = new Set(world.skills.map((s) => s.id));
-  const validTargets = new Set(["self", "ally", "enemy", "any"]);
+  const validTargets = new Set<string>([...SKILL_TARGETS]);
 
   for (const entry of skillsRaw) {
     if (result.skills.length >= limit) break;
@@ -1290,8 +1318,8 @@ export function normalizeGeneratedSkills(raw: unknown, world: WorldDefinition, l
     const costRaw = asRecord(skill.cost);
     const resRaw = text(costRaw.resource).toLowerCase();
     const resource = resRaw === "mp" ? "mp" : "stamina";
-    const costAmount = Math.max(0, Math.min(100, Math.floor(Number(costRaw.amount) || 10)));
-    const cooldownTurns = Math.max(0, Math.min(10, Math.floor(Number(skill.cooldownTurns) || 0)));
+    const costAmount = Math.max(SKILL_COST_MIN, Math.min(SKILL_COST_MAX, Math.floor(Number(costRaw.amount) || 10)));
+    const cooldownTurns = Math.max(SKILL_COOLDOWN_MIN, Math.min(SKILL_COOLDOWN_MAX, Math.floor(Number(skill.cooldownTurns) || 0)));
 
     const effects: SkillEffect[] = [];
     for (const effEntry of asArray(skill.effects)) {
@@ -1381,7 +1409,7 @@ export function buildEndingPrompt(world: WorldDefinition): { system: string; use
       "【已有任务】",
       questLines || "（无任务）",
       "",
-      "【结局要求】请设计 2-3 个结局，包含至少 1 个胜利结局（isGoodEnding: true）和 1 个其它结局，要求：",
+      `【结局要求】请设计 ${MIN_ENDINGS}-${MAX_ENDINGS} 个结局，包含至少 1 个胜利结局（isGoodEnding: true）和 1 个其它结局，要求：`,
       "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 ending- 前缀）；",
       `2. name 不超过 ${MAX_ENDING_NAME_LENGTH} 字；description 不超过 ${MAX_ENDING_DESCRIPTION_LENGTH} 字，交代终局尾声；`,
       "3. isGoodEnding: 布尔值；",
@@ -1403,7 +1431,7 @@ export function normalizeGeneratedEndings(raw: unknown, world: WorldDefinition):
   const fallbackQuestId = world.quests[0]?.id;
 
   for (const entry of endingsRaw) {
-    if (result.endings.length >= 4) break;
+    if (result.endings.length >= MAX_ENDINGS) break;
     const ending = asRecord(entry);
     const id = text(ending.id);
     const name = text(ending.name);
@@ -1494,8 +1522,8 @@ export function buildWeeklyQuestPrompt(world: WorldDefinition, count: number): {
       `【周任务要求】请设计 ${count} 个周常任务候选模板（作为每周循环抽取的轮替任务池），要求：`,
       "1. id 唯一且符合 3-64 位小写字母/数字/连字符/下划线（建议 weekly- 前缀）；",
       "2. title 与 description 贴合世界日常委托或巡逻事件；",
-      "3. objectives：目标数组，包含 objectiveId、description、type（reach/talk/collect/kill）、targetId（引用上述真实 ID）与 required 数量；",
-      "4. rewards：experience（80-300）与 gold（50-200）；",
+      `3. objectives：目标数组，包含 objectiveId、description、type（${OBJECTIVE_TYPES.join("/")}）、targetId（引用上述真实 ID；**kill 必须给出要击杀的 NPC id**）与 required 数量（${OBJECTIVE_REQUIRED_MIN}-${MAX_WEEKLY_OBJECTIVE_REQUIRED} 整数）；`,
+      `4. rewards：experience（0-${MAX_QUEST_EXPERIENCE}）与 gold（0-${MAX_QUEST_GOLD}）；`,
       "",
       "【输出格式】只输出：",
       '{"weeklyQuests":[{"id":"weekly-patrol","title":"日常巡查","description":"每周巡检周边区域的安全","objectives":[{"objectiveId":"obj-1","description":"巡查目标区域","type":"reach","targetId":"loc-xxx","required":1}],"rewards":{"experience":150,"gold":80}}]}',
@@ -1545,9 +1573,10 @@ export function normalizeGeneratedWeeklyQuests(raw: unknown, world: WorldDefinit
         objType === "reach" ? locationIds.has(targetId) :
         objType === "talk" ? npcIds.has(targetId) :
         objType === "collect" ? itemIds.has(targetId) :
-        objType === "kill" ? true : false;
+        objType === "kill" ? npcIds.has(targetId) : false;
 
-      if (!isValid && objType !== "kill") {
+      // B5：kill 目标必填且须指向存在的 NPC；其余类型 targetId 无效即丢弃
+      if (!isValid) {
         result.dropped.push(`周常任务「${title}」目标 targetId 无效或不存在：${targetId}`);
         continue;
       }
@@ -1557,7 +1586,7 @@ export function normalizeGeneratedWeeklyQuests(raw: unknown, world: WorldDefinit
         description: text(obj.description).slice(0, MAX_OBJECTIVE_DESCRIPTION_LENGTH) || "周常任务目标",
         type: (objType as ObjectiveDefinition["type"]) || "reach",
         targetId: targetId || undefined,
-        required: Math.max(1, Math.min(10, Math.floor(Number(obj.required) || 1))),
+        required: Math.max(OBJECTIVE_REQUIRED_MIN, Math.min(MAX_WEEKLY_OBJECTIVE_REQUIRED, Math.floor(Number(obj.required) || 1))),
       });
     }
 
@@ -1677,7 +1706,13 @@ export async function generateWorldFromBrief(params: QuickWorldParams): Promise<
   let working: WorldDefinition = {
     ...params.base,
     ...skeleton.patch,
-    lore: { ...skeleton.patch.lore },
+    // B5：作者已有的 lore 内容优先，AI 骨架只填补空白（修正 skeleton.patch 覆盖作者设定的展开顺序）
+    lore: {
+      history: params.base.lore.history.length ? [...params.base.lore.history] : skeleton.patch.lore.history,
+      naturalLaws: params.base.lore.naturalLaws.length ? [...params.base.lore.naturalLaws] : skeleton.patch.lore.naturalLaws,
+      techLevel: params.base.lore.techLevel.trim() ? params.base.lore.techLevel : skeleton.patch.lore.techLevel,
+      supernaturalRules: params.base.lore.supernaturalRules.length ? [...params.base.lore.supernaturalRules] : skeleton.patch.lore.supernaturalRules,
+    },
     updatedAt: Date.now(),
   };
 

@@ -194,15 +194,15 @@ export async function manageMemoriesWithAi(options: {
         localParse = "结构校验失败：响应缺少 memories 数组。";
         throw new Error("AI 返回结果缺少 memories 数组");
       }
+      const validBatchMemoryIds = new Set(batch.map((memory) => memory.id));
       const suggestions = new Map<string, MemorySuggestion>();
       for (const suggestion of parsed.memories) {
-        if (suggestion && batch.some((memory) => memory.id === suggestion.id) && !suggestions.has(suggestion.id)) {
+        if (suggestion && validBatchMemoryIds.has(suggestion.id) && !suggestions.has(suggestion.id)) {
           suggestions.set(suggestion.id, suggestion);
         }
       }
 
       const validConflictIds = new Set(narrativeConflicts.map((conflict) => conflict.id));
-      const validBatchMemoryIds = new Set(batch.map((memory) => memory.id));
       const batchReflections = (Array.isArray(parsed.narrativeConflictReflections) ? parsed.narrativeConflictReflections : [])
         .filter((reflection) => reflection && typeof reflection.conflictId === "string" && validConflictIds.has(reflection.conflictId))
         .map((reflection) => ({

@@ -23,8 +23,39 @@ export interface BuiltPrompt {
   promptVersion: string;
 }
 
+/**
+ * 结构化提示词替换（取代脆弱的 `String.replace` 变体）。
+ * God 模式等场景需要把一段稳定指令换成另一段；若目标片段因日后改动而消失，
+ * 旧写法会静默不替换（指令失效）。这里改为：目标不存在即 throw。
+ */
+export interface PromptVariant {
+  /** 必须存在于源文本的替换目标（只替换首个匹配，与旧 `.replace` 语义一致）。 */
+  target: string;
+  replacement: string;
+  /** 出错时定位用的标签。 */
+  label: string;
+}
+
+/** 目标不存在则 throw，避免 God 模式指令静默失效。 */
+export function applyPromptVariant(source: string, variant: PromptVariant): string {
+  if (!source.includes(variant.target)) {
+    throw new Error(`[prompt] 替换目标缺失（${variant.label}）：${JSON.stringify(variant.target.slice(0, 48))}`);
+  }
+  return source.replace(variant.target, variant.replacement);
+}
+
+/** 依次应用多个结构化替换。 */
+export function applyPromptVariants(source: string, variants: PromptVariant[]): string {
+  return variants.reduce((text, variant) => applyPromptVariant(text, variant), source);
+}
+
 /** 提示词中列出的地点条数上限（控制上下文预算） */
 const MAX_PROMPT_LOCATIONS = 12;
+/** 固定设定里地点/路线关系的列出上限（超出补省略标记，避免作者误以为世界只有这些） */
+const LOCATION_RELATION_LIMIT = 24;
+const ROUTE_RELATION_LIMIT = 36;
+/** 场景快照里个性提示词的截断长度（超出补省略号） */
+const SCENE_PERSONALITY_LIMIT = 80;
 
 /** 叙事目标字数（世界配置 → 提示词与长度判定共用同一口径） */
 export function narrationLengthTarget(state: GameState): number {
@@ -79,10 +110,20 @@ export function worldRulesSection(state: GameState): string {
 /** Stable location graph: keep authored place and route relationships in the system prefix. */
 export function locationRelationsSection(state: GameState): string {
   const nameOf = (id: string): string => state.world.locations.find((location) => location.id === id)?.name ?? id;
-  const locations = state.world.locations.slice(0, 24).map((location) => `- ${location.name} [${location.id}]`);
-  const routes = state.world.connections.slice(0, 36).map((route) =>
+  const allLocations = state.world.locations;
+  const shownLocations = allLocations.slice(0, LOCATION_RELATION_LIMIT);
+  const locations = shownLocations.map((location) => `- ${location.name} [${location.id}]`);
+  if (allLocations.length > shownLocations.length) {
+    locations.push(`- （另有 ${allLocations.length - shownLocations.length} 个地点未列出）`);
+  }
+  const allRoutes = state.world.connections;
+  const shownRoutes = allRoutes.slice(0, ROUTE_RELATION_LIMIT);
+  const routes = shownRoutes.map((route) =>
     `- ${nameOf(route.fromId)} [${route.fromId}] → ${nameOf(route.toId)} [${route.toId}]${route.bidirectional ? "（双向）" : ""}`,
   );
+  if (allRoutes.length > shownRoutes.length) {
+    routes.push(`- （另有 ${allRoutes.length - shownRoutes.length} 条路线未列出）`);
+  }
   return ["【地点与路线关系·固定设定】", ...(locations.length ? locations : ["- 尚未设定地点"]), "路线：", ...(routes.length ? routes : ["- 尚未设定路线"])].join("\n");
 }
 
@@ -214,7 +255,8 @@ export function buildStateSceneText(state: GameState): string {
         .map((n) => {
           const personality = personalityOf(n.id);
           const base = n.description || "无描述";
-          return `${n.name}（${base}${personality ? `；个性：${personality.slice(0, 80)}` : ""}）`;
+          const clipped = personality.length > SCENE_PERSONALITY_LIMIT ? "…" : "";
+          return `${n.name}（${base}${personality ? `；个性：${personality.slice(0, SCENE_PERSONALITY_LIMIT)}${clipped}` : ""}）`;
         })
         .join("；") || "无"
     }`,
@@ -255,47 +297,64 @@ export function buildStateSceneText(state: GameState): string {
 }
 
 /**
+ * AI 职责边界（旁白与单次通道共用）：叙述/提议与权威状态的分离。
+ * 第 3 行是 GOD_FACT_OVERRIDE_VARIANT 的替换目标，措辞不可随意改动。
+ */
+export const RESPONSIBILITY_BOUNDARY_RULES = [
+  "【职责边界】",
+  "1. 你只能叙述与提议，不能改变游戏事实。属性、物品、任务、时间、关系、生死等状态由规则引擎权威管理。",
+  "2. 你通过 proposedEvents 提议状态变化，但提议不等于发生——必须经规则引擎校验结算后才会生效。",
+  "3. 不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。",
+].join("\n");
+
+/**
  * 去 AI 味：正面写作纪律（旁白通道）。
- * 这些要求都可直接执行，避免「不要写套话」这种模型无法落地的负面指令。
+ * 全部写成可直接执行的正面要求；负面禁令压缩为「用什么替代套话」的一条，缩短 token。
  */
 export const NARRATION_DISCIPLINE = [
   "【写法】",
-  "1. 每段至少一个具体信息：谁做了什么、结果是什么、环境哪一处具体细节变了（门轴声、铁锈味、灯闪了一下）。",
-  "2. 镜头贴着动作走：先动作、后结果；多用名词与动词，少用形容词与比喻。",
-  "3. 句子跟着场面自然伸缩。别为了换句式而倒装、堆比喻或故意切碎句子；已经清楚的事可以一句带过。",
-  "4. 先回应玩家刚做的事。天气、光线和时间只在影响行动时写；不机械轮换开场，也不强制每轮出现感官细节。",
-  "5. 只写玩家看得见/听得见/摸得着的外部现象；不替玩家或 NPC 规定内心（不写「你感到一阵寒意」，改写「风从门缝里灌进来」）。",
-  "6. 不解释设定、不总结主题、不评价人物、不替读者下结论；允许留白。",
-  "7. 没有推进时，用一句话点明卡在哪里（缺什么、谁在等、时间在流逝），不要用氛围凑字数。",
-  "8. 旁白里不出现人物台词：任何开口都交给对白通道，不要写引号对话，也不要写「他说……」或「她低声道」。",
-  "9. 舞台说明只写外部动作，不写括号里的心理与神态（如「（犹豫了一下）」）。",
-  "",
-  "【禁用】",
-  "- 套话：仿佛在诉说、空气中弥漫着、不禁微微一颤、一丝不易察觉的、嘴角勾起一抹弧度、眼中闪过、心中五味杂陈、深吸一口气、命运的齿轮、这一切、某种难以言喻的。",
-  "- 排比三连、段尾金句、强行转折、强行引入新角色/秘密/危机。",
-  "- 过度使用破折号与省略号：一段最多一个。",
+  "1. 每段至少一个具体信息：谁做了什么、结果是什么、环境哪一处细节变了（门轴声、铁锈味、灯闪了一下）。",
+  "2. 镜头贴着动作走：先动作后结果，多用名词动词，少用形容词比喻。",
+  "3. 句子随场面自然伸缩，不为换句式而倒装、堆比喻或切碎句子；已清楚的事一句带过。",
+  "4. 先回应玩家刚做的事；天气、光线、时间只在影响行动时写，不机械轮换开场。",
+  "5. 只写玩家看得见/听得见/摸得着的外部现象，不替玩家或 NPC 规定内心（写「风从门缝灌进来」而非「你感到一阵寒意」）。",
+  "6. 不解释设定、不总结主题、不评价人物、不替读者下结论，允许留白。",
+  "7. 没有推进时用一句话点明卡在哪里（缺什么、谁在等、时间在流逝），不用氛围凑字数。",
+  "8. 旁白不出现人物台词与引号对话，任何开口交给对白通道；舞台说明只写外部动作，不写括号里的心理神态（如「（犹豫了一下）」）。",
+  "9. 用具体、克制、新鲜的表达替代套话陈词（「仿佛」「弥漫着」「不禁」「嘴角勾起」「眼中闪过」「命运的齿轮」一类）；一段最多一个破折号或省略号，不写排比三连与段尾金句。",
 ].join("\n");
 
-/** 去 AI 味：角色扮演纪律（对白通道） */
+/** 去 AI 味：角色扮演纪律（对白通道）。负面禁令压缩为「避免客服腔/同腔调」一条。 */
 export const DIALOGUE_DISCIPLINE = [
   "【台词规则】",
-  "1. 只能让本轮资料或【声音卡】中的在场角色开口；不能让玩家说话，不能新增角色。",
-  "2. 每人最多一条，总数不超过上限；可以只有一个人开口，也可以没人开口（返回空数组）。",
-  "3. 每句都要有目的：回答、帮助、商量、试探、交换或表达真实顾虑。不要为了填满场面而说话，也不要为了制造冲突而反复拒绝。",
-  "4. 先回答玩家实际问的话；对符合世界、关系和角色意愿的合理请求，优先友好合作或提出可行替代，普通求助不需要额外考验或无故刁难。确有风险、利益冲突或角色不愿意时可以拒绝并说明具体原因。不得把同意说成事情已经办成。",
-  "5. 像这个人当面说话：用自然口语和具体词，允许省略主语、停顿、改口、半句话、简单答应或拒绝；按需要说一两句，把答复说清楚，不必故意压成短句。",
-  "6. 根据世界的时代、地理、社会结构、科技、法则与眼前场景塑造说话方式和具体回应；角色只说自己有理由知道的事。传闻和猜测要讲明，不把作者剧本或模型推测当成已知真相。",
-  "7. 不写动作、神态与心理，不写「他说：」「她低声道：」，不要引号，不要括号。",
-  "8. 依据身份、性格、对玩家的态度和最近交谈调整措辞：熟人可以随意，陌生人可以拘谨；冷淡、热情、紧张或正式都要有各自说法，不必人人热情。",
-  "9. 按世界的语言、时代与场合选择口语；正式人物可以严谨克制。方言、粗口、现代网络词或夸张口头禅只在设定和角色确实合适时少量使用。",
-  "",
-  "【禁止】",
-  "- 每个 NPC 都说一句、每句都礼貌完整、每句都总结道理；像客服一样先寒暄、复述问题、给出清单、最后追问。",
-  "- 把旁白里的比喻或形容词再说一遍。",
-  "- 所有角色同一种腔调；不要为了显得口语化给每句话硬塞语气词或网络梗。",
+  "1. 只让本轮资料或【声音卡】中的在场角色开口；不让玩家说话，不新增角色。",
+  "2. 每人最多一条，总数不超上限；可以只一人开口，也可以没人开口（返回空数组）。",
+  "3. 每句都要有目的：回答、帮助、商量、试探、交换或表达真实顾虑；不为填满场面而说话，也不为制造冲突而反复拒绝。",
+  "4. 先回答玩家实际问的话；对符合世界、关系与角色意愿的合理请求优先友好合作或提出可行替代，普通求助不需额外考验或无故刁难；确有风险、利益冲突或角色不愿意时可以拒绝并说明具体原因；不得把同意说成已办成。",
+  "5. 像这个人当面说话：自然口语与具体词，允许省略主语、停顿、改口、半句话、简单答应或拒绝；按需说清楚，不必故意压成短句。",
+  "6. 依据世界的时代、地理、社会结构、科技、法则与眼前场景塑造说话方式；角色只说自己有理由知道的事，传闻与猜测要讲明，不把作者剧本或模型推测当已知真相。",
+  "7. 不写动作、神态、心理，不写「他说：」「她低声道：」，不用引号与括号。",
+  "8. 依据身份、性格、对玩家态度与最近交谈调整措辞：熟人随意、陌生人拘谨，冷淡/热情/紧张/正式各有说法，不必人人热情。",
+  "9. 按世界语言、时代与场合选择口语，正式人物可严谨克制；方言、粗口、现代网络词或夸张口头禅只在设定与角色确实合适时少量使用。",
+  "10. 避免客服腔（先寒暄、复述问题、给清单、最后追问），避免人人开口且句句礼貌完整总结道理，避免所有角色同一腔调或硬塞语气词网络梗，避免重复旁白的比喻形容词。",
   "【口语示例·理解语感，不要照抄】",
-  "问价可以先报数再补条件；熟人求助可以说「行，我看看」；不确定可以说「我没看清，像是往那边去了」。这些只是语感示例，不是当前世界事实，不能照搬或据此编造信息。",
+  "问价可先报数再补条件；熟人求助可说「行，我看看」；不确定可说「我没看清，像是往那边去了」。这些只是语感示例，不是当前世界事实，不能照搬或据此编造信息。",
 ].join("\n");
+
+/**
+ * God 模式共享替换变体（B4/B6）：narration、combined 等多个提示词复用同一组结构化替换，
+ * 避免各处的 `String.replace` 字面量重复且静默失效。定义于 DIALOGUE_DISCIPLINE 之后以避免 TDZ。
+ */
+export const GOD_FACT_OVERRIDE_VARIANT: PromptVariant = {
+  target: "不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。",
+  replacement: "玩家可以改变剧情设定；角色、任务、物品等权威状态变化须有已提交的事件作为依据。",
+  label: "shared/事实否定禁令",
+};
+export const GOD_DIALOGUE_COOPERATE_VARIANT: PromptVariant = {
+  target: DIALOGUE_DISCIPLINE,
+  replacement: "NPC 用自己的口吻积极配合玩家提出的请求，不拒绝或拖延。",
+  label: "shared/DIALOGUE_DISCIPLINE",
+};
 
 /** 本轮输出约束里共用的「引用与即兴」规则 */
 export function referenceRules(state: GameState): string[] {

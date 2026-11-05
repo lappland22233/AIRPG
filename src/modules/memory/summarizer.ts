@@ -13,23 +13,16 @@ export interface SummaryInput {
   createdAt: number;
 }
 
-/** 生成摘要（抽取式：按事件类型聚合叙述关键事实） */
-export function summarizeEvents(input: SummaryInput): SummaryRecord {
+/** 内容条目数上限 */
+const MAX_CONTENT_ENTRIES = 30;
+/** 内容总字数上限 */
+const MAX_CONTENT_CHARS = 1200;
+
+/** 生成摘要（抽取式：按事件类型聚合叙述关键事实）；空事件返回 null（不落库） */
+export function summarizeEvents(input: SummaryInput): SummaryRecord | null {
   const { events, worldId, timelineId, createdAt } = input;
-  if (events.length === 0) {
-    return {
-      id: `sum_${createdAt}`,
-      worldId,
-      timelineId,
-      fromSeq: 0,
-      toSeq: 0,
-      turnRange: ["", ""],
-      content: "",
-      keyFacts: [],
-      createdAt,
-      sourceEventIds: [],
-    };
-  }
+  if (events.length === 0) return null;
+
   const sorted = [...events].sort((a, b) => a.seq - b.seq);
   const fromSeq = sorted[0].seq;
   const toSeq = sorted[sorted.length - 1].seq;
@@ -43,14 +36,32 @@ export function summarizeEvents(input: SummaryInput): SummaryRecord {
 
   const parts: string[] = [];
   parts.push(`第 ${fromSeq}-${toSeq} 号事件共 ${sorted.length} 起。`);
+  let entryCount = 1;
   for (const [type, count] of counts) {
+    if (entryCount >= MAX_CONTENT_ENTRIES) {
+      parts.push(`…另有 ${counts.size - entryCount + 1} 种事件类型未列出`);
+      break;
+    }
     parts.push(`${type}×${count}`);
+    entryCount++;
   }
   if (keyEvents.length > 0) {
     parts.push("关键事件：");
+    entryCount++;
     for (const event of keyEvents) {
+      if (entryCount >= MAX_CONTENT_ENTRIES) {
+        parts.push(`…另有 ${keyEvents.length - (entryCount - 1)} 条关键事件未列出`);
+        break;
+      }
       parts.push(`- [${event.type}] ${describePayload(event)}`);
+      entryCount++;
     }
+  }
+
+  let content = parts.join("\n");
+  // 总字数上限
+  if (content.length > MAX_CONTENT_CHARS) {
+    content = content.slice(0, MAX_CONTENT_CHARS) + "\n…（内容超出上限已截断）";
   }
 
   return {
@@ -62,22 +73,41 @@ export function summarizeEvents(input: SummaryInput): SummaryRecord {
     fromSeq,
     toSeq,
     turnRange: [sorted[0].turnId as TurnId, sorted[sorted.length - 1].turnId as TurnId],
-    content: parts.join("\n"),
-    keyFacts: keyEvents.map((e) => `${e.type}:${describePayload(e)}`),
+    content,
+    keyFacts: keyEvents.slice(0, MAX_CONTENT_ENTRIES).map((e) => `${e.type}:${describePayload(e)}`),
     createdAt,
     sourceEventIds: keyEvents.map((e) => e.id as EventId),
   };
 }
 
+/** payload 描述：数组取前 N 项、对象白名单展开、标量直接输出 */
 function describePayload(event: GameEvent): string {
   const p = event.payload;
   const parts: string[] = [];
+  const WHITELIST_KEYS = new Set([
+    "characterId", "itemId", "questId", "locationId", "toLocationId", "fromLocationId",
+    "targetId", "subjectId", "npcId", "factId", "amount", "delta", "cause", "reason",
+    "topic", "description", "intent", "to", "from", "toLevel", "stageId", "factionId",
+    "dimension", "valueAfter", "currencyId", "source", "promiseId", "knowledgeKind",
+  ]);
   for (const [key, value] of Object.entries(p)) {
+    if (parts.length >= 6) break;
     if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
       parts.push(`${key}=${value}`);
+    } else if (Array.isArray(value)) {
+      // 数组取前 3 项
+      const preview = value.slice(0, 3).map((v) => typeof v === "object" ? JSON.stringify(v).slice(0, 30) : String(v));
+      parts.push(`${key}=[${preview.join(",")}${value.length > 3 ? ",…" : ""}]`);
+    } else if (value && typeof value === "object" && WHITELIST_KEYS.has(key)) {
+      // 对象白名单展开
+      const sub = Object.entries(value as Record<string, unknown>)
+        .filter(([, v]) => typeof v === "string" || typeof v === "number")
+        .slice(0, 3)
+        .map(([k, v]) => `${k}:${v}`);
+      if (sub.length > 0) parts.push(`${key}={${sub.join(",")}}`);
     }
   }
-  return parts.join(", ").slice(0, 120);
+  return parts.join(", ").slice(0, 150);
 }
 
 /** 摘要完整性校验：keyFacts 必须都能在源事件中找到 */

@@ -100,6 +100,21 @@ describe("NPC 自主行动权限", () => {
     expect(result?.proposedEvents.map((event) => event.type)).toEqual(["CHARACTER_TALKED"]);
   });
 
+  it("C10：非预算错误（HTTP 401）降级为跳过该 NPC，不整轮失败", async () => {
+    const { state } = await gameState();
+    state.world.narrativeConfig.npcProactivity = 1;
+    state.world.narrativeConfig.npcAgency = { enabled: true, maxNpcActorsPerTurn: 2 };
+    // 所有请求返回 401：非可重试、非 agent_budget、非 aborted → 修复前会 throw 整轮失败。
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: { message: "invalid key" } }), { status: 401, headers: { "Content-Type": "application/json" } })));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await decideNpcActions({ state, config, turnId: "turn-1" as never, events: [] });
+    // 降级：返回空提议而非抛错，并记录 warning（不整轮失败）。
+    expect(result).not.toBeNull();
+    expect(result!.proposedEvents).toEqual([]);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
   it("保留通用校验器标为 allowed=false 的合法 confirm 提议", async () => {
     const { state, npc } = await gameState();
     const event = proposal("QUEST_COMPLETED", npc.id, { questId: "q-main" });

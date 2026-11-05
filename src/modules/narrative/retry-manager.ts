@@ -107,13 +107,35 @@ export class QualityRetryManager {
 }
 
 function decideDegrade(attempt: RetryAttempt<unknown>): DegradeDecision {
-  if (attempt.accepted) return { degraded: false, strategy: "none", message: "质量达标" };
-  // 降级策略：重复严重 → 仅呈现已验证结果；否则缩短叙述
-  if (attempt.repetition.overall >= 0.85) {
+  return decideDegradeDecision({ accepted: attempt.accepted, repetition: attempt.repetition });
+}
+
+/** 降级决策输入（Agent 运行时与 QualityRetryManager 共用同一口径，见 #23 接线） */
+export interface DegradeDecisionInput {
+  /** 质量是否达标（调用侧按自身阈值/复核结论给出，不在此处二次判定） */
+  accepted: boolean;
+  repetition: Pick<RepetitionReport, "overall">;
+  /**
+   * 旁白复核存在硬问题（空旁白、含糊空转）。
+   * 即使分数达标也必须降级为 facts_only——硬问题意味着旁白没有可呈现的内容。
+   */
+  hardIssue?: boolean;
+}
+
+/**
+ * 纯函数降级决策：accepted → none；重复度过高或存在硬问题 → facts_only；否则 shorten。
+ * 导出给 Agent 运行时（ai-service）复用，避免两处各写一套阈值。
+ */
+export function decideDegradeDecision(input: DegradeDecisionInput): DegradeDecision {
+  if (input.accepted && !input.hardIssue) return { degraded: false, strategy: "none", message: "质量达标" };
+  // 降级策略：重复严重或旁白硬问题 → 仅呈现已验证结果；否则缩短叙述
+  if (input.repetition.overall >= 0.85 || input.hardIssue) {
     return {
       degraded: true,
       strategy: "facts_only",
-      message: "重复度过高：已降级为仅呈现已验证的行动结果，不展示重复叙事",
+      message: input.hardIssue
+        ? "旁白复核未通过（空泛/无实质内容）：已降级为仅呈现已验证的行动结果"
+        : "重复度过高：已降级为仅呈现已验证的行动结果，不展示重复叙事",
     };
   }
   return {

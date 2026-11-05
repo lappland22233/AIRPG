@@ -6,6 +6,7 @@ import type { AiConfig, MemoryRecord } from "@/types";
 import { modelNameForTask } from "@/modules/ai/ai-config-resolver";
 import { createEmbeddings } from "@/modules/ai/embedding-service";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
+// 延迟引用：只在函数体内使用，避免循环依赖问题
 import { memoryService } from "@/modules/memory/memory-service";
 
 export interface BatchEmbeddingProgress {
@@ -22,6 +23,59 @@ export interface BatchEmbeddingResult {
   succeeded: number;
   failed: number;
   errors: string[];
+}
+
+/** 共享的单批次嵌入逻辑：统一 pending 判定、vectors.length 校验、try/catch 降级、scope 安全 */
+export async function embedBatch(options: {
+  batch: MemoryRecord[];
+  config: AiConfig;
+  signal?: AbortSignal;
+  turnId?: string;
+  /** 持久化成功后的回调（用于安全入索引，避免循环依赖） */
+  onPersisted?: (memories: MemoryRecord[]) => void;
+}): Promise<{ updates: MemoryRecord[]; error?: string }> {
+  const { batch, config, signal, turnId, onPersisted } = options;
+  if (batch.length === 0) return { updates: [] };
+  try {
+    const result = await createEmbeddings({
+      config,
+      texts: batch.map((m) => m.content.slice(0, 8000)),
+      worldId: batch[0].worldId,
+      timelineId: batch[0].timelineId,
+      turnId,
+      signal,
+    });
+    // vectors.length 校验：返回向量数必须与输入文本数一致
+    if (result.vectors.length !== batch.length) {
+      return { updates: [], error: `向量数不匹配：期望 ${batch.length}，实际 ${result.vectors.length}` };
+    }
+    const updates: MemoryRecord[] = [];
+    for (let i = 0; i < batch.length; i++) {
+      const latest = await memoriesRepository.get(batch[i].id);
+      if (latest) {
+        updates.push({
+          ...latest,
+          embedding: result.vectors[i],
+          embeddingModelName: result.modelName,
+        });
+      }
+    }
+    if (updates.length > 0) {
+      await memoriesRepository.putMany(updates);
+      // scope 校验由调用侧通过 onPersisted 回调完成；
+      // 入库已成功，索引回调失败不计为批次失败（只告警）
+      if (onPersisted) {
+        try {
+          onPersisted(updates);
+        } catch (indexErr) {
+          console.warn("[worldloom] 嵌入批次入索引失败（已落库）：", (indexErr as Error).message);
+        }
+      }
+    }
+    return { updates };
+  } catch (err) {
+    return { updates: [], error: (err as Error).message };
+  }
 }
 
 export async function batchEmbedMemories(options: {
@@ -58,38 +112,20 @@ export async function batchEmbedMemories(options: {
 
     const start = b * batchSize;
     const batch = pending.slice(start, start + batchSize);
+    const result = await embedBatch({
+      batch,
+      config,
+      signal,
+      onPersisted: (memories) => {
+        for (const memory of memories) memoryService.indexAddIfActive(memory);
+      },
+    });
 
-    try {
-      const result = await createEmbeddings({
-        config,
-        texts: batch.map((m) => m.content.slice(0, 8000)),
-        worldId: batch[0].worldId,
-        timelineId: batch[0].timelineId,
-        signal,
-      });
-
-      const updates: MemoryRecord[] = [];
-      for (let i = 0; i < batch.length; i++) {
-        const latest = await memoriesRepository.get(batch[i].id);
-        if (latest) {
-          updates.push({
-            ...latest,
-            embedding: result.vectors[i],
-            embeddingModelName: result.modelName,
-          });
-        }
-      }
-
-      if (updates.length > 0) {
-        await memoriesRepository.putMany(updates);
-        for (const memory of updates) {
-          memoryService.index.add(memory);
-        }
-        succeeded += updates.length;
-      }
-    } catch (err) {
+    if (result.error) {
       failed += batch.length;
-      errors.push(`第 ${b + 1} 批次补算失败: ${(err as Error).message}`);
+      errors.push(`第 ${b + 1} 批次补算失败: ${result.error}`);
+    } else {
+      succeeded += result.updates.length;
     }
 
     processed += batch.length;

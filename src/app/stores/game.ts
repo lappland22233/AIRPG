@@ -692,6 +692,11 @@ export const useGameStore = defineStore("game", () => {
           action: { type: action.type, actorId: action.actorId, parameters: action.parameters },
         };
         const beforeHook = await runNarrativeHooks("before_generate", hookPayload);
+        if (beforeHook.failures) {
+          for (const f of beforeHook.failures) {
+            runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `before_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
+          }
+        }
         const result = await aiService.generate({
           state,
           action,
@@ -702,7 +707,15 @@ export const useGameStore = defineStore("game", () => {
           allowProposals: landProposalsEnabled,
           prepareProposals: landProposalsEnabled ? (events) => runtime!.prepareProposals({ actionId: `ai-prop-${turnId}`, turnId, events, expectedSeq: state.lastEventSeq }) : undefined,
           discardPreparedProposals: id => runtime?.discardPreparedProposals(id),
-          transformNarration: async text => (await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: text })).narration ?? text,
+          transformNarration: async text => {
+            const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: text });
+            if (afterHook.failures) {
+              for (const f of afterHook.failures) {
+                runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `after_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
+              }
+            }
+            return afterHook.narration ?? text;
+          },
           promptAddendum: beforeHook.promptAddendum,
           promptCorrections: latestWorld?.memoryConfig.promptCorrections ?? [],
           contextCorrections: timelineMeta?.contextCorrections ?? [],
@@ -816,10 +829,15 @@ export const useGameStore = defineStore("game", () => {
           useToast().show("校验 Agent 重写后仍发现事实冲突，已回退本地叙事并丢弃 AI 提议", "warning");
         }
         if (result.qualityRetries > 0) {
-          await runNarrativeHooks("on_repetition", {
+          const repHook = await runNarrativeHooks("on_repetition", {
             ...hookPayload,
             repetitionReport: { qualityRetries: result.qualityRetries },
           });
+          if (repHook.failures) {
+            for (const f of repHook.failures) {
+              runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `on_repetition 钩子 ${f.hookId} 失败: ${f.reason}` });
+            }
+          }
         }
         // AI 建议的下一步选项：随条目持久化（最多 4 条），供 GameView「推荐行动」合并展示；
         // 仅 UI 建议、不是已发生事实，不产生任何事件。经 suggestionToAction 规范化为可执行三元组。

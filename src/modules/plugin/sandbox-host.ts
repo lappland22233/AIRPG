@@ -69,8 +69,12 @@ import { buildSandboxDocument } from "./sandbox-document";
 export { buildSandboxDocument };
 
 /**
- * 沙箱宿主：生命周期（创建 iframe → ready → setup → invoke → dispose）、
+ * 沙箱宿主：生命周期（创建 iframe → ready → MessageChannel 建立 → setup → invoke → dispose）、
  * 协议校验、超时与失败隔离都在这里收口。
+ *
+ * 安全改进（P2）：使用 MessageChannel 专属通道替代 window.postMessage "*" 广播。
+ * 初始 ready 握手仍经 window.postMessage（校验 event.source），随后宿主创建
+ * MessageChannel 并把 port2 转移给 iframe，此后双方经 port 通信。
  */
 export class PluginSandboxHost {
   private iframe?: HTMLIFrameElement;
@@ -80,6 +84,8 @@ export class PluginSandboxHost {
   private readonly timeoutMs: number;
   private readonly maxPayloadBytes: number;
   private handler?: (event: MessageEvent) => void;
+  private port?: MessagePort;
+  private messageChannel?: MessageChannel;
 
   constructor(private readonly options: SandboxHostOptions) {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -107,14 +113,13 @@ export class PluginSandboxHost {
     iframe.setAttribute("aria-hidden", "true");
     iframe.style.display = "none";
     iframe.srcdoc = buildSandboxDocument(this.channel, this.options.entry);
-    this.handler = (event: MessageEvent) => this.onMessage(event);
+    this.handler = (event: MessageEvent) => this.onWindowMessage(event);
     window.addEventListener("message", this.handler);
     this.iframe = iframe;
     document.body.appendChild(iframe);
 
     const ready = new Promise<void>((resolve) => {
       const check = setInterval(() => {
-        // ready 事件由 onMessage 处理时写入标记
         if (this.readyReceived) {
           clearInterval(check);
           resolve();
@@ -127,6 +132,9 @@ export class PluginSandboxHost {
     });
     await ready;
     if (!this.readyReceived) throw new Error("插件沙箱未在超时内就绪（入口不可达或被 CORS 拒绝）");
+
+    // ready 收到后建立 MessageChannel 专属通道
+    this.establishPort();
   }
 
   private readyReceived = false;
@@ -155,6 +163,9 @@ export class PluginSandboxHost {
   /** 拆掉 iframe 与监听，拒绝所有在途调用 */
   dispose(): void {
     if (this.handler) window.removeEventListener("message", this.handler);
+    this.port?.close();
+    this.port = undefined;
+    this.messageChannel = undefined;
     this.iframe?.remove();
     this.iframe = undefined;
     this.readyReceived = false;
@@ -165,8 +176,27 @@ export class PluginSandboxHost {
     }
   }
 
+  /** 建立 MessageChannel 专属通道，消除 postMessage "*" 广播 */
+  private establishPort(): void {
+    if (!this.iframe?.contentWindow) return;
+    this.messageChannel = new MessageChannel();
+    this.port = this.messageChannel.port1;
+    this.port.onmessage = (event: MessageEvent) => this.onPortMessage(event);
+    // 转移 port2 给 iframe（仅此一次使用 window.postMessage，并校验 source）
+    this.iframe.contentWindow.postMessage(
+      { protocol: SANDBOX_PROTOCOL, channel: this.channel, type: "port-transfer" },
+      "*",
+      [this.messageChannel.port2],
+    );
+    // 移除 window 级监听（此后全部经 port 通信）
+    if (this.handler) {
+      window.removeEventListener("message", this.handler);
+      this.handler = undefined;
+    }
+  }
+
   private request(method: string, params: unknown): Promise<unknown> {
-    if (!this.iframe?.contentWindow) return Promise.reject(new Error("沙箱未启动"));
+    if (!this.port) return Promise.reject(new Error("沙箱未启动"));
     const id = ++this.seq;
     const envelope: SandboxEnvelope = {
       protocol: SANDBOX_PROTOCOL,
@@ -186,13 +216,23 @@ export class PluginSandboxHost {
         reject(new Error(`沙箱调用超时（${method}，${this.timeoutMs}ms）`));
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.iframe!.contentWindow!.postMessage(envelope, "*");
+      this.port!.postMessage(envelope);
     });
   }
 
-  private onMessage(event: MessageEvent): void {
-    // 来源窗口必须是本沙箱 iframe（不透明源下 origin 为 "null"，不能靠 origin 判断）
+  /** 初始 ready 握手（经 window.postMessage，校验 event.source） */
+  private onWindowMessage(event: MessageEvent): void {
     if (!this.iframe || event.source !== this.iframe.contentWindow) return;
+    const data = event.data;
+    if (!isSandboxEnvelope(data)) return;
+    if (data.channel !== this.channel) return;
+    if (data.kind === "event" && data.method === "ready") {
+      this.readyReceived = true;
+    }
+  }
+
+  /** MessageChannel 专属通道消息处理（建立后所有通信经此） */
+  private onPortMessage(event: MessageEvent): void {
     const data = event.data;
     if (!isSandboxEnvelope(data)) return;
     if (data.channel !== this.channel) return;
@@ -202,10 +242,6 @@ export class PluginSandboxHost {
       return;
     }
 
-    if (data.kind === "event" && data.method === "ready") {
-      this.readyReceived = true;
-      return;
-    }
     if (data.kind === "reply") {
       const call = this.pending.get(data.id);
       if (!call) return;
@@ -233,7 +269,7 @@ export class PluginSandboxHost {
         ok,
         ...(ok ? { result: payload } : { error: String(payload) }),
       };
-      this.iframe?.contentWindow?.postMessage(message, "*");
+      this.port?.postMessage(message);
     };
     void (async () => {
       try {

@@ -15,13 +15,33 @@ export { validateSaveFile, computeSaveChecksum } from "./save-validator";
 export type { ValidateOutcome } from "./save-validator";
 export {
   SNAPSHOT_INTERVAL_TURNS,
+  SNAPSHOT_KEEP_RECENT,
+  SNAPSHOT_MILESTONE_TURNS,
   classifySnapshotTrigger,
   createSnapshot,
   attachSnapshotPolicy,
   listSnapshots,
+  pruneSnapshots,
+  selectPrunedSnapshotIds,
 } from "./snapshot-manager";
-export type { SnapshotPolicyOptions } from "./snapshot-manager";
+export type { SnapshotPolicyOptions, PruneSnapshotsOptions } from "./snapshot-manager";
 export { deriveTurnCount, persistState, rollbackTimeline, createBranch } from "./timeline-manager";
-export { checkTimelineIntegrity, planRepair, repairTimeline } from "./integrity-service";
-export type { RepairPlan } from "./integrity-service";
+export { checkTimelineIntegrity, planRepair, repairTimeline, evaluateRepairExecutability } from "./integrity-service";
+export type { RepairPlan, RepairExecutability } from "./integrity-service";
+export {
+  resetAllLocalData,
+  estimateStorageUsage,
+  describeStorageUsage,
+  ensurePersistence,
+  describePersistence,
+  ensureHeadroom,
+} from "./maintenance-service";
+export type { ResetResult, PersistenceReport, HeadroomReport } from "./maintenance-service";
+export {
+  LOCAL_STORAGE_UPDATED_EVENT,
+  STORAGE_WARNING_EVENT,
+  notifyLocalStorageUpdated,
+  notifyStorageWarning,
+} from "./storage-events";
+export type { StorageWarningDetail } from "./storage-events";
 export { collectSaveFile, exportSaveJson, importSaveFile, saveService } from "./save-service";

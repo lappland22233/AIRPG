@@ -16,6 +16,8 @@ export interface EventTypeDefinition {
   defaultTier: EventPermissionTier;
   /** 是否不可逆（玩家死亡、唯一物品永久丢失等） */
   irreversible?: boolean;
+  /** 阶段六：仅系统/派生/作者操作发出的内部事件（AI 绝不得直接提议） */
+  systemOnly?: boolean;
 }
 
 const object = (properties: Record<string, JsonSchema>, required: string[] = []): JsonSchema => ({
@@ -326,6 +328,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   },
   {
     type: "WEEKLY_QUESTS_ROLLED",
+    systemOnly: true,
     description: "周任务刷新完成（weeklyWeekIndex 幂等标记）",
     payloadSchema: object(
       { weekIndex: num, fromWeekIndex: num, expiresAtWorldTime: num, questIds: idArray, expiredIds: idArray },
@@ -336,6 +339,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   },
   {
     type: "WEEKLY_QUEST_ASSIGNED",
+    systemOnly: true,
     description: "周任务自动接取（definition 为内联定义快照，随事件固化）",
     payloadSchema: object(
       {
@@ -474,6 +478,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   },
   {
     type: "PROMISE_FULFILLED",
+    systemOnly: true,
     description: "兑现承诺",
     payloadSchema: object({ promiseId: idStr, rewardGranted: bool }, ["promiseId"]),
     importance: "S",
@@ -481,6 +486,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   },
   {
     type: "PROMISE_BROKEN",
+    systemOnly: true,
     description: "违背承诺",
     payloadSchema: object({ promiseId: idStr }, ["promiseId"]),
     importance: "S",
@@ -488,6 +494,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   },
   {
     type: "RULESET_CHANGED",
+    systemOnly: true,
     description: "规则集变更",
     payloadSchema: object({ fromVersion: num, toVersion: num, changedBy: str, diffSummary: str }, ["fromVersion", "toVersion"]),
     importance: "S",
@@ -511,4 +518,10 @@ export function findCoreEventType(type: string): EventTypeDefinition | undefined
 export function eventTierOf(event: Pick<GameEvent, "type" | "payload">): EventPermissionTier {
   const def = findCoreEventType(event.type);
   return def?.defaultTier ?? "restricted";
+}
+
+/** 判定某个事件类型是否仅允许系统/引擎内部发出（AI 提议拦截依据） */
+export function isSystemOnlyEvent(type: string): boolean {
+  const def = findCoreEventType(type);
+  return def?.systemOnly === true;
 }

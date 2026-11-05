@@ -10,6 +10,16 @@
  */
 
 import type { JsonSchema } from "@/types";
+import { MAX_RELATION_DELTA } from "@/modules/engine/favorability";
+
+/**
+ * 旁白正文长度上限（字符）。Schema `maxLength` 与 output-validator 的截断判定
+ * 共用同一常量，避免 7900/8000 两处口径不一致。达到上限即视为可能被 Token 截断。
+ */
+export const NARRATION_MAX_LENGTH = 8000;
+
+/** 事件重要性等级（与引擎 `Importance`、记忆系统 importanceLevel 一致）。 */
+export const IMPORTANCE_LEVELS = ["S", "A", "B", "C"] as const;
 
 /** 事件提议：三个通道共用 */
 export const PROPOSED_EVENTS_SCHEMA: JsonSchema = {
@@ -26,7 +36,11 @@ export const PROPOSED_EVENTS_SCHEMA: JsonSchema = {
         description: "事件载荷（须符合事件类型 Schema）",
       },
       reason: { type: "string", minLength: 1 },
-      importance: { type: "number", minimum: 0, maximum: 1 },
+      importance: {
+        type: "string",
+        enum: [...IMPORTANCE_LEVELS],
+        description: "重要性等级：S=关键/不可逆，A=重要，B=一般，C=次要（也可写 0-1 数值，内部按阈值映射为等级）",
+      },
     },
     required: ["type", "payload", "reason"],
   },
@@ -78,7 +92,7 @@ const FAVOR_DELTA_SCHEMA: JsonSchema = {
     type: "object",
     properties: {
       characterId: { type: "string", description: "NPC 角色 ID（必须引用已存在角色）" },
-      delta: { type: "number", minimum: -20, maximum: 20, description: "变化幅度，建议小幅（±1~8）" },
+      delta: { type: "number", minimum: -MAX_RELATION_DELTA, maximum: MAX_RELATION_DELTA, description: `变化幅度，建议小幅（±1~8），上限 ±${MAX_RELATION_DELTA}` },
       reason: { type: "string", maxLength: 200, description: "变化理由（进日志与记忆）" },
     },
     required: ["characterId", "delta"],
@@ -89,14 +103,14 @@ const FAVOR_DELTA_SCHEMA: JsonSchema = {
 export const AI_NARRATION_SCHEMA: JsonSchema = {
   type: "object",
   properties: {
-    narration: { type: "string", minLength: 1, maxLength: 8000, description: "第三人称镜头叙述（不得包含人物台词）" },
+    narration: { type: "string", minLength: 1, maxLength: NARRATION_MAX_LENGTH, description: "第三人称镜头叙述（不得包含人物台词）" },
     proposedEvents: PROPOSED_EVENTS_SCHEMA,
     suggestedChoices: SUGGESTED_CHOICES_SCHEMA,
     continuityNotes: CONTINUITY_NOTES_SCHEMA,
     unresolvedQuestions: { type: "array", items: { type: "string" } },
   },
   required: ["narration", "proposedEvents"],
-  additionalProperties: true,
+  additionalProperties: false,
 };
 
 /** NPC agency proposes events without writing narration, so an empty narration is valid. */
@@ -104,7 +118,7 @@ export const AI_NPC_AGENCY_SCHEMA: JsonSchema = {
   ...AI_NARRATION_SCHEMA,
   properties: {
     ...AI_NARRATION_SCHEMA.properties,
-    narration: { type: "string", maxLength: 8000, description: "NPC 自主行动不生成旁白；允许为空字符串" },
+    narration: { type: "string", maxLength: NARRATION_MAX_LENGTH, description: "NPC 自主行动不生成旁白；允许为空字符串" },
   },
 };
 
@@ -129,7 +143,7 @@ export const AI_DIALOGUE_SCHEMA: JsonSchema = {
     suggestedChoices: SUGGESTED_CHOICES_SCHEMA,
   },
   required: ["lines"],
-  additionalProperties: true,
+  additionalProperties: false,
 };
 
 /** Dialog interaction agent: structured world events and player-confirmable actions only. */
@@ -147,7 +161,7 @@ export const AI_INTERACTION_SCHEMA: JsonSchema = {
 export const AI_STORY_RESPONSE_SCHEMA: JsonSchema = {
   type: "object",
   properties: {
-    narration: { type: "string", minLength: 1, maxLength: 8000, description: "叙事文本" },
+    narration: { type: "string", minLength: 1, maxLength: NARRATION_MAX_LENGTH, description: "叙事文本" },
     dialogue: {
       type: "array",
       description: "NPC 对话（characterId 必须引用已存在角色）",
@@ -168,7 +182,7 @@ export const AI_STORY_RESPONSE_SCHEMA: JsonSchema = {
     favorDelta: FAVOR_DELTA_SCHEMA,
   },
   required: ["narration", "proposedEvents"],
-  additionalProperties: true,
+  additionalProperties: false,
 };
 
 /** 尝试从模型输出中提取 JSON（处理 ```json 包裹与前后杂质） */
@@ -184,4 +198,91 @@ export function extractJsonPayload(raw: string): string {
     return trimmed.slice(start, end + 1);
   }
   return trimmed;
+}
+
+/** 去掉对象/数组结尾多余的逗号（`{"a":1,}` → `{"a":1}`），模型最常见的坏格式之一。 */
+export function stripTrailingCommas(text: string): string {
+  return text.replace(/,\s*([}\]])/g, "$1");
+}
+
+/**
+ * 截断补全：模型输出被 Token 上限截断时，JSON 常常缺少收尾的引号/括号。
+ * 逐字符扫描（跳过字符串内部），统计未闭合的 `{`/`[`，必要时补一个 `null`
+ * 占位再按栈顺序补齐闭合符，尽力把被截断的对象还原成可解析的 JSON。
+ */
+export function repairTruncatedJson(text: string): string {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; continue; }
+    if (ch === "{" || ch === "[") { stack.push(ch); continue; }
+    if (ch === "}" || ch === "]") stack.pop();
+  }
+  let repaired = text;
+  if (inString) repaired += '"';
+  // 悬空的 `:`（值被截断）先补一个 null，避免生成 `{"a":}` 这类非法结构；
+  // 悬空的 `,` 直接删除（尾逗号）。
+  const trimmedEnd = repaired.replace(/\s+$/, "");
+  if (trimmedEnd.endsWith(":")) repaired += "null";
+  else if (trimmedEnd.endsWith(",")) repaired = repaired.replace(/,\s*$/, "");
+  for (let i = stack.length - 1; i >= 0; i--) repaired += stack[i] === "{" ? "}" : "]";
+  return repaired;
+}
+
+/**
+ * 宽容解析模型 JSON：去围栏/截取 → 直接解析 → 修尾逗号 → 截断补全。
+ * 与 trade-service 的既有宽容实现共享；全部失败时抛错（消息以 `invalid json` 开头）。
+ */
+export function parseJsonPayload(raw: string): unknown {
+  const extracted = extractJsonPayload(raw);
+  const stripped = stripTrailingCommas(extracted);
+  const candidates = [extracted, stripped, repairTruncatedJson(stripped)];
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate);
+    } catch {
+      /* 继续尝试下一种修复 */
+    }
+  }
+  // 退一步：直接从原文首个 { 到末个 } 截取后再修尾逗号（extractJsonPayload 之外的兜底）。
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const sliced = stripTrailingCommas(raw.slice(start, end + 1));
+    for (const candidate of [sliced, repairTruncatedJson(sliced)]) {
+      try {
+        return JSON.parse(candidate);
+      } catch {
+        /* 失败 */
+      }
+    }
+  }
+  throw new Error("invalid json");
+}
+
+/**
+ * JSON 结构完整性判定：去围栏/修尾逗号后仍无法直接解析、但截断补全后能解析
+ * → 说明原文被 Token 上限截断（缺少收尾括号）。仅尾逗号等格式瑕疵不算截断。
+ */
+export function detectTruncatedPayload(raw: string): boolean {
+  const extracted = stripTrailingCommas(extractJsonPayload(raw));
+  try {
+    JSON.parse(extracted);
+    return false;
+  } catch {
+    /* 需要截断补全才能解析→疑似截断 */
+  }
+  try {
+    JSON.parse(repairTruncatedJson(extracted));
+    return true;
+  } catch {
+    return false;
+  }
 }

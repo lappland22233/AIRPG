@@ -2,17 +2,12 @@
  * 物品实例仓库。
  */
 
-import type { ItemInstance, WorldId } from "@/types";
-import { BaseRepository } from "./base-repository";
+import type { ItemInstance } from "@/types";
+import { TimelineScopedRepository } from "./timeline-scoped-repository";
 
-export class ItemsRepository extends BaseRepository<ItemInstance> {
+export class ItemsRepository extends TimelineScopedRepository<ItemInstance> {
   constructor() {
     super("items");
-  }
-
-  async byTimeline(worldId: WorldId, timelineId: string): Promise<ItemInstance[]> {
-    const all = await this.byIndex("worldId", worldId);
-    return all.filter((i) => i.timelineId === timelineId);
   }
 }
 

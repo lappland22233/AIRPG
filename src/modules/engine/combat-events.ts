@@ -1,6 +1,7 @@
 /** 战斗伤害与击败事实。新事件固定结算方式，重放不读取后来修改的世界规则。 */
 import type { CharacterState, GameEvent, ProposedEvent } from "@/types";
 import type { CombatMode, CombatState } from "@/types/combat-session";
+import { isFiniteNumber } from "@/utils/safe-num";
 import type { GameState } from "./game-state";
 import { applyEvent, cloneGameState } from "./game-state";
 
@@ -25,7 +26,8 @@ export function buildDamageEvents(
 ): ProposedEvent[] {
   const target = state.characters.get(targetId);
   if (!target) throw new Error(`伤害目标不存在：${targetId}`);
-  const damage = Math.max(0, Math.floor(amount));
+  // P0 NaN 防御：非有限数的 amount 视为 0（拒绝产生 NaN 伤害事件）
+  const damage = isFiniteNumber(amount) ? Math.max(0, Math.floor(amount)) : 0;
   const defeatMode = combatDefeatMode(state, options.combatMode);
   const reason = options.reason ?? options.damageType;
   const events: ProposedEvent[] = [{

@@ -14,12 +14,14 @@ export async function writeRequestLog(
   entry: Omit<RequestLog, "id" | "requestId" | "createdAt">,
 ): Promise<RequestLog> {
   const now = Date.now();
-  const suffix = Math.random().toString(36).slice(2, 8);
+  // C15：用 crypto.randomUUID 取代 `Date.now()+Math.random(6位)`——同一毫秒内的并发写入
+  // （多通道/多 Agent）会碰撞出相同 id，导致 IndexedDB 主键冲突与日志互相覆盖。
+  const uuid = crypto.randomUUID();
   const log: RequestLog = {
     ...entry,
     diagnostics: entry.diagnostics,
-    id: `req_${now}_${suffix}`,
-    requestId: `req_${now}_${suffix}`,
+    id: `req_${uuid}`,
+    requestId: `req_${uuid}`,
     createdAt: now,
   };
   try {

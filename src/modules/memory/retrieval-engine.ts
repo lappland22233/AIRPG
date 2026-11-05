@@ -1,5 +1,5 @@
 /**
- * 检索引擎：五维加权评分 + TopK + 可解释结果（调试面板"为什么检索到这些记忆"）。
+ * 检索引擎：五维加权评分 + TopK + 可解释结果（调试面板“为什么检索到这些记忆”）。
  * score = 0.30×relevance + 0.25×importance + 0.20×recency + 0.15×causalRelevance + 0.10×entityMatch
  */
 
@@ -25,18 +25,27 @@ export function scoreMemory(
   query: RetrievalQuery,
   keywordHits: Map<string, number>,
   weights: RetrievalWeights,
+  /** 预计算的唯一查询 token 数（避免每次重新分词） */
+  uniqueQueryTokenCount?: number,
 ): RetrievalHit["breakdown"] {
-  // 相关性：关键词命中比例（查询 token 中命中该记忆的比例）
-  const queryTokens = InvertedIndex.tokenize(query.keywords.join(" "));
+  // 相关性：唯一 token 覆盖率（防中文 bigram 饱和）
+  const queryTokenCount = uniqueQueryTokenCount ?? new Set(InvertedIndex.tokenize(query.keywords.join(" "))).size;
   const hits = keywordHits.get(memory.id) ?? 0;
-  const relevance = queryTokens.length > 0 ? Math.min(1, hits / Math.max(3, queryTokens.length * 0.3)) : 0;
+  const relevance = queryTokenCount > 0 ? Math.min(1, hits / Math.max(2, queryTokenCount * 0.4)) : 0;
 
   // 重要性：连续值
   const importance = Math.min(1, Math.max(0, memory.importance));
 
-  // validFrom 与 currentWorldTime 均为世界时间（分钟）。旧调用者未提供时使用中性分数。
-  const recency = query.currentWorldTime === undefined ? 0.5
-    : 1 - normalize01(Math.max(0, query.currentWorldTime - memory.validFrom), 0, 60 * 24 * 30);
+  // recency：自适应窗口（根据索引中记忆的 validFrom 范围动态调整，而非固定 30 天）
+  let recency: number;
+  if (query.currentWorldTime === undefined) {
+    recency = 0.5;
+  } else {
+    const age = Math.max(0, query.currentWorldTime - memory.validFrom);
+    // 自适应窗口：以查询中提供的 adaptiveRecencyWindow 为准，缺省 30 天
+    const window = query.adaptiveRecencyWindow ?? (60 * 24 * 30);
+    recency = 1 - normalize01(age, 0, window);
+  }
 
   // 因果相关：与当前场景实体/任务的关联（同主体或同任务）
   const sceneIds = new Set([...query.entityIds, ...query.questIds, ...query.locationIds]);
@@ -59,9 +68,22 @@ export function retrieve(
   weights: RetrievalWeights = DEFAULT_WEIGHTS,
 ): RetrievalResult {
   const startedAt = Date.now();
+  // 分词一次，复用于 keywordHits 和 scoreMemory
+  const queryTokens = InvertedIndex.tokenize(query.keywords.join(" "));
+  const uniqueTokenCount = new Set(queryTokens).size;
   const keywordHits = index.keywordSearch(query.keywords);
-  const candidates = index.candidates(query);
+  // candidates 复用 keywordHits（不重复查询倒排索引）
+  const candidates = index.candidatesWithHits(query, keywordHits);
   const excluded: RetrievalResult["excluded"] = [];
+
+  // 自适应 recency 窗口：取索引中记忆 validFrom 的范围
+  const allMemories = index.all();
+  let adaptiveWindow = 60 * 24 * 30; // 默认 30 天
+  if (allMemories.length > 1 && query.currentWorldTime !== undefined) {
+    const minValidFrom = Math.min(...allMemories.map((m) => m.validFrom));
+    const span = Math.max(1, query.currentWorldTime - minValidFrom);
+    adaptiveWindow = Math.max(60 * 24 * 7, Math.min(60 * 24 * 365, span * 1.2));
+  }
 
   const scored: RetrievalHit[] = [];
   for (const memory of candidates) {
@@ -73,7 +95,12 @@ export function retrieve(
       excluded.push({ memoryId: memory.id, reason: "已过有效期" });
       continue;
     }
-    const breakdown = scoreMemory(memory, query, keywordHits, weights);
+    // currentSeq 过滤：排除来源事件 seq > currentSeq 的记忆（未来记忆）
+    if (query.currentSeq !== undefined && query.currentSeq > 0 && memory.sourceSeq !== undefined && memory.sourceSeq > query.currentSeq) {
+      excluded.push({ memoryId: memory.id, reason: `来源事件 seq(${memory.sourceSeq}) 超过当前 seq(${query.currentSeq})` });
+      continue;
+    }
+    const breakdown = scoreMemory(memory, { ...query, adaptiveRecencyWindow: adaptiveWindow }, keywordHits, weights, uniqueTokenCount);
     const score =
       weights.relevance * breakdown.relevance +
       weights.importance * breakdown.importance +

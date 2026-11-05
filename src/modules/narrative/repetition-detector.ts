@@ -3,6 +3,8 @@
  * 定位：质量控制信号——不把常见词重复误判为整段剧情重复。
  */
 
+import { hasStatefulEvent } from "./shared/stateful-events";
+
 export interface NarrativeSample {
   turnId: string;
   narration: string;
@@ -72,6 +74,58 @@ export function openingPattern(text: string): string {
 /** 环境描写关键词（用于环境重复检测） */
 const ENV_KEYWORDS = ["雾", "风", "光", "影", "气味", "声音", "潮湿", "寒冷", "炎热", "寂静", "夜空", "黄昏", "清晨"];
 
+/** 台词样本的归一化截断长度（口头禅/复读检测只需前缀，避免整段文本进 key） */
+const NPC_LINE_KEY_LENGTH = 24;
+
+/**
+ * NPC 行为样本编码：`角色ID:归一化动作`。
+ *
+ * npc_behavior_repeat 依赖字符串精确匹配，因此**当前回合样本（ai-service）与历史样本
+ * （store 回灌的 narrativeHistory）必须使用同一编码**，否则检测等于死代码。
+ * 动作侧（NPC 决策事件类型）与台词侧（归一化前缀）共用此编码。
+ */
+export function npcActionKey(characterId: string, action: string, maxLength = NPC_LINE_KEY_LENGTH): string {
+  const normalized = normalizeText(action).slice(0, Math.max(1, maxLength));
+  if (!characterId || !normalized) return "";
+  return `${characterId}:${normalized}`;
+}
+
+/** 本轮 NPC 行为样本采集入参 */
+export interface NpcActionSource {
+  /** 对白通道的台词（按角色归因） */
+  dialogue?: Array<{ characterId?: string; text?: string }> | null;
+  /** NPC 自主决策产生的事件（actorId 为 NPC 时计为该角色的行为） */
+  npcEvents?: Array<{ actorId?: string; type?: string }> | null;
+  /** 已知 NPC 的 id 集合；给出时用于过滤 actorId 非 NPC 的事件（如玩家） */
+  npcIds?: ReadonlySet<string> | null;
+  /** 台词最小长度（过短的口头语不构成行为样本，默认 6） */
+  minLineLength?: number;
+}
+
+/**
+ * 从对白 lines 与 NPC 决策事件回填 `{characterId, action}` 样本，
+ * 使 npc_behavior_repeat 检测在 Agent 运行时真正生效（#23 接线）。
+ * 返回值已去重、剔除空 key，顺序确定（先事件后台白）。
+ */
+export function collectNpcActions(source: NpcActionSource): string[] {
+  const minLineLength = source.minLineLength ?? 6;
+  const keys: string[] = [];
+  for (const event of source.npcEvents ?? []) {
+    const actorId = event.actorId;
+    if (!actorId || !event.type) continue;
+    if (source.npcIds && !source.npcIds.has(actorId)) continue;
+    const key = npcActionKey(actorId, event.type);
+    if (key) keys.push(key);
+  }
+  for (const line of source.dialogue ?? []) {
+    const text = line.text ?? "";
+    if (!line.characterId || text.trim().length < minLineLength) continue;
+    const key = npcActionKey(line.characterId, text);
+    if (key) keys.push(key);
+  }
+  return [...new Set(keys)];
+}
+
 export interface DetectorOptions {
   /** 近重复阈值（0-1） */
   nearDuplicateThreshold?: number;
@@ -79,6 +133,8 @@ export interface DetectorOptions {
   windowSize?: number;
   /** 连续无状态变化回合数阈值（停滞） */
   stagnationThreshold?: number;
+  /** 判定剧情重复所需的连续相同事件组合回合数（含当前回合，默认 3） */
+  plotRepeatRuns?: number;
 }
 
 export function detectRepetition(
@@ -142,35 +198,38 @@ export function detectRepetition(
         againstTurnId: past.turnId,
       });
     }
-    // 6. 剧情事件重复（相同事件类型组合）
-    if (
-      current.eventTypes.length > 0 &&
-      current.eventTypes.length === past.eventTypes.length &&
-      current.eventTypes.every((t, i) => t === past.eventTypes[i])
-    ) {
+  }
+
+  // 6. 剧情事件重复：要求“含当前回合在内连续 ≥N 回合（默认 3）事件组合完全相同”，
+  // 避免仅相邻两回合巧合相同就误报。
+  const plotRepeatRuns = options.plotRepeatRuns ?? 3;
+  if (current.eventTypes.length > 0) {
+    const sameCombo = (sample: NarrativeSample) =>
+      sample.eventTypes.length === current.eventTypes.length &&
+      sample.eventTypes.every((t, i) => t === current.eventTypes[i]);
+    const runIds: string[] = [];
+    for (let i = recent.length - 1; i >= 0; i--) {
+      if (!sameCombo(recent[i])) break;
+      runIds.unshift(recent[i].turnId);
+    }
+    const runLength = runIds.length + 1; // + 当前回合
+    if (runLength >= plotRepeatRuns) {
       findings.push({
         kind: "plot_repeat",
         similarity: 0.7,
-        detail: `事件组合与第 ${past.turnId} 回合相同：${current.eventTypes.join("+")}`,
-        againstTurnId: past.turnId,
+        detail: `连续 ${runLength} 回合事件组合相同：${current.eventTypes.join("+")}（回合 ${runIds.join("、")}）`,
+        againstTurnId: runIds[runIds.length - 1],
       });
     }
   }
 
   // 7. 无实质进展（连续多轮无状态变化事件）
-  const statefulTypes = new Set([
-    "PLAYER_MOVED", "ITEM_ACQUIRED", "ITEM_REMOVED", "GOLD_CHANGED", "DAMAGE_APPLIED", "CHARACTER_DIED",
-    "QUEST_ACCEPTED", "QUEST_STAGE_CHANGED", "QUEST_COMPLETED", "QUEST_FAILED", "RELATION_CHANGED",
-    "FACTION_REPUTATION_CHANGED", "NPC_LEARNED_FACT", "PROMISE_MADE", "LEVEL_UP",
-    "NPC_MOVED", "COMPANION_RECRUITED", "COMPANION_DISMISSED", "ITEM_CONSUMED",
-  ]);
   let stagnant = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    const hasStateChange = history[i].eventTypes.some((t) => statefulTypes.has(t));
-    if (hasStateChange) break;
+    if (hasStatefulEvent(history[i].eventTypes)) break;
     stagnant += 1;
   }
-  const currentHasStateChange = current.eventTypes.some((t) => statefulTypes.has(t));
+  const currentHasStateChange = hasStatefulEvent(current.eventTypes);
   if (!currentHasStateChange) stagnant += 1;
   if (stagnant >= stagnationLimit) {
     findings.push({
@@ -180,8 +239,20 @@ export function detectRepetition(
     });
   }
 
-  // 综合重复度（取最高相似度，加权累加封顶 1）
-  const overall = Math.min(1, findings.reduce((max, f) => Math.max(max, f.similarity), 0));
+  // 综合重复度：按 finding 权重加权累加并封顶 1（identical_text 视为满权重）。
+  const KIND_WEIGHTS: Record<RepetitionFinding["kind"], number> = {
+    identical_text: 1,
+    near_duplicate: 1,
+    no_progress: 0.6,
+    environment_repeat: 0.3,
+    npc_behavior_repeat: 0.3,
+    opening_repeat: 0.25,
+    plot_repeat: 0.35,
+  };
+  const overall = Math.min(
+    1,
+    findings.reduce((acc, f) => acc + f.similarity * KIND_WEIGHTS[f.kind], 0),
+  );
   return {
     overall,
     findings,

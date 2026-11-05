@@ -116,7 +116,11 @@ export async function rollbackTimeline(
   const turnCount = deriveTurnCount(kept);
   const lastSeq = kept.reduce((max, e) => Math.max(max, e.seq), 0);
   const staleSnapshots = snapshots.filter((s) => s.seq > targetSeq);
-  const staleNarrative = narrative.filter((entry) => entry.seq > targetSeq);
+  // 叙事删除改按被回档回合的 turnId 集合精确删除（避免 seq 复用导致无事件回合旁白残留）
+  const removedTurnIds = new Set(removed.map((e) => e.turnId).filter(Boolean));
+  const staleNarrative = narrative.filter(
+    (entry) => removedTurnIds.has(entry.turnId) || entry.seq > targetSeq,
+  );
   const candidates = snapshots.filter((s) => s.seq <= lastSeq).sort((a, b) => b.seq - a.seq);
 
   // Prepare the restored state before touching persistent data. All deletes,

@@ -86,11 +86,10 @@
 
 ## 2026-10-18 审查修复后仍然存在的结构性事项
 
-- **模块依赖环**：`engine ⇄ ai` 仍为值级双向依赖（`engine/proposal-verifier` 复用 `ai/output-validator.checkReferences`；`ai/*` 大量引用 engine 注册表与状态类型）。`engine ⇄ relations` 亦为双向（6 处 engine → `relations/favorability`，`relations/greetings` → `engine/time-engine`）。未做契约层拆分。
+- **模块依赖（环已解开，契约层未拆）**：`engine → ai`、`engine → relations` 的反向导入已移除——`engine/proposal-verifier` 自带 `checkReferences`（`ai/output-validator` 反过来从它导入），`relations/favorability` 仅转发 `engine/favorability`。依赖现为单向 `ai → engine`、`relations → engine`；但 ai 仍直接引用 engine 的具体模块（game-state / proposal-verifier / event-type-registry 等），拆成独立契约层的工作尚未完成。
 - **store 未拆分**：`app/stores/game.ts` 仍同时承担回合编排、AI 提议落地、叙事生成与 UI 快照；`turnId` 字典序契约和 `startingGold` 常量仍在 store 内。`game-proposals.ts` / `game-narration.ts` 的拆分尚未进行。
 - **长函数/长文件**：`game-state.applyEvent`（约 430 行 switch）、`AiService.generate`（约 190 行）、`turn-pipeline.ts`（约 800 行）、`game.ts`、`SaveView.vue` / `GameView.vue` 仍未拆分。
-- **待核查的冗余**：`RecordingRandom` 和部分插件 UI 注册表辅助方法暂无生产调用。用量统计辅助函数和数据库迁移链已接线，不属于未实现项。
-- **`relationships` 对象仓库**：`schema.ts` 中声明但没有任何读写方（空 store），删除需要数据库版本迁移，暂保留并在此声明。
+- **待核查的冗余**：部分插件 UI 注册表辅助方法暂无生产调用。用量统计辅助函数和数据库迁移链已接线，不属于未实现项。
 - **可访问性未全量核验**：`global.css` 已有 `:focus-visible` 与 `prefers-reduced-motion` 降级；但 `GameView` / `CharacterView` / `InventoryView` / `QuestView` / `MapView` / `RelationshipsView` / `JournalView` 仍缺 `aria-*` / `<label>` 覆盖，未按 Web Interface Guidelines 逐条审核（对比度、键盘路径、焦点管理、响应式断点）。
 - **魔法数字仍有残留**：fixpoint 上界已命名为 `MAX_DERIVE_ITERATIONS`，但好感度上限、topK 默认值、重试策略、`startingGold` 等仍以字面量分散在多处。
 
@@ -138,10 +137,10 @@
 
 ## 存档
 
-- 存档存于当前浏览器 IndexedDB；清理浏览器数据会丢失本地存档，请导出备份。
+- 存档存于当前浏览器 IndexedDB；清理浏览器数据会丢失本地存档，请导出备份。浏览器在存储压力下也可能自主清除（evict）本 origin 的 IndexedDB，无需用户操作。
 - 导出格式为 v4，包含该世界的全部时间线，可导入并迁移旧版存档。旧版导出仅含所选时间线的历史，导入时会提示并跳过缺少历史的其他时间线；v4 文件不能由旧版程序导入。导入副本会重映射时间线、事件、记忆与快照来源引用，原存档和原快照摘要保持不变。
-- 导入为九步校验：除结构/摘要/世界定义/事件链/引用/状态一致性外，还会逐条校验事件载荷 Schema 并在内存里试重放整条时间线；写入按「已写主键清单」记账，任一步失败即删除本次写入（不留下「合法前缀 + 无状态头」的半完成存档）。
-- 插件的导入数据有硬限额：单值 64KB、单插件 200 键、总计 2000 键 / 2MB，且插件标识与键不得为空、含冒号或超长（主键为 `插件ID:键` 朴素拼接，禁止冒号以防跨插件覆盖）。超出即拒绝导入。
+- 导入为九步校验：除结构/摘要/世界定义/事件链/引用/状态一致性外，还会逐条校验事件载荷 Schema 并在内存里试重放整条时间线；写入按「已写主键清单」记账，失败时按清单尽力回滚（倒序删除本次写入的记录）；回滚本身若再失败仅记录错误、可能残留部分数据，并非保证原子删除。
+- 插件的导入数据有硬限额：单值 64KB、单插件 200 键、总计 2000 键 / 2MB、最多 50 个插件命名空间；插件标识须匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`（不含冒号），键不得为空或超过 128 字符。主键为 `JSON.stringify([worldId, pluginId, key])` 复合键（旧全局记录仍用 `插件ID:键`），键中含冒号不再导致命名空间碰撞。超出即拒绝导入。
 - `redacted` 插件数据策略现已接入完整脱敏链路：支持插件通过 `redactSaveData` 钩子或 `registerSaveRedactor` API 提供细粒度脱敏；若插件未提供，宿主将执行默认安全脱敏（递归检测敏感键并打码为 `[REDACTED]`），同时完整保留正常的等级、解锁与进度等游戏数据。
 - 导入不支持外链插件的自动安装。
 

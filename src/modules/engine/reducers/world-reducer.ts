@@ -1,5 +1,6 @@
 import { uuid } from "@/db/uuid";
 import type { GameEvent, LocationConnection, LocationDefinition } from "@/types";
+import { isFiniteNumber } from "@/utils/safe-num";
 import { clamp } from "../attribute-calculator";
 import { createNpcCharacter } from "../character-factory";
 import type { GameState } from "../game-state";
@@ -93,6 +94,9 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
         runtime.visitedCount += 1;
         runtime.lastVisitedAt = state.worldTime;
         runtime.occurredEventIds.push(event.id);
+        if (runtime.occurredEventIds.length > 100) {
+          runtime.occurredEventIds = runtime.occurredEventIds.slice(-100);
+        }
       }
       return true;
     }
@@ -162,6 +166,9 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
         runtime.visitedCount += 1;
         runtime.lastVisitedAt = state.worldTime;
         runtime.occurredEventIds.push(event.id);
+        if (runtime.occurredEventIds.length > 100) {
+          runtime.occurredEventIds = runtime.occurredEventIds.slice(-100);
+        }
       }
       // 队伍跟随：玩家移动时队伍成员同行（归约期同步 = 确定性重放一致；
       // 不为每个队友单独写事件以免日志膨胀——队伍成员集合本身也在事件日志里，
@@ -178,6 +185,8 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
     case "FACTION_REPUTATION_CHANGED": {
       const factionId = String(p.factionId);
       const before = state.factionRelations[factionId] ?? 0;
+      // P0 NaN 防御：非有限数的 delta 跳过事件，杜绝阵营关系 NaN 永久污染
+      if (!isFiniteNumber(Number(p.delta))) return true;
       state.factionRelations[factionId] = clamp(before + Number(p.delta), -100, 100);
       return true;
     }
@@ -220,6 +229,12 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
     case "PROMISE_BROKEN": {
       const promise = state.promises.find((x) => x.id === String(p.promiseId));
       if (promise) promise.status = event.type === "PROMISE_FULFILLED" ? "fulfilled" : "broken";
+      // 阶段五长局优化：保留全部 pending，已结算承诺保留最新 50 条，防止长局无界堆积
+      const settled = state.promises.filter((x) => x.status !== "pending");
+      if (settled.length > 50) {
+        const keepSettledIds = new Set(settled.slice(-50).map((x) => x.id));
+        state.promises = state.promises.filter((x) => x.status === "pending" || keepSettledIds.has(x.id));
+      }
       return true;
     }
     case "PLAYER_INTENT_DECLARED":

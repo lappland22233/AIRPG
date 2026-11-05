@@ -53,6 +53,7 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
         }
         instance.ownerId = ownerId;
         instance.history.push({ eventId: event.id, note: `从 ${p.transferFrom} 接收`, at: state.worldTime });
+        if (instance.history.length > 50) instance.history = instance.history.slice(-50);
         c.inventory.push({ itemId, instanceId, quantity: 1, ...(instance.durability === undefined ? {} : { durability: instance.durability }) });
         return true;
       }
@@ -90,6 +91,7 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
       if (inst) {
         inst.quantity += quantity;
         inst.history.push({ eventId: event.id, note: "追加", at: state.worldTime });
+        if (inst.history.length > 50) inst.history = inst.history.slice(-50);
       } else {
         state.itemInstances.set(instanceId, {
           id: instanceId,
@@ -138,6 +140,7 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
         if (instance.durability === undefined && slot.durability !== undefined) instance.durability = slot.durability;
         instance.ownerId = null;
         instance.history.push({ eventId: event.id, note: `转交 ${p.transferTo}`, at: state.worldTime });
+        if (instance.history.length > 50) instance.history = instance.history.slice(-50);
         return true;
       }
       let remaining = quantity;

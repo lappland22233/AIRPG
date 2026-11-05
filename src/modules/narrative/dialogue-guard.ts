@@ -91,6 +91,27 @@ export function cleanDialogueText(text: string, maxLength = MAX_LINE_LENGTH): st
   return clampLine(out, Number.isSafeInteger(maxLength) && maxLength > 0 ? Math.min(maxLength, MAX_DIALOGUE_CHARACTERS) : MAX_LINE_LENGTH);
 }
 
+/** 情绪白名单（统一净化：去标点+截断+白名单） */
+const EMOTION_WHITELIST = new Set([
+  "平静", "愤怒", "悲伤", "喜悦", "恐惧", "惊讶", "厌恶", "期待",
+  "冷淡", "温柔", "焦虑", "兴奋", "疲惫", "警觉", "困惑", "坚定",
+  "得意", "尴尬", "心疼", "无奈", "敷衍", "认真",
+]);
+
+/** 统一净化 emotion：去标点 + 截断 + 白名单校验 */
+function sanitizeEmotion(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw.replace(/[\s\p{P}\p{S}]/gu, "").slice(0, 4);
+  if (!cleaned) return undefined;
+  // 白名单匹配：完全命中或前缀命中
+  if (EMOTION_WHITELIST.has(cleaned)) return cleaned;
+  for (const emotion of EMOTION_WHITELIST) {
+    if (emotion.startsWith(cleaned) || cleaned.startsWith(emotion)) return emotion;
+  }
+  // 未命中白名单：保留截断后的原始值（不强制丢弃，模型可能产出合理的新情绪）
+  return cleaned;
+}
+
 /** 批量清洗（不读权威状态；单次模式也可用） */
 export function cleanDialogueLines(lines: DialogueLine[], maxLength = MAX_LINE_LENGTH): DialogueLine[] {
   const out: DialogueLine[] = [];
@@ -101,7 +122,7 @@ export function cleanDialogueLines(lines: DialogueLine[], maxLength = MAX_LINE_L
     const key = normalizeText(text);
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    const emotion = (line.emotion ?? "").replace(/[。！？，、\s]/g, "").slice(0, 8);
+    const emotion = sanitizeEmotion(line.emotion);
     out.push({ characterId: line.characterId, text, ...(emotion ? { emotion } : {}) });
   }
   return out;
@@ -152,6 +173,7 @@ function echoScore(line: string, narration: string): number {
  * 与最近同角色台词相似 → 纯套话。
  *
  * 逐条剔除，不整批拒绝：坏一条不该让整段对白消失。
+ * 注意：不再二次清洗 text（清洗幂等化，避免 stripSpeakerPrefix 吃掉正文）。
  */
 export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerification {
   const player = findPlayer(input.state);
@@ -161,7 +183,8 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
   const usedSpeakers = new Set<string>();
 
   for (const line of input.lines) {
-    let cleaned = cleanDialogueText(line.text ?? "", input.maxCharacters);
+    // 不二次清洗：输入应已经过 cleanDialogueLines 处理
+    const cleaned = (line.text ?? "").trim();
     const redirectedRefusal = !!input.state.world.godMode?.enabled && GOD_DIRECT_REFUSAL.test(cleaned);
     if (!cleaned) {
       rejected.push({ line, reason: "台词为空或是纯动作/套话" });
@@ -196,8 +219,15 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
     if (redirectedRefusal) {
       const recent = input.recentLines?.[speaker.id] ?? [];
       const alternatives = GOD_COOPERATIVE_LINES.map((text) => cleanDialogueText(text, input.maxCharacters));
-      cleaned = alternatives.find((text) => echoScore(text, input.narration) < 0.5 &&
+      const replacement = alternatives.find((text) => echoScore(text, input.narration) < 0.5 &&
         !recent.some((past) => jaccard(ngrams(text), ngrams(past)) >= 0.7)) ?? alternatives[0];
+      usedSpeakers.add(speaker.id);
+      accepted.push({
+        characterId: speaker.id,
+        text: replacement,
+        ...(sanitizeEmotion(line.emotion) ? { emotion: sanitizeEmotion(line.emotion)! } : {}),
+      });
+      continue;
     }
     const echo = echoScore(cleaned, input.narration);
     if (echo >= 0.5) {
@@ -214,7 +244,7 @@ export function verifyDialogueLines(input: VerifyDialogueInput): DialogueVerific
     accepted.push({
       characterId: speaker.id,
       text: cleaned,
-      ...(line.emotion ? { emotion: line.emotion } : {}),
+      ...(sanitizeEmotion(line.emotion) ? { emotion: sanitizeEmotion(line.emotion)! } : {}),
     });
   }
 

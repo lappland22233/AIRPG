@@ -19,7 +19,7 @@ test("AI 配置：新建 → 保存 → 列表显示", async ({ page }) => {
   await page.locator("#cfg-dialogue-length").fill("600");
   await page.locator("#cfg-maxout-interaction").fill("12000");
   await page.locator("#cfg-maxout-dialogue").fill("5000");
-  await page.locator("#cfg-provider").fill("openai-compatible");
+  await page.locator("#cfg-provider").selectOption("openai-compatible");
   await page.locator("#cfg-model").fill("gpt-test-model");
   await page.locator("#cfg-base").fill("https://api.example.com/v1");
   await page.locator("#cfg-key").fill("sk-e2e-test-key-123456");

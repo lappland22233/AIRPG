@@ -151,15 +151,18 @@ describe("摘要器", () => {
 
   it("摘要保留 S 级关键事实且可追溯", () => {
     const summary = summarizeEvents({ worldId: "w1", timelineId: "main", events: history.events, createdAt: Date.now() });
-    expect(summary.keyFacts.length).toBeGreaterThan(0);
-    const verification = verifySummary(summary, history.events);
+    // summarizeEvents 现在对空事件返回 null（B10），非空输入必须产出摘要
+    expect(summary).not.toBeNull();
+    expect(summary!.keyFacts.length).toBeGreaterThan(0);
+    const verification = verifySummary(summary!, history.events);
     expect(verification.ok).toBe(true);
   });
 
   it("摘要引用不存在事件时校验失败", () => {
     const summary = summarizeEvents({ worldId: "w1", timelineId: "main", events: history.events, createdAt: Date.now() });
-    summary.sourceEventIds.push("ghost-event");
-    const verification = verifySummary(summary, history.events);
+    expect(summary).not.toBeNull();
+    summary!.sourceEventIds.push("ghost-event");
+    const verification = verifySummary(summary!, history.events);
     expect(verification.ok).toBe(false);
     expect(verification.problems[0]).toContain("不存在");
   });
@@ -294,7 +297,7 @@ describe("冲突检查器", () => {
 
   it("不可逆事件提议与世界规则冲突时被拒绝", () => {
     const report = checkConflicts(
-      { narration: "你死了。", proposedEvents: [{ type: "CHARACTER_DIED", payload: { characterId: "player-1", cause: "剧情杀" }, reason: "戏剧", importance: 0.99 }] },
+      { narration: "你死了。", proposedEvents: [{ type: "CHARACTER_DIED", payload: { characterId: "player-1", cause: "剧情杀" }, reason: "戏剧", importance: "S" }] },
       stateWithDeadNpc(),
     );
     expect(report.conflicts.some((c) => c.kind === "irreversible_conflict")).toBe(true);

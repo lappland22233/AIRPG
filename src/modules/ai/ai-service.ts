@@ -18,10 +18,12 @@ import { narrationLengthTarget } from "./prompts/shared";
 import { computeNarrativeState, decideDirection } from "@/modules/narrative/narrative-director";
 import { findPlayer } from "@/modules/engine/state-utils";
 import { resolveMemoryPreset } from "@/modules/memory/memory-settings";
+import { memoryService } from "@/modules/memory/memory-service";
+import { filterCorrectionsForTimeline } from "@/modules/memory/error-correction-service";
+import { buildSummaryLayer, SUMMARY_LAYER_SHARE, estimateTokens, type AssembledContext } from "./context-builder";
+import { decideDegradeDecision, applyDegrade, type DegradeDecision } from "@/modules/narrative/retry-manager";
 import { decideNpcActions } from "./npc-agency";
 import { validateCurrentTurnWithAgent } from "./world-validation-agent";
-import { estimateTokens, type AssembledContext } from "./context-builder";
-import type { DegradeDecision } from "@/modules/narrative/retry-manager";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { enforceRequestLogStorageLimit } from "./request-log";
 import { toAiError } from "./error-classifier";
@@ -97,6 +99,13 @@ export interface GenerateResult {
 
 export function resetAiSessionStateForTests(): void { resetAgentCapabilitiesForTests(); }
 
+/**
+ * C7：这些玩家动作类型本身不触发交互规划（interaction 通道）——
+ * 除非同时满足「首次抵达新地点」或动作携带 intent/message 文本。
+ * 抽为显式常量集合，取代 needsPlanning 判定里散落的内联数组白名单。
+ */
+const NO_PLANNING_ACTION_TYPES: ReadonlySet<string> = new Set(["move", "rest", "wait", "attack", "defend", "use_item", "retreat"]);
+
 async function updateLog(log: RequestLog | undefined, detail: string, errorType?: string): Promise<void> {
   if (!log) return;
   if (log.diagnostics) log.diagnostics.localParse = detail;
@@ -147,8 +156,9 @@ export class AiService {
     const history = request.narrativeHistory ?? [];
     const preset = resolveMemoryPreset(base.world.memoryConfig, config.modelProfile.contextWindow);
     const direction = decideDirection(computeNarrativeState(base, history, action), action, history);
+    const scopedCorrections = filterCorrectionsForTimeline(request.promptCorrections, base.timelineId);
     const corrections = [
-      ...(request.promptCorrections ?? []).filter(c => c.scope === "game").map(c => c.instruction),
+      ...scopedCorrections.filter(c => c.scope === "game").map(c => c.instruction),
       ...(request.contextCorrections ?? []).filter(c => c.scope === "game").map(c => c.summary),
       request.promptAddendum,
     ].filter(Boolean);
@@ -159,17 +169,19 @@ export class AiService {
       events: request.events ?? [], signal: request.signal, budget, feedback: repair?.roles.includes("npcAgency") ? repair.feedback : undefined }) : null;
     const npcAuto = npc?.decisions.filter(d => d.decision.allowed).map(d => d.event) ?? [];
     // NPC outcomes remain provisional until the whole turn is ready.
-    if (npcAuto.length) current = previewAgentEvents({ narration: "", proposedEvents: npcAuto.map(e => ({ ...e, importance: 0.5 })) }, base).state;
-    const sceneMessages = (data: unknown): ChatMessage[] => [{ role: "user", content: JSON.stringify(data) }];
+    if (npcAuto.length) current = previewAgentEvents({ narration: "", proposedEvents: npcAuto }, base).state;
     const task = async <T>(role: RuntimeAgentRole, state: GameState, data: unknown, parse: (raw: string) => T, maxTokens?: number, stream = false, agentCharacterId?: string, reserveRequests?: number): Promise<T> => {
-      let messages: ChatMessage[] = [await runtimePrefix(state, role), ...sceneMessages({ scene: compactScene(state), data, corrections, repairFeedback: repair?.roles.includes(role) ? repair.feedback : undefined })];
-      // Keep action as data even if presentation text changes in the future.
+      // C7：场景只计算一次、messages 只构造一次（此前先构造一份占位内容再整体覆写 messages[1]，
+      // 导致 compactScene 与 JSON.stringify 各执行两遍）。action 始终作为数据下发。
       const scene = compactScene(state);
       const dialogueLocation = state.world.locations.find(location => location.id === scene.player?.locationId);
       const visibleScene = role === "dialogue" ? { worldTime: scene.worldTime, player: scene.player && { id: scene.player.id, name: scene.player.name, locationId: scene.player.locationId },
         location: dialogueLocation ? { id: dialogueLocation.id, name: dialogueLocation.name, description: dialogueLocation.description, type: dialogueLocation.type, privateScene: !!dialogueLocation.privateScene } : undefined,
         presentCharacters: scene.presentCharacters } : scene;
-      messages[1].content = JSON.stringify({ scene: visibleScene, action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters }, data, corrections: role === "dialogue" ? [] : corrections, repairFeedback: repair?.roles.includes(role) ? role === "dialogue" ? "此前对白与权威事实有冲突，请仅依据当前角色可见证据重新回答。" : repair.feedback : undefined });
+      const repairFeedback = repair?.roles.includes(role)
+        ? role === "dialogue" ? "此前对白与权威事实有冲突，请仅依据当前角色可见证据重新回答。" : repair.feedback
+        : undefined;
+      let messages: ChatMessage[] = [await runtimePrefix(state, role), { role: "user", content: JSON.stringify({ scene: visibleScene, action: { type: action.type, actorId: action.actorId, targetIds: action.targetIds, parameters: action.parameters }, data, corrections: role === "dialogue" ? [] : corrections, repairFeedback }) }];
       const characterIds = agentCharacterId ? [agentCharacterId] : [...state.characters.values()].filter(c => c.kind === "npc" && c.alive && c.locationId === findPlayer(state)?.locationId).map(c => c.id);
       const tools = createWorldTools({ state, role, characterIds, config, budget, signal: request.signal, turnId: action.turnId, reservedIds: reservations,
         preview: request.prepareProposals && role === "interaction" ? events => {
@@ -204,7 +216,7 @@ export class AiService {
       let dialogueErrorType: string | undefined;
       let dialogueRejected: GenerateResult["dialogueRejected"] = [];
       const firstArrival = action.type === "move" && (current.locationRuntime.get(findPlayer(current)?.locationId ?? "")?.visitedCount ?? 0) <= 1;
-      const needsPlanning = request.allowProposals !== false && (firstArrival || action.type === "talk" || typeof action.parameters.intent === "string" || typeof action.parameters.message === "string" || !["move", "rest", "wait", "attack", "defend", "use_item", "retreat"].includes(action.type));
+      const needsPlanning = request.allowProposals !== false && (firstArrival || action.type === "talk" || typeof action.parameters.intent === "string" || typeof action.parameters.message === "string" || !NO_PLANNING_ACTION_TYPES.has(action.type));
       const present = [...current.characters.values()].filter(c => c.kind === "npc" && c.alive && c.locationId === findPlayer(current)?.locationId);
       if (present.length) {
         try {
@@ -272,8 +284,8 @@ export class AiService {
         choices = sanitizeActionChoices([...choices, ...(planned.suggestedChoices ?? [])], current);
       }
       const favEvents: AIStoryResponse["proposedEvents"] = (favor ?? []).map(f => ({ type: "FAVORABILITY_CHANGED", actorId: f.characterId, targetIds: [action.actorId],
-        payload: { subjectId: f.characterId, targetId: action.actorId, delta: f.delta, reason: f.reason ?? "本轮交谈" }, reason: f.reason ?? "本轮交谈", importance: 0.3 }));
-      const npcStoryEvents = (npcAuto as ProposedEvent[]).map(e => ({ ...e, reason: e.reason ?? "NPC 自主行动", importance: e.importance === "S" ? 0.9 : e.importance === "A" ? 0.7 : e.importance === "B" ? 0.5 : 0.2 }));
+        payload: { subjectId: f.characterId, targetId: action.actorId, delta: f.delta, reason: f.reason ?? "本轮交谈" }, reason: f.reason ?? "本轮交谈", importance: "B" as const }));
+      const npcStoryEvents = (npcAuto as ProposedEvent[]).map(e => ({ ...e, reason: e.reason ?? "NPC 自主行动" }));
       const proposalOrigins: ProposalOrigin[] = request.allowProposals === false ? [] : [
         ...npcStoryEvents.map(() => "npcAgency" as const), ...proposed.map(() => "interaction" as const), ...favEvents.map(() => "dialogue" as const),
       ];
@@ -287,27 +299,78 @@ export class AiService {
         const prepared = request.prepareProposals(validated.proposedEvents);
         preparedId = prepared.id; current = prepared.state;
       }
+      // #23 接线：远期历史摘要层
+      const summaryTokenBudget = Math.floor(
+        (config.modelProfile.contextWindow ?? 32000) *
+        (current.world.memoryConfig.contextBudget.memoryRatio || 0.3) *
+        SUMMARY_LAYER_SHARE
+      );
+      const toSeq = Math.max(0, current.lastEventSeq - preset.recentTurns);
+      const summaries = toSeq > 0 ? await memoryService.getSummariesInRange(current.timelineId, 0, toSeq) : [];
+      const summaryLayer = buildSummaryLayer(summaries, summaryTokenBudget);
+
+      // #23 接线：NPC 行为样本（支持 npc_behavior_repeat 检测）
+      const currentNpcActions: string[] = [
+        ...dialogue.filter(l => l.text.length >= 6).map(l => l.text),
+        ...(npcAuto as ProposedEvent[]).map(e => `${e.actorId ?? "npc"}:${e.type}`),
+      ];
+
       const target = narrationLengthTarget(current);
       let narrationIssues: NarrationIssue[] = [];
       let repetition!: RepetitionReport;
       let quality!: QualityScore;
+      let conflicts!: ConflictReport;
       let qualityRetries = 0;
-      const narrativeData = { dialogue, accepted: validated.proposedEvents, pending: validated.decisions.filter(d => d.decision.tier === "confirm").map(d => d.event),
+      const narrativeData = {
+        dialogue,
+        accepted: validated.proposedEvents,
+        pending: validated.decisions.filter(d => d.decision.tier === "confirm").map(d => d.event),
         rejected: validated.rejected.map(r => ({ type: r.event.type, reason: r.reason })),
-        committedEvents: request.events ?? [], recentHistory: history.slice(-preset.recentTurns).map(h => h.narration.slice(0, 450)),
-        direction: direction.directive, targetLength: target };
+        committedEvents: request.events ?? [],
+        recentHistory: history.slice(-preset.recentTurns).map(h => h.narration.slice(0, 450)),
+        earlierSummaries: summaryLayer.text || undefined,
+        direction: direction.directive,
+        targetLength: target,
+      };
       const assess = (raw: string) => {
         const parsed = parseNarrationResponse(raw);
         // A narrator cannot smuggle changes into the settlement plan.
         if (parsed.proposedEvents.length) throw new AiServiceError("schema_violation", "旁白不允许提出事件，请把 proposedEvents 设为空数组");
         parsed.narration = cleanNarration(parsed.narration);
-        narrationIssues = verifyNarration({ narration: parsed.narration, proposedEventCount: validated.proposedEvents.length,
-          targetLength: target, history: history.map(h => h.narration) }).issues;
-        repetition = detectRepetition({ turnId: action.turnId, narration: parsed.narration, eventTypes: request.eventTypes ?? [action.type] }, history);
-        quality = scoreNarrative({ narration: parsed.narration, action, conflictCount: 0, repetition,
-          producedNewEvents: validated.proposedEvents.length, progressedGoals: validated.proposedEvents.some(e => e.type.startsWith("QUEST_")),
-          distinctSpeakers: new Set(dialogue.map(l => l.characterId)).size, targetLength: target, hasDialogueChannel: true,
-          dialogueLineCount: dialogue.length, configuredDialogueRatio: current.world.narrativeConfig.dialogueRatio });
+        narrationIssues = verifyNarration({
+          narration: parsed.narration,
+          dialogueCount: dialogue.length,
+          proposedEventCount: validated.proposedEvents.length,
+          targetLength: target,
+          history: history.map(h => h.narration),
+        }).issues;
+        repetition = detectRepetition({
+          turnId: action.turnId,
+          narration: parsed.narration,
+          eventTypes: request.eventTypes ?? [action.type],
+          npcActions: currentNpcActions,
+          dialogue,
+        }, history);
+        // #23 接线：用真实 proposedEvents 调用 checkConflicts 并置于质量评分之前
+        conflicts = checkConflicts({
+          narration: parsed.narration,
+          dialogue,
+          proposedEvents: validated.proposedEvents,
+          suggestedChoices: choices,
+        }, current);
+        quality = scoreNarrative({
+          narration: parsed.narration,
+          action,
+          conflictCount: conflicts.conflicts.length,
+          repetition,
+          producedNewEvents: validated.proposedEvents.length,
+          progressedGoals: validated.proposedEvents.some(e => e.type.startsWith("QUEST_")),
+          distinctSpeakers: new Set(dialogue.map(l => l.characterId)).size,
+          targetLength: target,
+          hasDialogueChannel: true,
+          dialogueLineCount: dialogue.length,
+          configuredDialogueRatio: current.world.narrativeConfig.dialogueRatio,
+        });
         const feedback = buildNarrationFeedback({ repetition, quality, issues: narrationIssues });
         if (qualityRetries === 0 && request.retryPolicy?.maxRetries !== 0 && feedback.trim() &&
           (narrationIssues.some(i => i.severity === "hard") || repetition.needsRetry || (request.retryPolicy?.acceptThreshold !== undefined && quality.overall < request.retryPolicy.acceptThreshold))) {
@@ -319,8 +382,19 @@ export class AiService {
       const beforeTransform = narration.narration;
       if (request.transformNarration) {
         narration.narration = cleanNarration(await request.transformNarration(narration.narration));
-        narrationIssues = verifyNarration({ narration: narration.narration, proposedEventCount: validated.proposedEvents.length,
-          targetLength: target, history: history.map(h => h.narration) }).issues;
+        narrationIssues = verifyNarration({
+          narration: narration.narration,
+          dialogueCount: dialogue.length,
+          proposedEventCount: validated.proposedEvents.length,
+          targetLength: target,
+          history: history.map(h => h.narration),
+        }).issues;
+        conflicts = checkConflicts({
+          narration: narration.narration,
+          dialogue,
+          proposedEvents: validated.proposedEvents,
+          suggestedChoices: choices,
+        }, current);
       }
       let response: AIStoryResponse = { ...narration, dialogue, proposedEvents: allEvents, suggestedChoices: choices };
       const findings: WorldValidationFinding[] = [];
@@ -372,15 +446,26 @@ export class AiService {
         }
       }
       budget.check(request.signal);
-      const conflicts = checkConflicts({ ...response, proposedEvents: [] }, current);
-      const log = [...budget.logs].reverse().find(l => l.channel === "narration")!;
-      if (log?.diagnostics) {
+      if (!conflicts) {
+        conflicts = checkConflicts({ ...response, proposedEvents: validated.proposedEvents }, current);
+      }
+      // C7：去掉非空断言，显式守卫——旁白通道必然产生日志，缺失即内部不一致，明确报错而非让 undefined 冒充 RequestLog。
+      const log = [...budget.logs].reverse().find(l => l.channel === "narration");
+      if (!log) throw new AiServiceError("unknown", "内部错误：未找到旁白请求日志");
+      if (log.diagnostics) {
         log.diagnostics.narrativeConflicts = conflicts.conflicts.map(c => ({ turnId: action.turnId, ...c }));
         log.diagnostics.worldValidationFindings = findings;
         await updateLog(log, "JSON 与 Schema 通过；规则预演与叙事复核完成");
       }
-      const degrade: DegradeDecision = { degraded: narrationIssues.some(i => i.severity === "hard"), strategy: "none", message: "Agent 生成完成" };
-      const actualMessages = log?.diagnostics?.prompt ?? [];
+      const degrade = decideDegradeDecision({
+        accepted: !narrationIssues.some(i => i.severity === "hard") && !repetition?.needsRetry && (request.retryPolicy?.acceptThreshold === undefined || (quality?.overall ?? 1) >= request.retryPolicy.acceptThreshold),
+        repetition: repetition ?? { overall: 0 },
+        hardIssue: narrationIssues.some(i => i.severity === "hard"),
+      });
+      if (degrade.degraded) {
+        response = applyDegrade(response, degrade);
+      }
+      const actualMessages = log.diagnostics?.prompt ?? [];
       const context: AssembledContext = { messages: actualMessages, injectedMemories: [], report: {
         maxTokens: config.modelProfile.contextWindow ?? 32000, used: { fixedPrefix: actualMessages.filter(m => m.role === "system").reduce((n, m) => n + estimateTokens(m.content), 0),
           stateScene: actualMessages.filter(m => m.role === "user").reduce((n, m) => n + estimateTokens(m.content), 0),

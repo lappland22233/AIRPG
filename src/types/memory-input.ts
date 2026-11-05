@@ -18,6 +18,8 @@ export interface MemoryRecordInput {
   factKind?: FactKind;
   validFrom: number;
   validUntil?: number;
+  /** 来源事件的最大 seq（用于 currentSeq 过滤） */
+  sourceSeq?: number;
   tags?: string[];
 }
 

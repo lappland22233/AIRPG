@@ -124,6 +124,7 @@ export function createNpcCharacter(world: WorldDefinition, timelineId: string, o
     name: options.name,
     description: options.description ?? "",
     personality: options.personality,
+    dialogueHints: options.dialogueHints?.length ? [...options.dialogueHints] : undefined,
     level: options.level ?? 1,
     experience: 0,
     baseAttributes,
@@ -167,6 +168,5 @@ export function createNpcCharacter(world: WorldDefinition, timelineId: string, o
       sourceEventIds: [],
     };
   }
-  void options.dialogueHints;
   return character;
 }

@@ -12,7 +12,7 @@ import { managedChat } from "./request-manager";
 import { cacheParamsFor } from "./cache-manager";
 import { maxOutputTokensForTask, modelNameForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
-import { extractJsonPayload } from "./output-schema";
+import { parseJsonPayload } from "./output-schema";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
 import { worldAuthorNotes } from "./story-direction";
@@ -444,28 +444,9 @@ export function normalizeTradeDeal(
   return { deal, dropped };
 }
 
-/** 宽容解析交易 JSON：去代码围栏 / 截取首个对象 / 修尾逗号（模型三种最常见的坏格式） */
+/** 宽容解析交易 JSON：委托共享的 parseJsonPayload（去围栏/截取/修尾逗号/截断补全，C11 抽取共享） */
 export function parseTradePayload(content: string): unknown {
-  const extracted = extractJsonPayload(content);
-  const attempts = [extracted, extracted.replace(/,\s*([}\]])/g, "$1")];
-  for (const text of attempts) {
-    try {
-      return JSON.parse(text);
-    } catch {
-      /* 继续尝试 */
-    }
-  }
-  const start = content.indexOf("{");
-  const end = content.lastIndexOf("}");
-  if (start >= 0 && end > start) {
-    const sliced = content.slice(start, end + 1).replace(/,\s*([}\]])/g, "$1");
-    try {
-      return JSON.parse(sliced);
-    } catch {
-      /* 失败 */
-    }
-  }
-  throw new Error("invalid json");
+  return parseJsonPayload(content);
 }
 
 export async function negotiateTrade(options: {

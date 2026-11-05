@@ -75,7 +75,9 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npx playwright test
 - Playwright **12/12 通过**（7 spec）。测试环境初次缺少 Chromium；安装到 `/tmp/airpg-playwright-cache` 后运行。两条 E2E 夹具原先硬编码 IndexedDB v3，本轮数据库升级至 v4 后改成不指定版本打开现有数据库。
 - 外链可信主页面/沙箱在真实浏览器中的插件代码加载尚未纳入 E2E；当前自动化只覆盖入口校验、权限、协议和数据迁移等单元/集成逻辑。
 
-## 阶段 6 性能实测（2026-10-14）
+## 阶段 6 性能实测（2026-10-14，**非当前基线**）
+
+> ⚠️ **下表为 2026-10-14 单次运行的区间值，不是当前基线**，勿与本节末尾的 2026-10-18 复测数值混淆；复现时应以自身多次运行的中位数为基线。
 
 测量环境：Windows 11 + Node.js v24（vitest，`environment: node`），IndexedDB 使用 `fake-indexeddb` 内存实现。
 

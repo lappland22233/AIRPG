@@ -34,5 +34,5 @@ export function listTemplates(): WorldTemplate[] {
 }
 
 export function findTemplate(id: string): WorldTemplate | undefined {
-  return pluginTemplates.get(id) ?? BUILTIN_TEMPLATES.find((t) => t.id === id);
+  return BUILTIN_TEMPLATES.find((t) => t.id === id) ?? pluginTemplates.get(id);
 }

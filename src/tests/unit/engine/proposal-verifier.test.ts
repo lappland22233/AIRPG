@@ -458,7 +458,7 @@ describe("proposal-verifier 引用与前置复核", () => {
     };
     expect(verifyProposalEvent(hitDead, stateNow).ok).toBe(false);
 
-    // 伤害超过上限（maxHp 比例上限与攻击公式上界取大）→ 钳制到上界后接受（宽进严出）
+    // 伤害超过上限（maxHp 比例上限与攻击公式上界取大）→ 钳制到上界后接受（宽进严出，返回副本不修改入参）
     const target = stateNow.characters.get(playerId)!;
     const nuke: ProposedEvent = {
       type: "DAMAGE_APPLIED",
@@ -468,8 +468,12 @@ describe("proposal-verifier 引用与前置复核", () => {
       reason: "AI 提议",
       importance: "B",
     };
-    expect(verifyProposalEvent(nuke, stateNow).ok).toBe(true);
-    expect(Number(nuke.payload.amount)).toBeLessThanOrEqual(target.maxHp);
+    const nukeResult = verifyProposalEvent(nuke, stateNow);
+    expect(nukeResult.ok).toBe(true);
+    // 入参不被修改，钳制后的值在 patchedEvent 中
+    expect(Number(nuke.payload.amount)).toBe(target.maxHp * 50);
+    expect(nukeResult.ok && nukeResult.patchedEvent).toBeDefined();
+    expect(Number(nukeResult.ok && nukeResult.patchedEvent!.payload.amount)).toBeLessThanOrEqual(target.maxHp);
   });
 });
 
@@ -491,7 +495,10 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
     };
     const result = verifyProposalEvent(over, state());
     expect(result.ok).toBe(true);
-    expect(Number(over.payload.delta)).toBe(20);
+    // 入参不被修改，钳制后的值在 patchedEvent 中
+    expect(Number(over.payload.delta)).toBe(21);
+    expect(result.ok && result.patchedEvent).toBeDefined();
+    expect(Number(result.ok && result.patchedEvent!.payload.delta)).toBe(20);
   });
 
   it("RELATION_CHANGED：dimension 非法被拒", () => {
@@ -537,7 +544,10 @@ describe("proposal-verifier 关系/好感度类型级守卫", () => {
     };
     const result = verifyProposalEvent(over, state());
     expect(result.ok).toBe(true);
-    expect(Number(over.payload.delta)).toBe(-20);
+    // 入参不被修改，钳制后的值在 patchedEvent 中
+    expect(Number(over.payload.delta)).toBe(-21);
+    expect(result.ok && result.patchedEvent).toBeDefined();
+    expect(Number(result.ok && result.patchedEvent!.payload.delta)).toBe(-20);
   });
 
   it("FAVORABILITY_CHANGED：delta 非有限数被拒", () => {

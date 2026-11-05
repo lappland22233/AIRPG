@@ -16,6 +16,8 @@ export interface MemoryPromptCorrection {
   scope: CorrectionScope;
   instruction: string;
   createdAt: number;
+  /** 产生该纠正规则的时间线（可选，用于跨分支过滤） */
+  timelineId?: string;
 }
 
 /** Timeline-scoped issue injected into prompts until one successful generation. */
@@ -51,6 +53,8 @@ export interface MemoryRecord {
   /** 世界内时间 */
   validFrom: number;
   validUntil?: number;
+  /** 来源事件的最大 seq（用于 currentSeq 过滤，避免检索到未来记忆） */
+  sourceSeq?: number;
   status: MemoryStatus;
   supersededBy?: string;
   tags: string[];
@@ -109,6 +113,8 @@ export interface RetrievalQuery {
   currentSeq: number;
   /** Current world time in minutes; omitted by older callers if unknown. */
   currentWorldTime?: number;
+  /** 自适应 recency 窗口（分钟）；缺省由检索引擎根据索引范围计算 */
+  adaptiveRecencyWindow?: number;
   topK: number;
 }
 

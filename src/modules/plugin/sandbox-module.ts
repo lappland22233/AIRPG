@@ -38,8 +38,14 @@ export class SandboxPluginModule implements PluginModule {
       onFailure: this.onFailure,
     });
     this.host = host;
-    await host.start();
-    await host.setup();
+    try {
+      await host.start();
+      await host.setup();
+    } catch (error) {
+      host.dispose();
+      this.host = undefined;
+      throw error;
+    }
   }
 
   async teardown(): Promise<void> {

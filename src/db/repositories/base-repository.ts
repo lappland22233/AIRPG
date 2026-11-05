@@ -91,4 +91,40 @@ export class BaseRepository<T extends Entity> {
       return requestToPromise<T[]>(request as IDBRequest<T[]>);
     });
   }
+
+  /**
+   * 按索引计数（原生 O(1) / O(log N) 级统计，避免加载全量实体反序列化）
+   */
+  async countByIndex(indexName: string, range?: IDBValidKey | IDBKeyRange): Promise<number> {
+    return runInStore(this.storeName, "readonly", (store) => {
+      const index = store.index(indexName);
+      return requestToPromise<number>(range !== undefined ? index.count(range) : index.count());
+    });
+  }
+
+  /**
+   * 按索引检索首个键（游标只读取第一条 key 即返回，常数开销）
+   * 默认 direction = "next"（最小），传入 "prev" 可用于以 O(log N) 获取最大索引键
+   */
+  async firstKeyByIndex(
+    indexName: string,
+    range?: IDBValidKey | IDBKeyRange,
+    direction: "next" | "nextunique" | "prev" | "prevunique" = "next",
+  ): Promise<IDBValidKey | undefined> {
+    return runInStore(this.storeName, "readonly", (store) => {
+      const index = store.index(indexName);
+      return new Promise<IDBValidKey | undefined>((resolve, reject) => {
+        const req = (index.openKeyCursor ? index.openKeyCursor(range, direction) : index.openCursor(range, direction));
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (cursor) {
+            resolve(cursor.key);
+          } else {
+            resolve(undefined);
+          }
+        };
+        req.onerror = () => reject(req.error);
+      });
+    });
+  }
 }

@@ -11,8 +11,11 @@ import { uuid } from "@/db/uuid";
 import {
   clearKeyEverywhere,
   clearMemoryKey,
+  encryptApiKey,
+  isEncryptedKey,
   maskKey,
   resolveApiKey,
+  resolveApiKeyAsync,
   setMemoryKey,
   stripSecrets,
 } from "@/modules/ai/secure-config";
@@ -68,6 +71,13 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     error.value = null;
     try {
       configs.value = (await aiConfigsRepository.getAll()).map(normalizeAiConfig);
+      // Electron 下预解密加密密钥到会话内存，使后续同步 resolveApiKey 可用
+      for (const config of configs.value) {
+        if (config.apiKeyStorage === "local" && isEncryptedKey(config.apiKey)) {
+          const decrypted = await resolveApiKeyAsync(config);
+          if (decrypted) setMemoryKey(config.id, decrypted);
+        }
+      }
     } catch (e) {
       error.value = (e as Error).message;
     } finally {
@@ -156,7 +166,10 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     const effectiveKey = keyInput?.length ? keyInput : existingKey;
     toSave.apiKeyStorage = storeLocally ? "local" : "memory";
     delete toSave.apiKey;
-    if (storeLocally && effectiveKey) toSave.apiKey = effectiveKey;
+    if (storeLocally && effectiveKey) {
+      // Electron 下经 safeStorage 加密后存储；浏览器模式保持明文
+      toSave.apiKey = await encryptApiKey(effectiveKey);
+    }
 
     await aiConfigsRepository.put(toSave);
     // 只在持久化成功后迁移会话密钥，写库失败时旧凭证仍然有效。
@@ -174,7 +187,12 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     configs.value = configs.value.filter((c) => c.id !== id);
   }
 
-  /** 生效密钥（本地保存 > 会话内存） */
+  /** 生效密钥（本地保存 > 会话内存），支持 Electron 加密解密 */
+  async function effectiveKeyAsync(config: AiConfig): Promise<string> {
+    return resolveApiKeyAsync(config);
+  }
+
+  /** 生效密钥（同步版本，加密密钥回退到内存） */
   function effectiveKey(config: AiConfig): string {
     return resolveApiKey(config);
   }
@@ -231,6 +249,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     saveConfig,
     deleteConfig,
     effectiveKey,
+    effectiveKeyAsync,
     keyDisplay,
     testConnection,
   };

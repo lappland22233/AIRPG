@@ -224,7 +224,7 @@ describe("双通道叙事（Store 接线）", () => {
       targetIds: [],
       payload: { questId },
       reason: "老盐声称任务已经完成",
-      importance: 0.9,
+      importance: "S" as const,
     };
     const checkedMajor = validateProposals({ narration: "", proposedEvents: [majorProposal] }, gameRuntime.getState());
     expect(checkedMajor.decisions).toHaveLength(1);

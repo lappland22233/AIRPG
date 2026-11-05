@@ -11,7 +11,8 @@ const promise = (id: string, promiseId: string, type: "PROMISE_MADE" | "PROMISE_
   id, timelineId: "w:main", turnId: id, seq: occurredAt, type, actorId: "player", targetIds: [],
   payload: { npcId: "npc", promiseId, description: promiseId }, occurredAt, sourceActionId: id, rulesetVersion: 1, importance: "S",
 });
-const query: RetrievalQuery = { worldId: "w", timelineId: "w:main", entityIds: ["npc"], keywords: [], questIds: [], locationIds: [], currentSeq: 4, currentWorldTime: 40, topK: 20 };
+// currentSeq 必须 ≥ 已提交事件的 seq（10/20/30）：检索现在会排除 sourceSeq > currentSeq 的未来记忆（B6）
+const query: RetrievalQuery = { worldId: "w", timelineId: "w:main", entityIds: ["npc"], keywords: [], questIds: [], locationIds: [], currentSeq: 40, currentWorldTime: 40, topK: 20 };
 
 describe("记忆事实版本", () => {
   beforeEach(async () => { await resetDatabase(); });
@@ -63,7 +64,8 @@ describe("记忆事实版本", () => {
     expect(revival).toMatchObject({ status: "active", factKind: "certain", importanceLevel: "S" });
 
     await service.load(world.id, runtime.timelineId);
-    const result = service.search({ ...query, worldId: world.id, timelineId: runtime.timelineId, entityIds: [npc.id] });
+    // currentSeq 放大：确保不按序列过滤掉 God 操作产生的记忆（真实运行时为 lastEventSeq）
+    const result = service.search({ ...query, currentSeq: 9999, worldId: world.id, timelineId: runtime.timelineId, entityIds: [npc.id] });
     expect(result.hits.filter((hit) => hit.memory.category === "death").map((hit) => hit.memory.id)).toEqual([revival.id]);
     expect((await GameRuntime.load(world.id, runtime.timelineId))?.getState().characters.get(npc.id)?.alive).toBe(true);
   });

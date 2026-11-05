@@ -7,7 +7,9 @@ export default defineConfig(({ mode }) => {
   const isElectron = mode === "electron" || process.env.ELECTRON === "true";
 
   return {
-    base: "./",
+    // Electron 用 file:// 加载，必须相对路径；Web 用 HTML5 History 路由，
+    // 相对路径会让深层路由（/game/:id/character）reload 时资源 404。
+    base: isElectron ? "./" : "/",
     plugins: [
       vue(),
       ...(isElectron

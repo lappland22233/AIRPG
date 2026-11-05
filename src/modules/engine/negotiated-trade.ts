@@ -17,12 +17,15 @@ export function buildNegotiatedTradeEvents(state: GameState, actorId: string, np
   const shadow = cloneGameState(state);
   const events: ProposedEvent[] = [];
   const append = (event: ProposedEvent, verify = false) => {
+    // Clamped payloads live in the returned copy; the input event is never mutated.
+    let finalEvent = event;
     if (verify) {
       const result = verifyProposalEvent(event, shadow);
       if (!result.ok) throw new Error(result.reason);
+      finalEvent = result.patchedEvent ?? event;
     }
-    events.push(event);
-    applyEvent(shadow, { ...event, targetIds: event.targetIds ?? [], id: "trade-preview", timelineId: state.timelineId,
+    events.push(finalEvent);
+    applyEvent(shadow, { ...finalEvent, targetIds: finalEvent.targetIds ?? [], id: "trade-preview", timelineId: state.timelineId,
       turnId: "trade-preview", seq: 0, occurredAt: state.worldTime, sourceActionId: "trade-preview", rulesetVersion: state.rulesetVersion } as GameEvent);
   };
   const terms = deal.terms;

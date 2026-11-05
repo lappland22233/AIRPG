@@ -64,7 +64,7 @@ NPC 对白与交易按玩家的剧情意图配合：离线对白使用配合式�
 - **AI 可以随剧情新增地点**：`LOCATION_ADDED` 事件（`auto` 层级）落地后，新地点立即出现在地图上并可前往；它必须连接到已有地点，且随快照/导出一起持久化（世界文档保持作者原始定义不变，细则见 `docs/known-limitations.md`）。
 - **实时网络调试**：在导航的「调试面板」启用 Debug 模式，观察当前页面可读取的网络请求与响应。记录只保留在页面内存，关闭或刷新后清除；浏览器限制与正文隐私说明见 [故障排查](docs/troubleshooting.md)。
 - **token 消耗实时可见**：游戏页底部面板显示本局 AI 调用的输入/输出/缓存 token、成败次数与缓存命中率；失败调用同样记账（含脱敏摘要），口径见 `docs/known-limitations.md`。
-- **分层现状（诚实说明）**：多数视图通过服务与 store 访问数据，插件管理页仍有直接数据库访问；`engine ⇄ ai` 也存在目录级双向依赖，拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。
+- **分层现状（诚实说明）**：多数视图通过服务与 store 访问数据，插件管理页仍有直接数据库访问；`ai → engine` 为单向目录级依赖（原 `engine ⇄ ai` 环已解开，engine 不再反向导入 ai），拆成独立契约层的工作尚未完成，见 `docs/known-limitations.md`。
 - 本项目为纯静态网页，浏览器内的 API Key **无法对使用者本人保密**。密钥默认仅保存在当前会话内存中；只有用户明确勾选「本地保存」时才**以明文写入浏览器 IndexedDB**（随 AI 配置文件同库，不再有 localStorage 副本），删除该配置或「清空所有本地数据」时一并清除。
 - 可按 narration、dialogue、memory、NPC agency、summary、embedding、worldGen、trade 等任务单独选模型，但仍共用配置的服务商、API 地址和密钥。语义检索与 AI 摘要默认关闭；启用后相关记忆/事件会发送到配置的 AI 服务。
 - 在「设置 → AI 配置」中可调整每回合共享的 Agent 请求、工具调用、耗时和 Token 预算，以及各文本任务的单次输出上限。新配置的通用输出上限默认 8192，已有配置保留原值；任务留空时跟随通用设置（世界生成至少 4000）。服务商模型限制仍然生效，增大额度可能增加用量和费用。
@@ -79,7 +79,7 @@ src/
   app/          路由、布局、Pinia stores（world / game / settings / ai-config，仅编排，不含规则实现）
   components/   common / plugin / game / guidance / world 组件
   modules/      world / engine / ai / memory / narrative / save / plugin / relations / economy / guidance / god 领域模块
-  db/           IndexedDB 薄封装 + Repository 层（20 个对象仓库）
+  db/           IndexedDB 薄封装 + Repository 层（19 个对象仓库）
   types/        全部核心类型定义（唯一类型源头）
   views/        Home / Game / WorldEditor / GodMode / Character / Inventory / Quest / Map / Relationships / Journal / Memory / Save / Settings / AiSettings / StorageManagement / Plugin / Debug
   styles/       tokens.css / global.css（CSS Variables 主题）

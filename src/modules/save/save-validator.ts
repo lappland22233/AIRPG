@@ -12,8 +12,8 @@
  */
 
 import type { GameEvent } from "@/types/events";
-import type { ImportValidation, SaveFile } from "@/types/save";
-import { checksumOf } from "@/db/checksum";
+import type { Checksum, ImportValidation, SaveFile } from "@/types/save";
+import { checksumTaggedOf, compareChecksums, isStoredChecksum } from "@/db/checksum";
 import { validateWorld } from "@/modules/world";
 import { applyEvents, createEmptyState, deserializeState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
@@ -31,10 +31,14 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-/** 计算 SaveFile 的校验摘要（排除 checksum 字段本身） */
-export async function computeSaveChecksum(save: SaveFile): Promise<string> {
+/**
+ * 计算 SaveFile 的校验摘要（排除 checksum 字段本身），带算法标识。
+ * 阶段一 P1-5：返回 `{ alg, value }`，使「降级环境写的 FNV 摘要」不会被
+ * 有 `crypto.subtle` 的环境误判为篡改（改为 warning）。
+ */
+export async function computeSaveChecksum(save: SaveFile): Promise<Checksum> {
   const { checksum: _checksum, ...content } = save;
-  return checksumOf(content);
+  return checksumTaggedOf(content);
 }
 
 export async function validateSaveFile(input: string | unknown): Promise<ValidateOutcome> {
@@ -58,7 +62,7 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
 
   // 校验签名针对文件收到时的原始内容。迁移会改写版本字段及插件数据结构，
   // 因此必须先验证旧文件，再对已验证内容做纯数据迁移。
-  const sourceChecksum = typeof raw.checksum === "string"
+  const sourceChecksum = isStoredChecksum(raw.checksum)
     ? await computeSaveChecksum(raw as unknown as SaveFile)
     : undefined;
 
@@ -86,15 +90,21 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
   if (!isObject(save.world)) errors.push("缺少或类型错误：world");
   if (!isObject(save.gameState)) errors.push("缺少或类型错误：gameState");
   if (typeof save.activeTimelineId !== "string") errors.push("缺少或类型错误：activeTimelineId");
-  if (typeof save.checksum !== "string") errors.push("缺少或类型错误：checksum");
+  if (!isStoredChecksum(save.checksum)) errors.push("缺少或类型错误：checksum");
   if (save.pluginData !== undefined && !isObject(save.pluginData)) errors.push("pluginData 必须是对象");
   if (errors.length > 0) return { validation: { ok: false, errors, warnings }, save: undefined };
 
   const events = save.events as GameEvent[];
 
   // ---- 步骤 4：checksum 校验 ----
-  const checksumMatch = sourceChecksum !== undefined && sourceChecksum === raw.checksum;
-  if (!checksumMatch) {
+  // 算法不同（如无 crypto.subtle 的降级环境导出的 FNV 摘要）时无法比对，
+  // 降级为 warning：硬拒绝会让本来完好的存档在另一台机器上永远打不开。
+  const checksumComparison = compareChecksums(sourceChecksum, raw.checksum);
+  if (checksumComparison.algorithmMismatch) {
+    warnings.push(
+      `存档摘要算法为 ${checksumComparison.storedAlgorithm}，当前环境为 ${checksumComparison.actualAlgorithm}，已跳过摘要比对（其余结构校验仍然生效）`,
+    );
+  } else if (!checksumComparison.matches) {
     errors.push("校验摘要不匹配：文件可能被篡改或损坏");
   }
 

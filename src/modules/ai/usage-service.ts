@@ -13,6 +13,13 @@ import { requestLogsRepository } from "@/db/repositories/request-logs-repository
 import { agentQueryCache, agentPrefixCache } from "./agent-cache";
 import { summarizeUsage, type UsageSummary } from "./token-stats";
 
+/**
+ * 单次用量报告最多扫描的请求日志条数（C9）。
+ * 旧实现用 Number.MAX_SAFE_INTEGER 一次性拉取全世界日志，世界长寿时会拖慢面板甚至 OOM；
+ * 改为最近 N 条 + truncated 真实标记（面板据此提示「仅统计最近 N 条」）。
+ */
+const USAGE_SCAN_LIMIT = 2000;
+
 export interface UsageBreakdownRow {
   modelName: string;
   requests: number;
@@ -70,7 +77,8 @@ export async function loadUsageReport(
   options: { recentLimit?: number; scope?: "timeline" | "world" } = {},
 ): Promise<UsageReport> {
   const scope = options.scope ?? "timeline";
-  const scannedLogs = await requestLogsRepository.recent(worldId, Number.MAX_SAFE_INTEGER);
+  const scannedLogs = await requestLogsRepository.recent(worldId, USAGE_SCAN_LIMIT);
+  const scanTruncated = scannedLogs.length >= USAGE_SCAN_LIMIT;
   const logs = scope === "world" ? scannedLogs : scannedLogs.filter((log) => log.timelineId === timelineId);
   const summary = summarizeUsage(logs);
   const average = (values: Array<number | undefined>): number | null => {
@@ -109,7 +117,7 @@ export async function loadUsageReport(
       durationMs: log.durationMs,
       timeToFirstTokenMs: log.timeToFirstTokenMs,
       generationDurationMs: log.generationDurationMs,
-      tokensPerSecond: log.generationDurationMs && log.usage.completionTokens !== undefined
+      tokensPerSecond: log.generationDurationMs !== undefined && log.generationDurationMs > 0 && log.usage.completionTokens !== undefined
         ? log.usage.completionTokens / (log.generationDurationMs / 1000)
         : undefined,
       retryCount: log.retryCount ?? 0,
@@ -142,7 +150,7 @@ export async function loadUsageReport(
     scope,
     recent,
     scanned: logs.length,
-    truncated: false,
+    truncated: scanTruncated,
   };
 }
 

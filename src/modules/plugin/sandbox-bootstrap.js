@@ -8,7 +8,16 @@ let plugin = null;
 let seq = 0;
 const handlers = new Map();
 const pending = new Map();
-const post = (envelope) => parent.postMessage(Object.assign({ protocol: PROTOCOL, channel: CHANNEL }, envelope), "*");
+let port = null;
+
+// 初始 ready 握手经 window.postMessage（校验 event.source === parent）
+const postViaWindow = (envelope) => parent.postMessage(Object.assign({ protocol: PROTOCOL, channel: CHANNEL }, envelope), "*");
+// 建立 MessageChannel 后全部经 port 通信（消除 "*" 广播）
+const post = (envelope) => {
+  const msg = Object.assign({ protocol: PROTOCOL, channel: CHANNEL }, envelope);
+  if (port) port.postMessage(msg);
+  else postViaWindow(envelope);
+};
 const call = (method, params) => new Promise((resolve, reject) => {
   const id = ++seq;
   pending.set(id, { resolve, reject });
@@ -53,8 +62,9 @@ const api = {
   },
 };
 const reply = (id, method, ok, payload) => post(Object.assign({ from: "sandbox", kind: "reply", id, method, ok }, ok ? { result: payload } : { error: String(payload) }));
-window.addEventListener("message", (event) => {
-  const data = event.data;
+
+// 处理来自 port 或 window 的消息
+function handleMessage(data) {
   if (!data || data.protocol !== PROTOCOL || data.channel !== CHANNEL || data.from !== "host") return;
   if (data.kind === "reply") {
     const callState = pending.get(data.id);
@@ -90,5 +100,22 @@ window.addEventListener("message", (event) => {
     throw new Error("未知方法：" + data.method);
   };
   run().then((result) => reply(data.id, data.method, true, result === undefined ? null : result), (error) => reply(data.id, data.method, false, error && error.message ? error.message : error));
+}
+
+// 监听宿主转移的 MessageChannel port（消除 "*" 广播）
+window.addEventListener("message", (event) => {
+  // 校验来源：必须来自 parent（过渡期安全校验）
+  if (event.source !== parent) return;
+  const data = event.data;
+  // port-transfer 消息：宿主建立 MessageChannel 后转移 port2
+  if (data && data.type === "port-transfer" && data.protocol === PROTOCOL && data.channel === CHANNEL && event.ports && event.ports.length > 0) {
+    port = event.ports[0];
+    port.onmessage = (e) => handleMessage(e.data);
+    return;
+  }
+  // 兼容：port 建立前仍可能收到 window.postMessage 的宿主消息
+  if (!port) handleMessage(data);
 });
-post({ from: "sandbox", kind: "event", id: 0, method: "ready" });
+
+// 发送 ready（经 window.postMessage，宿主校验 event.source 后建立 MessageChannel）
+postViaWindow({ from: "sandbox", kind: "event", id: 0, method: "ready" });

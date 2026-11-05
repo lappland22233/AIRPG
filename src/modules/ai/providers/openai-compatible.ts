@@ -13,6 +13,17 @@ import { classifyHttpStatus, errorMessage, sanitizeErrorMessage, toAiError } fro
 import { SseParser, extractDeltaFromChunk, extractFromCompletion, normalizeUsage } from "../sse-parser";
 import type { TokenUsage } from "@/types/ai";
 import { AiServiceError } from "@/types/ai";
+import { proxyFetch, proxyFetchStream } from "../electron-fetch-proxy";
+
+/**
+ * C13：timeoutMs 兜底默认。
+ * 修前 `setTimeout(..., request.timeoutMs)` 在 timeoutMs 为 undefined 时会被当作 0 → **立即中止**，
+ * 表现为「请求刚发出就超时」的假象；为 0/负数/NaN 时同样会立即触发。统一用正数兜底。
+ */
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  return timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
+}
 
 export class OpenAICompatibleAdapter implements AiProviderAdapter {
   readonly id = "openai-compatible";
@@ -53,8 +64,6 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     if (request.temperature !== undefined) body.temperature = request.temperature;
     if (request.topP !== undefined) body.top_p = request.topP;
     if (request.reasoningEffort !== undefined) body.reasoning_effort = request.reasoningEffort;
-    if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens;
-    if (request.tools?.length) { body.tools = request.tools; body.tool_choice = request.toolChoice ?? "auto"; }
     if (request.stream) body.stream_options = { include_usage: true };
     if (request.jsonMode) body.response_format = { type: "json_object" };
     // 供应商缓存参数透传（如 prompt_cache_key 等）
@@ -64,6 +73,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     body.model = request.model;
     body.messages = request.messages;
     body.stream = request.stream;
+    // C13：max_tokens / tools 的唯一构造点（此前上方重复设置过一次，且未处理 max_completion_tokens 与工具清理）。
     if (request.maxTokens !== undefined) {
       if (body.max_completion_tokens !== undefined) { body.max_completion_tokens = request.maxTokens; delete body.max_tokens; }
       else body.max_tokens = request.maxTokens;
@@ -75,7 +85,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
 
   async chat(request: AdapterChatRequest, signal?: AbortSignal): Promise<AdapterChatResult> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), request.timeoutMs);
+    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), resolveTimeoutMs(request.timeoutMs));
     const onAbort = (): void => controller.abort(signal?.reason);
     if (signal) {
       if (signal.aborted) {
@@ -86,7 +96,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     }
 
     try {
-      const response = await fetch(this.endpoint(), {
+      const response = await proxyFetch(this.endpoint(), {
         method: "POST",
         headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),
@@ -104,6 +114,9 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
       }
       const json = (await response.json()) as unknown;
       const { content, usage, toolCalls, finishReason } = extractFromCompletion(json);
+      // C13：先判截断（finish_reason==="length"）再判空响应——被 Token 上限截断时应报 truncated_output，
+      // 不能把截断产生的空/半截内容误判为 empty_response（后者 retryable=true 会触发无意义重试）。
+      if (finishReason === "length") throw new AiServiceError("truncated_output", errorMessage("truncated_output"), undefined, false);
       if (!content && !toolCalls?.length) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
       return { content, toolCalls, finishReason, usage: normalizeUsage(usage), raw: json };
     } catch (error) {
@@ -116,7 +129,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
 
   async *chatStream(request: AdapterChatRequest, signal?: AbortSignal): AsyncIterable<AdapterStreamChunk> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), request.timeoutMs);
+    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), resolveTimeoutMs(request.timeoutMs));
     const onAbort = (): void => controller.abort(signal?.reason);
     if (signal) {
       if (signal.aborted) {
@@ -127,7 +140,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
     }
 
     try {
-      const response = await fetch(this.endpoint(), {
+      const response = await proxyFetchStream(this.endpoint(), {
         method: "POST",
         headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),

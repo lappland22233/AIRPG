@@ -7,12 +7,28 @@ export interface SseEvent {
   data: string;
 }
 
+/** C12：SSE 数据块 JSON 解析失败计数（静默吞错会让「模型返回坏流」无从诊断）。 */
+let sseJsonParseErrors = 0;
+/** 读取累计的 SSE JSON 解析失败次数（诊断/测试用）。 */
+export function getSseJsonParseErrorCount(): number {
+  return sseJsonParseErrors;
+}
+/** 重置计数（测试用）。 */
+export function resetSseJsonParseErrors(): void {
+  sseJsonParseErrors = 0;
+}
+
 /** 增量解析器：喂入 chunk，产出完整的 SSE data 行 */
 export class SseParser {
   private buffer = "";
 
   feed(chunk: string): SseEvent[] {
-    this.buffer = (this.buffer + chunk).replace(/\r\n/g, "\n");
+    // C12：增量归一 \r\n——只对新 chunk 做 replace，避免每次 feed 都扫描整个 buffer（O(n²)）。
+    // 跨 chunk 边界的 \r\n：上一段以 \r 结尾且本段以 \n 开头时，去掉上一段末尾的 \r。
+    if (this.buffer.endsWith("\r") && chunk.startsWith("\n")) {
+      this.buffer = this.buffer.slice(0, -1);
+    }
+    this.buffer += chunk.replace(/\r\n/g, "\n");
     const events: SseEvent[] = [];
     let separatorIndex: number;
     while ((separatorIndex = this.buffer.indexOf("\n\n")) !== -1) {
@@ -57,8 +73,15 @@ export function extractDeltaFromChunk(data: string): {
     const json = JSON.parse(data);
     const choice = json.choices?.[0];
     return { delta: choice?.delta?.content ?? "", done: false,
-      toolCalls: choice?.delta?.tool_calls, finishReason: choice?.finish_reason ?? undefined, usage: json.usage };
-  } catch { return { delta: "", done: false }; }
+      toolCalls: choice?.delta?.tool_calls, finishReason: choice?.finish_reason ?? undefined, usage: json.usage ?? json.usageMetadata };
+  } catch {
+    // C12：计数 + 告警（节流前 3 次，避免坏流刷屏），不再完全静默吞错。
+    sseJsonParseErrors += 1;
+    if (sseJsonParseErrors <= 3) {
+      console.warn(`[worldloom] SSE 数据块 JSON 解析失败（已累计 ${sseJsonParseErrors} 次），已跳过该块`);
+    }
+    return { delta: "", done: false };
+  }
 }
 
 export function extractFromCompletion(json: unknown): {
@@ -81,10 +104,10 @@ export function normalizeUsage(usage: unknown): {
   const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
   const promptDetails = (u.prompt_tokens_details ?? u.input_tokens_details) as Record<string, unknown> | undefined;
   return {
-    promptTokens: num(u.prompt_tokens) ?? num(u.input_tokens),
-    completionTokens: num(u.completion_tokens) ?? num(u.output_tokens),
-    // OpenAI: prompt_tokens_details.cached_tokens；Anthropic 风格: cache_read_input_tokens
-    cachedReadTokens: num(promptDetails?.cached_tokens) ?? num(u.cache_read_input_tokens),
+    promptTokens: num(u.prompt_tokens) ?? num(u.input_tokens) ?? num(u.promptTokenCount),
+    completionTokens: num(u.completion_tokens) ?? num(u.output_tokens) ?? num(u.candidatesTokenCount),
+    // OpenAI: prompt_tokens_details.cached_tokens；Anthropic: cache_read_input_tokens；Gemini: cachedContentTokenCount
+    cachedReadTokens: num(promptDetails?.cached_tokens) ?? num(u.cache_read_input_tokens) ?? num(u.cachedContentTokenCount),
     cachedWriteTokens: num(u.cache_creation_input_tokens),
   };
 }

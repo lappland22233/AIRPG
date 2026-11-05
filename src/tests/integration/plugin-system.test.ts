@@ -119,7 +119,7 @@ describe("插件子系统", () => {
     const oldModule = makeModule("1.0.0", "old_upgrade_action");
     BUILTIN_PLUGIN_MODULES["test-upgrade"] = oldModule;
     await manager.install(oldModule.manifest);
-    await manager.setPermission("test.upgrade", "uiPanel:register", true);
+    await manager.setPermission("test.upgrade", "uiPanel:register", true, { confirmed: true });
     await manager.enable("test.upgrade");
     expect(actionTypeRegistry.has("old_upgrade_action")).toBe(true);
     const newModule = makeModule("2.0.0", "new_upgrade_action");

@@ -9,12 +9,13 @@ import { useToast } from '@/app/composables/useToast';
 import { useNavigation } from '@/app/navigation';
 import ToastHost from '@/components/common/ToastHost.vue';
 import TopbarGoalChip from '@/components/guidance/TopbarGoalChip.vue';
-import { LOCAL_STORAGE_UPDATED_EVENT } from '@/modules/save/storage-events';
+import { LOCAL_STORAGE_UPDATED_EVENT, STORAGE_WARNING_EVENT } from '@/modules/save/storage-events';
+import type { StorageWarningDetail } from '@/modules/save/storage-events';
 
 const settings = useSettingsStore();
 const game = useGameStore();
 const { goal } = useGoalGuidance();
-const { toast, dismiss } = useToast();
+const { toast, show, dismiss } = useToast();
 const route = useRoute();
 const router = useRouter();
 const mobileNavOpen = ref(false);
@@ -38,6 +39,13 @@ async function refreshStorage(): Promise<void> {
     const mb = (estimate.usage ?? 0) / (1024 * 1024);
     storageLabel.value = `${mb < 1 ? '<1' : mb.toFixed(1)} MB`;
   } catch { storageLabel.value = '不可用'; }
+}
+
+// 存储层告警桥接：modules 层不依赖 app 层，通过 window 事件上抛，这里转成用户可见 toast
+function handleStorageWarning(event: Event): void {
+  const detail = (event as CustomEvent<StorageWarningDetail>).detail;
+  show(detail?.message ?? '本地存储空间异常，请导出存档备份', 'warning');
+  void refreshStorage();
 }
 
 function closeMobileNav(restoreFocus = false): void {
@@ -67,8 +75,8 @@ watch([() => game.inCombat, () => game.isReady, () => route.fullPath], () => {
     void router.replace({ name: 'combat', params: { worldId: game.worldId } });
   }
 }, { immediate: true });
-onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.addEventListener('keydown', handleKey); });
-onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.removeEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.removeEventListener('keydown', handleKey); document.body.style.overflow = ''; });
+onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.addEventListener(STORAGE_WARNING_EVENT, handleStorageWarning); window.addEventListener('keydown', handleKey); });
+onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.removeEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.removeEventListener(STORAGE_WARNING_EVENT, handleStorageWarning); window.removeEventListener('keydown', handleKey); document.body.style.overflow = ''; });
 </script>
 
 <template>

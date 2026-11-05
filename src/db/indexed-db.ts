@@ -137,6 +137,21 @@ export function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
 }
 
 /**
+ * 存储配额不足判定（阶段一 P1-3）。
+ *
+ * `store.put()` 抛出的 `QuotaExceededError` 是裸 `DOMException`（`runInTransaction`
+ * 直接重抛 work 的原始错误），而事务 `onerror`/`onabort` 路径给的是 `DbError`，
+ * 两条路径都要认出来，否则调用方拿不到「该裁剪了」这个信号。
+ */
+export function isQuotaError(error: unknown): boolean {
+  if (error instanceof DbError) return error.kind === "quota";
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) {
+    return error.name === "QuotaExceededError";
+  }
+  return /quota|配额/i.test(String((error as Error | null)?.message ?? ""));
+}
+
+/**
  * 事务助手：work 中创建的所有请求随事务提交；任一步失败整体回滚。
  *
  * P2-18 修复：事件处理器**在调用 work 之前**挂载。旧实现在 `await work(tx)` 之后才挂
@@ -220,4 +235,42 @@ export async function estimateStorage(): Promise<{ usage: number; quota: number 
     /* 忽略 */
   }
   return null;
+}
+
+/**
+ * 持久化存储状态（阶段一 P1-4）。
+ *
+ * 浏览器默认按「空闲空间 + 启发式」管理站点数据，磁盘吃紧时可以在没有任何提示的
+ * 情况下清掉整个 IndexedDB —— 对本应用而言那就是全部存档。`navigator.storage.persist()`
+ * 请求豁免这种最佳努力清理。
+ *
+ * @returns `true` = 已持久化；`false` = 请求被拒或环境不支持（`unsupported` 标注原因）
+ */
+export interface PersistenceStatus {
+  persisted: boolean;
+  /** 环境不支持相关 API（旧浏览器 / 非安全上下文 / Node 测试环境） */
+  unsupported: boolean;
+}
+
+export async function queryPersistedStorage(): Promise<PersistenceStatus> {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage?.persisted) {
+      return { persisted: false, unsupported: true };
+    }
+    return { persisted: await navigator.storage.persisted(), unsupported: false };
+  } catch {
+    return { persisted: false, unsupported: true };
+  }
+}
+
+export async function requestPersistedStorage(): Promise<PersistenceStatus> {
+  try {
+    if (typeof navigator === "undefined" || !navigator.storage?.persist) {
+      return queryPersistedStorage();
+    }
+    await navigator.storage.persist();
+  } catch {
+    /* 请求失败也要回报当前状态 */
+  }
+  return queryPersistedStorage();
 }

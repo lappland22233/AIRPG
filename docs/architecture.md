@@ -74,7 +74,7 @@ occurredAt / sourceActionId / rulesetVersion / causationIds / importance(S/A/B/C
 
 - `seq` 在时间线内单调递增；回档分支从分叉点继续递增（新时间线从共享前缀的 seq 继续）。
 - 纠错 = 补偿事件（如 `ITEM_REMOVED` 抵消错误的 `ITEM_ACQUIRED`）或新分支，不允许修改/删除已提交事件。
-- 核心事件类型目录（PLAYER_MOVED、ITEM_ACQUIRED、GOLD_CHANGED、DAMAGE_APPLIED、CHARACTER_DIED、QUEST_*、RELATION_CHANGED、WORLD_TIME_ADVANCED、NPC_LEARNED_FACT、PROMISE_*、RULESET_CHANGED、ENDING_TRIGGERED……）在 `engine/event-log/event-catalog.ts` 注册；插件可注册新事件类型，但必须带 Schema 且仍走统一管道。
+- 核心事件类型目录（PLAYER_MOVED、ITEM_ACQUIRED、GOLD_CHANGED、DAMAGE_APPLIED、CHARACTER_DIED、QUEST_*、RELATION_CHANGED、WORLD_TIME_ADVANCED、NPC_LEARNED_FACT、PROMISE_*、RULESET_CHANGED、ENDING_TRIGGERED……）在 `engine/event-catalog.ts` 注册；插件可注册新事件类型，但必须带 Schema 且仍走统一管道。
 
 ## 5. 规则引擎
 
@@ -143,7 +143,7 @@ occurredAt / sourceActionId / rulesetVersion / causationIds / importance(S/A/B/C
 
 ## 11. 存档系统
 
-- IndexedDB 20 个对象仓库（见 data-model.md），索引覆盖 worldId/timelineId/seq/type/actorId/任务状态/记忆类别等。
+- IndexedDB 19 个对象仓库（见 data-model.md），索引覆盖 worldId/timelineId/seq/type/actorId/任务状态/记忆类别等。
 - 快照：每 25 个已提交回合 + 重大任务完成/核心角色死亡/规则修改/重大阵营变化/手动请求；恢复只回放其后事件。
 - 时间线：回档创建新分支，共享历史前缀，记忆按 timelineId 隔离；回档同步恢复全部权威状态与记忆索引。
 - 导入导出：完整 JSON（格式版本/世界配置/规则版本/游戏状态/事件日志/记忆/时间线/快照/叙事历史/元数据），导入前执行格式/版本/Schema/引用/数值/大小/结构八步校验并提供预览；导出排除 API Key 与敏感请求头。

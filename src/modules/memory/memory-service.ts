@@ -10,8 +10,9 @@ import { uuid } from "@/db/uuid";
 import type { AiConfig, GameEvent, MemoryRecord, MemoryRecordInput, RetrievalHit, RetrievalQuery, RetrievalResult, StateReader, SummaryRecord, TurnId } from "@/types";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
+import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { MemoryIndex } from "./memory-index";
-import { retrieve } from "./retrieval-engine";
+import { retrieve, DEFAULT_WEIGHTS } from "./retrieval-engine";
 import { extractMemoriesFromEvents, newMemoryId } from "./memory-extractors";
 import { runPluginExtractors } from "./memory-extractor-registry";
 import { summarizeEvents, verifySummary } from "./summarizer";
@@ -19,6 +20,8 @@ import type { RetrievalWeights } from "@/types";
 import { createEmbeddings } from "@/modules/ai/embedding-service";
 import { modelNameForTask } from "@/modules/ai/ai-config-resolver";
 import { generateAiEventSummary, MAX_EVENTS_PER_AI_SUMMARY } from "@/modules/ai/summary-service";
+import { embedBatch } from "./memory-embedding-batch";
+import { resolveMemoryPreset, type EffectiveMemoryPreset } from "./memory-settings";
 
 export interface MemoryCommitResult {
   created: MemoryRecord[];
@@ -29,6 +32,7 @@ export interface MemoryCommitResult {
 function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
   if (old.category !== input.category || old.factKind !== (input.factKind ?? "certain")) return false;
   const sameIds = (a: string[], b: string[]) => a.length === b.length && a.every((id, i) => id === b[i]);
+  const sortedIds = (ids: string[]) => [...ids].sort();
   switch (input.category) {
     case "death":
     case "quest":
@@ -42,8 +46,19 @@ function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
     case "relationship":
       return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds)
         && old.tags[1] === input.tags?.[1];
+    case "story": {
+      // story 版本化：按 (category, subjectIds排序, eventType标签) 判定同一事实
+      // 取代旧的 default:false（永不 superseded）
+      const oldSorted = sortedIds(old.subjectIds);
+      const newSorted = sortedIds(input.subjectIds);
+      if (!sameIds(oldSorted, newSorted)) return false;
+      // eventType 存储在 tags[0]
+      const oldEventType = old.tags[0] ?? "";
+      const newEventType = input.tags?.[0] ?? "";
+      return oldEventType !== "" && oldEventType === newEventType;
+    }
     default:
-      // Story and unknown plugin categories do not define a stable fact key.
+      // Unknown plugin categories do not define a stable fact key.
       return false;
   }
 }
@@ -51,9 +66,20 @@ function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
 export class MemoryService {
   readonly index = new MemoryIndex();
   private activeScope: { worldId: string; timelineId: string } | null = null;
+  /** 缓存的世界检索权重（load 时从 world.memoryConfig.retentionWeights 读取） */
+  private cachedRetentionWeights: RetrievalWeights | null = null;
+  /** 缓存的有效记忆配置（供 #23 接线 agent-tools） */
+  private cachedPreset: EffectiveMemoryPreset | null = null;
 
   private isActiveScope(worldId: string, timelineId: string): boolean {
     return this.activeScope?.worldId === worldId && this.activeScope.timelineId === timelineId;
+  }
+
+  /** 安全入索引：只有当前活动 scope 一致时才加入内存索引，否则只落库 */
+  indexAddIfActive(memory: MemoryRecord): void {
+    if (this.isActiveScope(memory.worldId, memory.timelineId)) {
+      this.index.add(memory);
+    }
   }
 
   /** 从数据库加载索引 */
@@ -61,9 +87,22 @@ export class MemoryService {
     agentQueryCache.clear();
     this.activeScope = { worldId, timelineId };
     this.index.clear();
+    this.cachedRetentionWeights = null;
+    this.cachedPreset = null;
     const all = await memoriesRepository.byTimeline(timelineId);
     if (!this.isActiveScope(worldId, timelineId)) return;
     this.index.loadAll(all.filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId));
+    // 加载世界配置中的 retentionWeights（死配置接线）
+    try {
+      const world = await worldsRepository.get(worldId);
+      if (world) {
+        const rw = world.memoryConfig?.contextBudget;
+        if (world.ruleset?.memoryRetention?.retentionWeights) {
+          this.cachedRetentionWeights = world.ruleset.memoryRetention.retentionWeights;
+        }
+        this.cachedPreset = resolveMemoryPreset(world.memoryConfig);
+      }
+    } catch { /* 世界不存在时不阻断索引加载 */ }
   }
 
   /**
@@ -124,9 +163,72 @@ export class MemoryService {
     return { created, superseded };
   }
 
-  /** 检索（供上下文构建与记忆界面） */
+  /** 检索（供上下文构建与记忆界面）；内部按 worldId 读取 retentionWeights */
   search(query: RetrievalQuery, weights?: RetrievalWeights): RetrievalResult {
-    return retrieve(this.index, query, weights);
+    const effectiveWeights = weights ?? this.cachedRetentionWeights ?? DEFAULT_WEIGHTS;
+    const result = retrieve(this.index, query, effectiveWeights);
+    // 检索命中异步更新 lastAccessedAt（不阻断主流程）
+    if (result.hits.length > 0) {
+      this.updateLastAccessed(result.hits.map((h) => h.memory.id)).catch(() => {});
+    }
+    return result;
+  }
+
+  /** 异步更新记忆的 lastAccessedAt */
+  private async updateLastAccessed(ids: string[]): Promise<void> {
+    const now = Date.now();
+    for (const id of ids) {
+      const memory = this.index.get(id);
+      if (memory) memory.lastAccessedAt = now;
+    }
+    // 批量落库（fire-and-forget，失败不影响游戏流程）
+    const records = ids.map((id) => this.index.get(id)).filter(Boolean) as MemoryRecord[];
+    if (records.length > 0) {
+      try { await memoriesRepository.putMany(records); } catch { /* ignore */ }
+    }
+  }
+
+  /**
+   * 基础衰减：根据 importanceLevel + lastAccessedAt + validFrom 降权。
+   * S 级永不降级；A 级只在超过 90 天未访问时降为 B；B/C 级超过 30 天未访问降低 importance。
+   * 应由定期维护任务调用。
+   */
+  async applyDecay(currentWorldTime: number): Promise<number> {
+    const now = Date.now();
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    let decayed = 0;
+    for (const memory of this.index.all()) {
+      if (memory.status !== "active") continue;
+      if (memory.importanceLevel === "S") continue; // S 级永不降级
+      const lastAccess = memory.lastAccessedAt ?? memory.createdAt;
+      const daysSinceAccess = (now - lastAccess) / DAY_MS;
+      const worldAge = currentWorldTime - memory.validFrom;
+      const worldDays = worldAge / (60 * 24);
+
+      if (memory.importanceLevel === "A" && daysSinceAccess > 90 && worldDays > 90) {
+        memory.importanceLevel = "B";
+        memory.importance = Math.max(0.3, memory.importance * 0.7);
+        decayed++;
+      } else if ((memory.importanceLevel === "B" || memory.importanceLevel === "C") && daysSinceAccess > 30) {
+        memory.importance = Math.max(0.1, memory.importance * 0.85);
+        decayed++;
+      }
+    }
+    if (decayed > 0) {
+      const all = this.index.all().filter((m) => m.status === "active");
+      try { await memoriesRepository.putMany(all); } catch { /* ignore */ }
+    }
+    return decayed;
+  }
+
+  /** 获取当前活动的有效记忆配置（供 #23 接线 agent-tools 读取 retrievalTopK/maxContextTokens） */
+  getEffectivePreset(): EffectiveMemoryPreset | null {
+    return this.cachedPreset;
+  }
+
+  /** 获取当前活动的检索权重 */
+  getRetentionWeights(): RetrievalWeights | null {
+    return this.cachedRetentionWeights;
   }
 
   async recentSummaries(timelineId: string, limit = 2, currentSeq = Number.POSITIVE_INFINITY): Promise<SummaryRecord[]> {
@@ -207,44 +309,34 @@ export class MemoryService {
     let embedded = 0;
     for (let offset = 0; offset < pending.length; offset += 32) {
       const batch = pending.slice(offset, offset + 32);
-      const result = await createEmbeddings({
+      const result = await embedBatch({
+        batch,
         config,
-        texts: batch.map((memory) => memory.content.slice(0, 8000)),
-        worldId: batch[0].worldId,
-        timelineId: batch[0].timelineId,
         turnId,
+        onPersisted: (memories) => {
+          for (const memory of memories) this.indexAddIfActive(memory);
+        },
       });
-      const updates: MemoryRecord[] = [];
-      for (let i = 0; i < batch.length; i += 1) {
-        const latest = await memoriesRepository.get(batch[i].id);
-        if (latest) updates.push({ ...latest, embedding: result.vectors[i], embeddingModelName: result.modelName });
-      }
-      if (updates.length > 0) {
-        await memoriesRepository.putMany(updates);
-        // Vector data is durable even if the player switched worlds while the request was in flight.
-        // The singleton index must only receive records for its currently loaded world and timeline.
-        if (this.isActiveScope(batch[0].worldId, batch[0].timelineId)) {
-          for (const memory of updates) this.index.add(memory);
-        }
-        embedded += updates.length;
-      }
+      embedded += result.updates.length;
     }
     return embedded;
   }
 
-  /** 生成并持久化摘要（可恢复性校验后写入） */
+  /** 生成并持久化摘要（可恢复性校验后写入）；校验失败时返回 problems 并回退本地抽取式摘要 */
   async createSummary(worldId: string, timelineId: string, events: GameEvent[], config?: AiConfig): Promise<{ ok: boolean; problems: string[] }> {
     const problems: string[] = [];
     const ordered = [...events].sort((a, b) => a.seq - b.seq);
+    if (ordered.length === 0) return { ok: true, problems: [] };
     // Reuse existing IDs for the same range, including records created before
     // timeline-scoped IDs were introduced, so retries do not duplicate them.
     const existing = await summariesRepository.byTimeline(timelineId);
     const batches = config?.aiSummaries && ordered.length > MAX_EVENTS_PER_AI_SUMMARY
       ? Array.from({ length: Math.ceil(ordered.length / MAX_EVENTS_PER_AI_SUMMARY) }, (_, index) => ordered.slice(index * MAX_EVENTS_PER_AI_SUMMARY, (index + 1) * MAX_EVENTS_PER_AI_SUMMARY))
       : [ordered];
-    const prepared: ReturnType<typeof summarizeEvents>[] = [];
+    const prepared: SummaryRecord[] = [];
     for (const batch of batches) {
       const summary = summarizeEvents({ worldId, timelineId, events: batch, createdAt: Date.now() });
+      if (!summary) continue; // 空事件不落库
       const previous = existing.find((record) => record.worldId === worldId && record.fromSeq === summary.fromSeq && record.toSeq === summary.toSeq);
       if (previous) summary.id = previous.id;
       if (config?.aiSummaries && batch.length > 0) {
@@ -255,12 +347,33 @@ export class MemoryService {
         }
       }
       const verification = verifySummary(summary, batch);
-      if (!verification.ok) return verification;
+      if (!verification.ok) {
+        // 校验失败：回退本地抽取式摘要（不用 AI 生成的 content）
+        problems.push(...verification.problems);
+        const fallback = summarizeEvents({ worldId, timelineId, events: batch, createdAt: Date.now() });
+        if (fallback) {
+          if (previous) fallback.id = previous.id;
+          prepared.push(fallback);
+        }
+        continue;
+      }
       prepared.push(summary);
     }
+    if (prepared.length === 0) return { ok: true, problems };
     // 一个回合产生多段摘要时整体写入，避免中途失败后同回合被误判为已摘要。
     await summariesRepository.putMany(prepared);
     return { ok: true, problems };
+  }
+
+  /**
+   * 获取区间摘要供上下文注入（供 #23 接线）。
+   * 返回指定 seq 范围内的所有摘要，按 fromSeq 升序。
+   */
+  async getSummariesInRange(timelineId: string, fromSeq: number, toSeq: number): Promise<SummaryRecord[]> {
+    const summaries = await summariesRepository.byTimeline(timelineId);
+    return summaries
+      .filter((s) => s.toSeq >= fromSeq && s.fromSeq <= toSeq)
+      .sort((a, b) => a.fromSeq - b.fromSeq);
   }
 
   allMemories(): MemoryRecord[] {

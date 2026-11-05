@@ -15,6 +15,27 @@ import type { LootDrop } from "./loot";
 import type { CombatState } from "./combat-session";
 import type { ItemDefinition, LocationConnection, LocationDefinition, WorldDefinition } from "./world";
 
+/**
+ * 校验摘要算法标识（阶段一 P1-5）。
+ *
+ * 修前摘要只是一个裸字符串：环境缺少 `crypto.subtle` 时会降级到 FNV，
+ * 换一台机器（有 subtle）读同一份存档就会「摘要不匹配」——被误判为篡改。
+ * 带上算法标识后，校验方可以把「算法不同」降级为 warning 而非硬拒绝。
+ */
+export type ChecksumAlgorithm = "sha256" | "fnv64";
+
+/** 带算法标识的校验摘要（新格式） */
+export interface Checksum {
+  alg: ChecksumAlgorithm;
+  value: string;
+}
+
+/**
+ * 存档文件里持久化的摘要：新格式为 `{ alg, value }`，
+ * 旧格式为裸字符串（按内容形态推断算法，保持向后兼容）。
+ */
+export type StoredChecksum = string | Checksum;
+
 export interface TimelineMeta {
   id: TimelineId;
   worldId: WorldId;
@@ -73,8 +94,16 @@ export interface Snapshot {
   rulesetVersion: number;
   memoryIndexVersion: number;
   state: SerializedGameState;
-  /** SHA-256（Web Crypto） */
+  /**
+   * 状态摘要（裸值）。
+   *
+   * 保持字符串而非 `{ alg, value }`：运行时（`GameRuntime.load` / `rollbackTimeline` /
+   * 导入）用严格 `===` 比较重算值，改成对象会让所有既有快照被判为损坏，
+   * 每次加载退化为全量事件回放。算法标识放在兄弟字段 `checksumAlg`。
+   */
   checksum: string;
+  /** 摘要算法；缺省视为 `sha256`（旧快照兼容） */
+  checksumAlg?: ChecksumAlgorithm;
   createdAt: number;
   trigger: "periodic" | "quest_major" | "character_death" | "ruleset_change" | "faction_change" | "manual";
 }
@@ -188,8 +217,11 @@ export interface SaveFile {
   gameState: SerializedGameState;
   /** 按插件 saveData 策略处理 */
   pluginData?: Record<string, unknown>;
-  /** 对以上内容的 SHA-256 */
-  checksum: string;
+  /**
+   * 对以上内容的摘要（不含 checksum 字段本身）。
+   * 新导出写入 `{ alg, value }`；旧存档的裸字符串仍可读（按内容推断算法）。
+   */
+  checksum: StoredChecksum;
 }
 
 /** 导入校验结果 */
@@ -232,6 +264,15 @@ export interface SaveDiagnostics {
   problems: Array<{ severity: "error" | "warning"; code: string; detail: string }>;
   repaired?: { removedEvents: number; removedMemories: number; removedSnapshots: number };
   checkedAt: number;
+}
+
+/** 修复执行参数 */
+export interface RepairOptions {
+  /**
+   * 允许「全量清除」：连续前缀为空（`lastValidSeq === 0`）时，修复等价于删光整条时间线。
+   * 缺省拒绝并提示先导出原始数据。
+   */
+  allowFullWipe?: boolean;
 }
 
 /** 导入参数（分块与进度回调） */

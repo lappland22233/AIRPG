@@ -17,6 +17,12 @@ const WRITE_STORES: StoreName[] = ["events", "characters", "quests", "items", "l
 
 export class TransactionEngine {
   private state: GameState;
+  /**
+   * P0/P2 提交串行化锁（单例 mutex 语义）：
+   * 保证 head 合并按 commit 调用顺序执行，外部并发调用不会导致 head 合并顺序颠倒。
+   * 锁在 IDBTransaction.oncomplete 后才释放（runInTransaction 内部已 await oncomplete）。
+   */
+  private commitLock: Promise<void> = Promise.resolve();
 
   constructor(state: GameState) {
     this.state = state;
@@ -30,11 +36,28 @@ export class TransactionEngine {
   /**
    * 原子提交：events 追加 + 实体变更 + 状态头（同一事务）。
    *
+   * P0/P2 串行化：通过 commitLock 保证并发调用按序执行，
+   * 锁在事务 oncomplete 后释放（runInTransaction 内部已 await completion）。
+   *
    * P2-18：实体文档**只写发生变更的条目**（与 `since` 逐条比较），
    * 消除「每回合全量重写全部角色/任务/物品/地点」的写放大；
    * 未提供 `since` 时保持全量写入（重建/迁移场景）。
    */
   async commit(action: GameAction, events: GameEvent[], options: { since?: GameState } = {}): Promise<CommitResult> {
+    // 串行化：等待前一次提交完成（oncomplete）后才开始本次事务
+    const previousLock = this.commitLock;
+    let releaseLock: () => void;
+    this.commitLock = new Promise<void>((resolve) => { releaseLock = resolve; });
+    await previousLock;
+
+    try {
+      return await this.commitInner(action, events, options);
+    } finally {
+      releaseLock!();
+    }
+  }
+
+  private async commitInner(action: GameAction, events: GameEvent[], options: { since?: GameState } = {}): Promise<CommitResult> {
     const state = this.state;
     const since = options.since;
     await runInTransaction(WRITE_STORES, "readwrite", (tx) => {

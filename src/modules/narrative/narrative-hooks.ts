@@ -13,6 +13,16 @@ import type {
 
 const hooks = new Map<string, NarrativeHookDefinition>();
 
+/** 钩子单次执行超时（毫秒） */
+const HOOK_TIMEOUT_MS = 1000;
+/** promptAddendum 合并后最大字符数 */
+const MAX_ADDENDUM_LENGTH = 500;
+
+export interface NarrativeHookRunResult extends NarrativeHookResult {
+  /** 执行失败的钩子 ID 及原因 */
+  failures?: Array<{ hookId: string; reason: string }>;
+}
+
 export function registerNarrativeHook(def: NarrativeHookDefinition): Disposable {
   hooks.set(def.id, def);
   return {
@@ -32,15 +42,32 @@ export function listNarrativeHooks(phase?: NarrativeHookPhase): NarrativeHookDef
   return phase ? all.filter((h) => h.phase === phase) : all;
 }
 
-/** 运行某阶段的全部钩子；单个钩子异常被隔离，不影响其它钩子与主流程。 */
+/** 带超时的 Promise 包装 */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时 (${ms}ms)`)), ms);
+    promise.then(
+      (val) => { clearTimeout(timer); resolve(val); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
+/** 运行某阶段的全部钩子；单个钩子异常/超时被隔离，不影响其它钩子与主流程。 */
 export async function runNarrativeHooks(
   phase: NarrativeHookPhase,
   payload: NarrativeHookPayload,
-): Promise<NarrativeHookResult> {
-  const merged: NarrativeHookResult = {};
+): Promise<NarrativeHookRunResult> {
+  const merged: NarrativeHookRunResult = {};
+  const failures: Array<{ hookId: string; reason: string }> = [];
+
   for (const hook of listNarrativeHooks(phase)) {
     try {
-      const result = await hook.handler(payload);
+      const result = await withTimeout(
+        Promise.resolve(hook.handler(payload)),
+        HOOK_TIMEOUT_MS,
+        `叙事钩子 ${hook.id}`,
+      );
       if (!result) continue;
       if (result.promptAddendum) {
         merged.promptAddendum = merged.promptAddendum
@@ -49,8 +76,20 @@ export async function runNarrativeHooks(
       }
       if (result.narration) merged.narration = result.narration;
     } catch (error) {
-      console.warn(`[worldloom] 叙事钩子 ${hook.id} 执行失败：`, error);
+      const reason = error instanceof Error ? error.message : String(error);
+      console.warn(`[worldloom] 叙事钩子 ${hook.id} 执行失败：`, reason);
+      failures.push({ hookId: hook.id, reason });
     }
   }
+
+  // promptAddendum 长度上限截断
+  if (merged.promptAddendum && merged.promptAddendum.length > MAX_ADDENDUM_LENGTH) {
+    console.warn(
+      `[worldloom] promptAddendum 超过 ${MAX_ADDENDUM_LENGTH} 字符，已截断（原始 ${merged.promptAddendum.length} 字符）`,
+    );
+    merged.promptAddendum = merged.promptAddendum.slice(0, MAX_ADDENDUM_LENGTH);
+  }
+
+  if (failures.length > 0) merged.failures = failures;
   return merged;
 }

@@ -25,18 +25,18 @@ export interface RuntimeFailureIssue {
   evidence?: string;
 }
 
-async function timelineMeta(worldId: string, timelineId: string) {
-  const existing = await timelinesRepository.get(timelineId);
-  return existing ?? { id: timelineId, worldId, createdAt: Date.now() };
-}
-
 async function saveContextIssues(input: {
   worldId: string;
   timelineId: string;
   turnId?: TurnId;
   issues: RuntimeFailureIssue[];
 }): Promise<void> {
-  const meta = await timelineMeta(input.worldId, input.timelineId);
+  // 时间线不存在时直接返回，不伪造 meta 写入幽灵记录
+  const meta = await timelinesRepository.get(input.timelineId);
+  if (!meta) {
+    console.warn(`[worldloom] 上下文纠错跳过：时间线 ${input.timelineId} 不存在`);
+    return;
+  }
   const current = meta.contextCorrections ?? [];
   const added: ContextCorrectionIssue[] = input.issues.map((issue) => ({
     id: issue.id ?? uuid(),
@@ -132,6 +132,7 @@ async function reflectAndSave(input: {
       if (!world) throw new Error("保存反思规则时世界不存在");
       const issueId = input.issues.map((issue) => issue.id).filter(Boolean).join(",") || uuid();
       const current = world.memoryConfig.promptCorrections ?? [];
+      // 去重按 scope + 规则文本归一（同一类失败不重复累积规则）
       const duplicate = current.some((item) => item.scope === input.issues[0]?.scope && item.instruction === instruction);
       if (!duplicate) {
         const correction: MemoryPromptCorrection = {
@@ -140,6 +141,8 @@ async function reflectAndSave(input: {
           scope: input.issues[0]?.scope ?? "game",
           instruction,
           createdAt: Date.now(),
+          // 标记来源时间线，供读取侧按当前时间线过滤（消除跨分支污染）
+          timelineId: input.timelineId,
         };
         world.memoryConfig.promptCorrections = [...current, correction].slice(-MAX_PERSISTENT_PROMPT_CORRECTIONS);
         world.updatedAt = Date.now();
@@ -199,10 +202,12 @@ export async function handleRuntimeFailures(input: {
   budget?: AgentBudget;
   signal?: AbortSignal;
 }): Promise<void> {
+  // 去重按 scope + channel（失败种类）归一：同种类失败只保留第一条，
+  // 避免同一问题因 summary/evidence 措辞差异而重复反思。
   const seen = new Set<string>();
   const issues = input.issues.filter((issue) => {
     if (!issue.summary.trim()) return false;
-    const key = `${issue.scope}\u0000${issue.channel}\u0000${issue.summary}\u0000${issue.evidence ?? ""}`;
+    const key = `${issue.scope}\u0000${issue.channel}`;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -256,4 +261,15 @@ export async function clearWorldPromptCorrections(worldId: string): Promise<void
   world.memoryConfig.promptCorrections = [];
   world.updatedAt = Date.now();
   await worldsRepository.put(world);
+}
+
+/**
+ * 按当前时间线过滤反思纠正规则：保留本时间线产生的规则与未标记来源的旧规则，
+ * 排除其它分支产生的规则（消除跨分支污染）。供上下文组装侧调用。
+ */
+export function filterCorrectionsForTimeline(
+  corrections: MemoryPromptCorrection[] | undefined,
+  timelineId: string,
+): MemoryPromptCorrection[] {
+  return (corrections ?? []).filter((c) => !c.timelineId || c.timelineId === timelineId);
 }

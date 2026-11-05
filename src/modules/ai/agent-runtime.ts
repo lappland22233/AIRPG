@@ -68,8 +68,11 @@ export class AgentBudget {
     return step;
   }
   account(usage: TokenUsage | undefined, estimate: number): void {
-    const actual = (usage?.promptTokens ?? 0) + (usage?.completionTokens ?? 0);
-    if (actual > estimate) this.tokens += actual - estimate;
+    // C14：供应商**完整**报告用量时多退少补——actual<estimate 退还预扣差额，actual>estimate 补扣。
+    // 用量缺失（含只报 prompt 或只报 completion 一半）时保守保留预扣，避免低估预算导致超额请求。
+    if (usage?.promptTokens === undefined || usage?.completionTokens === undefined) return;
+    const actual = usage.promptTokens + usage.completionTokens;
+    this.tokens += actual - estimate;
   }
   claimTool(signal?: AbortSignal): void {
     this.check(signal);

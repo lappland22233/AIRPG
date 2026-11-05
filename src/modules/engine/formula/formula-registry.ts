@@ -35,12 +35,20 @@ export class FormulaRegistry {
   setRuleset(ruleset: Pick<WorldRuleset, "version" | "formulas" | "changedBy" | "createdAt" | "changeNote">): void {
     this.formulas = { ...ruleset.formulas };
     this.version = ruleset.version;
+    const last = this.history[this.history.length - 1];
+    if (last && last.version === ruleset.version && last.changedBy === ruleset.changedBy) {
+      return;
+    }
     this.history.push({
       version: ruleset.version,
       changedBy: ruleset.changedBy,
       at: ruleset.createdAt,
       changeNote: ruleset.changeNote,
     });
+    // 阶段五长局优化：保留最新 50 条版本历史，避免长局规则版本无界膨胀
+    if (this.history.length > 50) {
+      this.history = this.history.slice(-50);
+    }
   }
 
   /** 插件覆写入口（阶段 7 接 PluginRegistry；当前仅记录） */
@@ -50,6 +58,9 @@ export class FormulaRegistry {
     this.formulas = next as unknown as RuleFormulas;
     this.version += 1;
     this.history.push({ version: this.version, changedBy: "plugin", at: Date.now(), changeNote: `覆写 ${name}` });
+    if (this.history.length > 50) {
+      this.history = this.history.slice(-50);
+    }
   }
 
   /**
@@ -63,6 +74,9 @@ export class FormulaRegistry {
     this.formulas = next as unknown as RuleFormulas;
     this.version += 1;
     this.history.push({ version: this.version, changedBy: "plugin", at: Date.now(), changeNote: `覆写 ${name}` });
+    if (this.history.length > 50) {
+      this.history = this.history.slice(-50);
+    }
     return { previous };
   }
 

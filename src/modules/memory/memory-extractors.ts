@@ -10,13 +10,72 @@ type Extractor = (event: GameEvent) => MemoryRecordInput[];
 
 function memory(
   event: GameEvent,
-  input: Omit<MemoryRecordInput, "sourceEventIds" | "validFrom">,
+  input: Omit<MemoryRecordInput, "sourceEventIds" | "validFrom" | "sourceSeq">,
 ): MemoryRecordInput {
   return {
     ...input,
     sourceEventIds: [event.id as EventId],
     validFrom: event.occurredAt,
+    sourceSeq: event.seq,
   };
+}
+
+/** 已被专用抽取器处理的事件类型（兜底抽取器排除这些） */
+const HANDLED_TYPES = new Set([
+  "PLAYER_INTENT_DECLARED", "CHARACTER_DIED", "CHARACTER_REVIVED",
+  "QUEST_COMPLETED", "QUEST_FAILED", "PROMISE_MADE", "PROMISE_FULFILLED", "PROMISE_BROKEN",
+  "FACTION_REPUTATION_CHANGED", "RELATION_CHANGED", "NPC_LEARNED_FACT",
+]);
+
+/** 按事件类型生成自然语言描述（替代裸 JSON.stringify 截断） */
+function describeEventNatural(event: GameEvent): string {
+  const p = event.payload;
+  switch (event.type) {
+    case "ITEM_ACQUIRED":
+      return `获得了物品 ${String(p.itemId ?? "未知")}（来源：${String(p.source ?? p.reason ?? "未知")}）`;
+    case "ITEM_REMOVED":
+      return `失去了物品 ${String(p.itemId ?? "未知")}（原因：${String(p.reason ?? "未知")}）`;
+    case "ITEM_CONSUMED":
+      return `消耗了物品 ${String(p.itemId ?? "未知")}`;
+    case "PLAYER_MOVED":
+      return `前往了 ${String(p.toLocationId ?? "未知地点")}`;
+    case "NPC_MOVED":
+      return `${String(p.characterId ?? "某人")} 前往了 ${String(p.toLocationId ?? "未知地点")}`;
+    case "CHARACTER_TALKED":
+      return `与 ${String(p.characterId ?? "某人")} 交谈了关于「${String(p.topic ?? "")}」的内容`;
+    case "DAMAGE_APPLIED":
+      return `${String(p.targetId ?? "某人")} 受到了 ${Number(p.amount ?? 0)} 点伤害`;
+    case "CHARACTER_HEALED":
+      return `${String(p.targetId ?? "某人")} 恢复了生命`;
+    case "GOLD_CHANGED":
+      return `${Number(p.delta) >= 0 ? "获得" : "花费"}了 ${Math.abs(Number(p.delta))} ${String(p.currencyId ?? "金币")}`;
+    case "EXPERIENCE_GAINED":
+      return `获得了 ${Number(p.amount ?? 0)} 点经验`;
+    case "LEVEL_UP":
+      return `升到了 ${Number(p.toLevel ?? 0)} 级`;
+    case "QUEST_ACCEPTED":
+      return `接受了任务 ${String(p.questId ?? "未知")}`;
+    case "QUEST_STAGE_CHANGED":
+      return `任务 ${String(p.questId ?? "")} 阶段变化：${String(p.stageId ?? "")}`;
+    case "WORLD_TIME_ADVANCED":
+      return `时间推进到第 ${Math.floor(Number(p.to ?? 0) / (24 * 60)) + 1} 天`;
+    case "CHARACTER_INCAPACITATED":
+      return `${String(p.characterId ?? "某人")} 被击倒了`;
+    case "CHARACTER_RECOVERED":
+      return `${String(p.characterId ?? "某人")} 恢复了行动能力`;
+    case "COMPANION_RECRUITED":
+      return `${String(p.characterId ?? "某人")} 加入了队伍`;
+    case "COMPANION_DISMISSED":
+      return `${String(p.characterId ?? "某人")} 离开了队伍`;
+    default: {
+      // 通用模板：提取 payload 中的关键信息
+      const keys = Object.entries(p)
+        .filter(([, v]) => typeof v === "string" || typeof v === "number")
+        .slice(0, 4)
+        .map(([k, v]) => `${k}=${v}`);
+      return `${event.type}${keys.length > 0 ? "：" + keys.join("，") : ""}`;
+    }
+  }
 }
 
 /** 事件类型 → 重要性 → 记忆类别的映射表（核心抽取规则） */
@@ -162,13 +221,13 @@ const EXTRACTORS: Array<{ match: (e: GameEvent) => boolean; extract: Extractor }
     ],
   },
   {
-    // 关键剧情（S/A 级事件本身）
-    match: (e) => (e.importance === "S" || e.importance === "A") && e.type !== "PLAYER_INTENT_DECLARED",
+    // 关键剧情（S/A 级事件本身）—— 自然语言模板替代裸 JSON.stringify
+    match: (e) => (e.importance === "S" || e.importance === "A") && e.type !== "PLAYER_INTENT_DECLARED" && !HANDLED_TYPES.has(e.type),
     extract: (e) => [
       memory(e, {
         category: "story",
         subjectIds: [String(e.actorId ?? ""), ...(e.targetIds ?? [])].filter(Boolean),
-        content: `${e.type}：${JSON.stringify(e.payload).slice(0, 200)}`,
+        content: describeEventNatural(e),
         importance: e.importance === "S" ? 0.95 : 0.7,
         importanceLevel: e.importance as Importance,
         factKind: "certain",
@@ -189,11 +248,27 @@ export function extractMemoriesFromEvent(event: GameEvent): MemoryRecordInput[] 
   return results;
 }
 
-/** 批量抽取 */
+/** 批量抽取（含批内 sameFact 合并：同一批次中相同事实只保留最后一条） */
 export function extractMemoriesFromEvents(events: GameEvent[]): MemoryRecordInput[] {
   const out: MemoryRecordInput[] = [];
   for (const event of events) out.push(...extractMemoriesFromEvent(event));
-  return out;
+  // 批内合并：相同 (category, subjectIds排序, tags[0]) 的只保留最后一条
+  const seen = new Map<string, number>();
+  const merged: MemoryRecordInput[] = [];
+  for (let i = 0; i < out.length; i++) {
+    const input = out[i];
+    const key = `${input.category}|${[...input.subjectIds].sort().join(",")}|${input.tags?.[0] ?? ""}`;
+    if (input.category === "story" && key !== "||") {
+      const prev = seen.get(key);
+      if (prev !== undefined) {
+        merged[prev] = input; // 替换为更新的版本
+        continue;
+      }
+      seen.set(key, merged.length);
+    }
+    merged.push(input);
+  }
+  return merged;
 }
 
 /** 生成记忆 ID */

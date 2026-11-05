@@ -15,6 +15,7 @@
  */
 
 import type { ProposedEvent, TurnId } from "@/types";
+import { isSystemOnlyEvent } from "./event-catalog";
 import { sha256Hex } from "@/db/checksum";
 /**
  * 载荷领域引用键（按事件类型选取，避免同名字段在无关事件里被误判）：
@@ -101,7 +102,7 @@ import { MAX_RELATION_DELTA } from "./favorability";
 /** 关系维度白名单（RELATION_CHANGED 的 dimension 只允许四类） */
 const RELATION_DIMENSIONS = new Set(["trust", "hostility", "respect", "affection"]);
 
-export type VerifyResult = { ok: true } | { ok: false; reason: string };
+export type VerifyResult = { ok: true; patchedEvent?: ProposedEvent } | { ok: false; reason: string };
 
 /**
  * AI 单条提议的金币变动上限（|delta| 超出按幻觉/恶意剔除）。
@@ -179,6 +180,11 @@ const OK: VerifyResult = { ok: true };
 
 function fail(reason: string): VerifyResult {
   return { ok: false, reason };
+}
+
+/** 构造钳制后的事件副本（绝不修改入参） */
+function patched(event: ProposedEvent, payloadPatch: Record<string, unknown>): VerifyResult {
+  return { ok: true, patchedEvent: { ...event, payload: { ...event.payload, ...payloadPatch } } };
 }
 
 /**
@@ -537,6 +543,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       return OK;
     }
     case "DAMAGE_APPLIED": {
+      // P0-3 一击必杀封堵：DAMAGE_APPLIED 必须携带有效角色 actorId
+      if (!event.actorId) return fail("伤害提议缺少 actorId（攻击者），无法校验伤害上界");
+      const attacker = state.characters.get(event.actorId);
+      if (!attacker) return fail(`伤害提议的攻击者不存在：${event.actorId}`);
       const target = state.characters.get(String(p.targetId ?? ""));
       if (!target) return OK; // 引用校验已剔除
       if (!target.alive) return fail(`目标已死亡，无法受伤：${target.name}`);
@@ -544,8 +554,8 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!Number.isFinite(amount) || amount < 0) return fail(`伤害数值非法：${String(p.amount)}`);
       // 上界 = 攻击公式上界 与 目标 maxHp 比例上限 取大（前者覆盖高攻角色，后者覆盖公式不可用场景）
       const cap = Math.max(attackUpperBound(state, event.actorId), Math.floor(target.maxHp * MAX_DAMAGE_HP_RATIO));
-      // 宽进严出：超上限时钳制到上界，而不是丢掉整条（AI 的「重击」仍落地为一次有效攻击）
-      if (amount > cap) p.amount = cap;
+      // 宽进严出：超上限时钳制到上界（返回副本，不修改入参）
+      if (amount > cap) return patched(event, { amount: cap });
       return OK;
     }
     case "QUEST_ACCEPTED":
@@ -666,13 +676,13 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       // 幅度上限：与好感度共用 MAX_RELATION_DELTA（防 AI 一步刷满或打崩关系）
       const delta = Number(p.delta);
       if (!Number.isFinite(delta)) return fail(`关系变动数值非法：${String(p.delta)}`);
-      // 宽进严出：超限钳制到单条上限，而不是丢掉整条
-      if (Math.abs(delta) > MAX_RELATION_DELTA) {
-        p.delta = Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta));
-      }
       // 禁自关系：关系必须指向另一个角色
       if (String(p.subjectId) === String(p.targetId)) {
         return fail("关系变动不允许指向自己（subjectId 与 targetId 相同）");
+      }
+      // 宽进严出：超限钳制到单条上限（返回副本，不修改入参）
+      if (Math.abs(delta) > MAX_RELATION_DELTA) {
+        return patched(event, { delta: Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta)) });
       }
       return OK;
     }
@@ -680,13 +690,13 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       // 幅度上限：同 RELATION_CHANGED，复用 MAX_RELATION_DELTA
       const delta = Number(p.delta);
       if (!Number.isFinite(delta)) return fail(`好感度变动数值非法：${String(p.delta)}`);
-      // 宽进严出：超限钳制到单条上限
-      if (Math.abs(delta) > MAX_RELATION_DELTA) {
-        p.delta = Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta));
-      }
       // 禁自关系：好感度必须指向另一个角色
       if (String(p.subjectId) === String(p.targetId)) {
         return fail("好感度变动不允许指向自己（subjectId 与 targetId 相同）");
+      }
+      // 宽进严出：超限钳制到单条上限（返回副本，不修改入参）
+      if (Math.abs(delta) > MAX_RELATION_DELTA) {
+        return patched(event, { delta: Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta)) });
       }
       return OK;
     }
@@ -709,10 +719,12 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!c) return OK; // 引用校验已剔除
       const amount = Number(p.amount);
       if (!Number.isFinite(amount) || amount <= 0) return fail(`经验数值非法：${String(p.amount)}`);
-      // 宽进严出：超限钳制到上限；totalAfter 一律按实际授予重算（AI 的估算误差不该丢弃奖励）
+      // 宽进严出：超限钳制到上限；totalAfter 一律按实际授予重算（返回副本，不修改入参）
       const granted = Math.min(amount, MAX_AI_EXP_GAIN);
-      if (granted !== amount) p.amount = granted;
-      p.totalAfter = c.experience + Math.floor(granted);
+      const newTotalAfter = c.experience + Math.floor(granted);
+      if (granted !== amount || p.totalAfter !== newTotalAfter) {
+        return patched(event, { amount: granted, totalAfter: newTotalAfter });
+      }
       return OK;
     }
     case "LEVEL_UP": {
@@ -722,15 +734,17 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       const cap = levelCapOf(state);
       if (!Number.isInteger(toLevel) || toLevel < 1) return fail(`升级目标等级非法：${String(p.toLevel)}`);
       if (toLevel <= c.level) return fail(`等级只能提升（${c.level} → ${toLevel}）`);
-      // 宽进严出：超出上限时钳制到上限（已达上限才拒绝）
+      // 宽进严出：超出上限时钳制到上限（已达上限才拒绝；返回副本，不修改入参）
+      let effectiveLevel = toLevel;
       if (toLevel > cap) {
         if (cap <= c.level) return fail(`已达等级上限（${cap}）`);
-        p.toLevel = cap;
+        effectiveLevel = cap;
       }
-      const required = expThresholdForLevel(state, toLevel);
+      const required = expThresholdForLevel(state, effectiveLevel);
       if (required !== undefined && c.experience < required) {
-        return fail(`经验不足，无法升到 ${toLevel} 级（需要 ${required}，当前 ${c.experience}）`);
+        return fail(`经验不足，无法升到 ${effectiveLevel} 级（需要 ${required}，当前 ${c.experience}）`);
       }
+      if (effectiveLevel !== toLevel) return patched(event, { toLevel: effectiveLevel });
       return OK;
     }
     case "CHARACTER_HEALED": {
@@ -785,8 +799,13 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
 /**
  * 单条复核（唯一强度）：引用存在性 → 载荷地点引用 → 角色可行动 → 类型级守卫 → 隐藏类禁令。
  * 任何失败只拒绝该条，不触碰权威状态。
+ * 钳制发生时返回 patchedEvent（入参绝不被修改）。
  */
 export function verifyProposalEvent(event: ProposedEvent, state: GameState): VerifyResult {
+  // 0. 阶段六：系统专属内部事件禁令（AI 绝不得直接提议规则变更、系统结算等）
+  if (isSystemOnlyEvent(event.type)) {
+    return fail(`事件类型 ${event.type} 为系统专属内部事件，系统事件不可由 AI 提议`);
+  }
   // 1. 引用再校验：以落地时刻状态为准，AI 响应时的引用可能已失效
   const refError = checkReferences(event, state);
   if (refError) return fail(refError);
@@ -800,20 +819,23 @@ export function verifyProposalEvent(event: ProposedEvent, state: GameState): Ver
   // 2. 角色 alive / actionState 可行动
   const actorCheck = actorActionable(event, state);
   if (!actorCheck.ok) return actorCheck;
-  // 3. 类型级守卫（switch）
+  // 3. 类型级守卫（switch）——可能返回 patchedEvent
   const guardCheck = verifyTypeGuard(event, state);
   if (!guardCheck.ok) return guardCheck;
   // 4. 隐藏类提议禁令
   if (isHiddenProposal(event, state) && !state.world.ruleset.eventLegality.aiMayProposeHiddenEvents) {
     return fail("世界规则禁止 AI 提议隐藏类事件");
   }
+  // 传播类型守卫产生的钳制副本
+  if (guardCheck.ok && guardCheck.patchedEvent) return guardCheck;
   return OK;
 }
 
 /**
  * 批量复核（落地前统一跑单条全量复核，不再按权限层级降级）：
+ * - 批量上限截断在类型守卫之前执行（被丢弃事件不会留下钳制副作用）；
  * - 逐条剔除、不阻断批：失败的进 rejected，其余照常 accepted；
- * - 批量上限 `ruleset.eventLegality.maxAiProposedEventsPerTurn`：超出部分进 rejected（不消耗配额的是被剔除项）。
+ * - accepted 中使用钳制后的副本（入参绝不被修改）。
  */
 export function verifyProposalEvents(
   events: ProposedEvent[],
@@ -823,16 +845,18 @@ export function verifyProposalEvents(
   const accepted: ProposedEvent[] = [];
   const rejected: Array<{ event: ProposedEvent; reason: string }> = [];
   for (const event of events) {
+    // P0-2 批量超限截断前置：先检查配额，再跑类型守卫（被截断事件不经过守卫，不产生钳制副作用）
+    if (accepted.length >= max) {
+      rejected.push({ event, reason: `超出单回合 AI 提议上限（${max}），已忽略` });
+      continue;
+    }
     const result = verifyProposalEvent(event, state);
     if (!result.ok) {
       rejected.push({ event, reason: result.reason });
       continue;
     }
-    if (accepted.length >= max) {
-      rejected.push({ event, reason: `超出单回合 AI 提议上限（${max}），已忽略` });
-      continue;
-    }
-    accepted.push(event);
+    // 使用钳制后的副本（若有），否则使用原事件
+    accepted.push(result.patchedEvent ?? event);
   }
   return { accepted, rejected };
 }

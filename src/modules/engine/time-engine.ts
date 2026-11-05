@@ -38,6 +38,27 @@ export function deriveTimeEvents(state: GameState, previousWorldTime: number): P
       });
     }
   }
+
+  // 阶段六：NPC 确定性日常日程判定（按世界时间触发移动，非队伍成员）
+  for (const character of state.characters.values()) {
+    if (character.kind !== "npc" || !character.alive || state.party.includes(character.id)) continue;
+    if (!character.schedule || character.schedule.length === 0) continue;
+    const sorted = [...character.schedule].sort((a, b) => a.worldTimeStart - b.worldTimeStart);
+    const active = sorted.filter((s) => s.worldTimeStart <= state.worldTime).pop();
+    if (active && active.locationId !== character.locationId && state.world.locations.some((l) => l.id === active.locationId)) {
+      if (active.worldTimeStart > previousWorldTime || previousWorldTime === 0) {
+        events.push({
+          type: "NPC_MOVED",
+          actorId: character.id,
+          targetIds: [],
+          payload: { characterId: character.id, toLocationId: active.locationId, activity: active.activity },
+          reason: `日程：${active.activity ?? "日常转移"}`,
+          importance: "C",
+        });
+      }
+    }
+  }
+
   return events;
 }
 

@@ -70,9 +70,18 @@ describe("重复检测：100+ 模拟叙事", () => {
     },
     {
       name: "同一剧情反复",
+      // plot_repeat 现在要求含当前回合在内连续 ≥3 回合相同事件组合（C13）
+      current: sample("t10", "你再次检查了货箱。", ["ITEM_ACQUIRED"]),
+      history: [
+        sample("t8", "你翻开了货箱。", ["ITEM_ACQUIRED"]),
+        sample("t9", "你检查了货箱。", ["ITEM_ACQUIRED"]),
+      ],
+      expectKind: "plot_repeat",
+    },
+    {
+      name: "仅相邻两回合事件组合相同不算剧情反复（不应误判）",
       current: sample("t10", "你再次检查了货箱。", ["ITEM_ACQUIRED"]),
       history: [sample("t9", "你检查了货箱。", ["ITEM_ACQUIRED"])],
-      expectKind: "plot_repeat",
     },
     {
       name: "合理重复的固定术语（不应误判）",

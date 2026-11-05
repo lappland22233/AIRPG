@@ -26,6 +26,7 @@ import { buildGrayHarborWorld } from "@/modules/world/templates/gray-harbor";
 import { normalizeForCompare, resetDatabase, startTemplateWorld } from "@/tests/helpers/engine-test-utils";
 import type { AiProposalRecord, SerializedGameState } from "@/types/save";
 import type { ProposedEvent, WorldDefinition } from "@/types";
+import { MAX_RELATION_DELTA } from "@/modules/engine/favorability";
 
 let world: WorldDefinition;
 let runtime: GameRuntime;
@@ -276,5 +277,75 @@ describe("AI 提议事件落地（集成）", () => {
     // 本次提交推进的字段照常写入
     expect(after.turnCount).toBe(1);
     expect(after.lastEventSeq).toBe(runtime.getState().lastEventSeq);
+  });
+
+  it("confirm 路径钳制回归：超限 RELATION_CHANGED delta 经 confirmProposal 落地后被钳制", async () => {
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const npcId = world.npcs![0].id;
+
+    // 获取 NPC 当前对玩家的信任值
+    const npcBefore = gameRuntime.getState().characters.get(npcId)!;
+    const trustBefore = npcBefore.relationships[playerId]?.dimensions.trust ?? 0;
+
+    // 构造超限 RELATION_CHANGED confirm 提议（delta=999 > MAX_RELATION_DELTA=20）
+    const overLimitRecord = proposalRecord({
+      id: "prop-clamp-relation-0000",
+      event: {
+        type: "RELATION_CHANGED",
+        payload: { subjectId: npcId, targetId: playerId, dimension: "trust", delta: 999 },
+        reason: "AI 一步刷满信任",
+        importance: "A",
+      },
+    });
+    await aiProposalsRepository.put(overLimitRecord);
+
+    const result = await game.confirmProposal(overLimitRecord.id);
+    expect(result.ok).toBe(true);
+    expect((await aiProposalsRepository.get(overLimitRecord.id))!.status).toBe("landed");
+
+    // 验证：关系维度只增加了 MAX_RELATION_DELTA（20），而非原始的 999
+    const npcAfter = gameRuntime.getState().characters.get(npcId)!;
+    const trustAfter = npcAfter.relationships[playerId]?.dimensions.trust ?? 0;
+    expect(trustAfter - trustBefore).toBe(MAX_RELATION_DELTA);
+  });
+
+  it("confirm 路径钳制回归：超限 DAMAGE_APPLIED amount 经 confirmProposal 落地后被钳制", async () => {
+    const game = useGameStore();
+    await game.ensureGame(world.id);
+    const gameRuntime = game.getRuntime()!;
+    const npcId = world.npcs![0].id;
+    const npc = gameRuntime.getState().characters.get(npcId)!;
+    const hpBefore = npc.hp;
+
+    // 构造超限 DAMAGE_APPLIED confirm 提议（amount=999999 远超上限）
+    const overLimitRecord = proposalRecord({
+      id: "prop-clamp-damage-00000",
+      event: {
+        type: "DAMAGE_APPLIED",
+        actorId: playerId,
+        targetIds: [npcId],
+        payload: { targetId: npcId, amount: 999999, damageType: "天罚", crit: true },
+        reason: "AI 提议秒杀",
+        importance: "B",
+      },
+    });
+    await aiProposalsRepository.put(overLimitRecord);
+
+    const result = await game.confirmProposal(overLimitRecord.id);
+    expect(result.ok).toBe(true);
+    expect((await aiProposalsRepository.get(overLimitRecord.id))!.status).toBe("landed");
+
+    // 验证：落地事件日志里的 amount 已被钳制到上界，而非原始的 999999。
+    // （只看 hp 不够：归约器自身也会把 hp 钳到 0，无法区分绕过与未绕过验证器钳制）
+    const landed = (await new EventStore(world.id, timelineId).loadAll())
+      .filter((e) => e.sourceActionId === `ai-confirm-${overLimitRecord.id}` && e.type === "DAMAGE_APPLIED");
+    expect(landed).toHaveLength(1);
+    const landedAmount = Number(landed[0].payload.amount);
+    expect(landedAmount).toBeLessThan(999999);
+    expect(landedAmount).toBeGreaterThan(0);
+    const npcAfter = gameRuntime.getState().characters.get(npcId)!;
+    expect(hpBefore - npcAfter.hp).toBe(Math.min(hpBefore, Math.floor(landedAmount)));
   });
 });

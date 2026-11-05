@@ -1,4 +1,4 @@
-import { app, BrowserWindow, shell, ipcMain } from "electron";
+import { app, BrowserWindow, shell, ipcMain, session, safeStorage, net } from "electron";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
@@ -9,9 +9,196 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
-}
+  // 必须 return/退出后续逻辑，否则第二个实例仍会创建窗口
+} else {
 
 let mainWindow: BrowserWindow | null = null;
+
+// ─── openExternal 速率限制（每分钟最多 5 次） ───
+const openExternalTimestamps: number[] = [];
+const OPEN_EXTERNAL_RATE_LIMIT = 5;
+const OPEN_EXTERNAL_WINDOW_MS = 60_000;
+
+function isRateLimited(): boolean {
+  const now = Date.now();
+  while (openExternalTimestamps.length > 0 && now - openExternalTimestamps[0] > OPEN_EXTERNAL_WINDOW_MS) {
+    openExternalTimestamps.shift();
+  }
+  if (openExternalTimestamps.length >= OPEN_EXTERNAL_RATE_LIMIT) return true;
+  openExternalTimestamps.push(now);
+  return false;
+}
+
+const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+function isAllowedExternalUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+// ─── CSP 注入（覆盖 dev 与生产） ───
+function setupCSP(): void {
+  const isDev = !!process.env.VITE_DEV_SERVER_URL;
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    const csp = isDev
+      // 开发模式：vite HMR 需要 unsafe-inline/eval + ws: 连接
+      ? [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: blob:",
+          "font-src 'self' data:",
+          "connect-src 'self' https: http: ws: wss:",
+          "frame-src 'self' https: blob:",
+          "worker-src 'self' blob:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'none'",
+          "frame-ancestors 'self'",
+        ].join("; ")
+      : [
+          "default-src 'self'",
+          "script-src 'self'",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: blob:",
+          "font-src 'self' data:",
+          // Electron 下 AI 请求走主进程代理，不需要 connect-src https:
+          // 保留 'self' 供 IndexedDB / 本地资源使用
+          "connect-src 'self'",
+          "frame-src 'self' https: blob:",
+          "worker-src 'self' blob:",
+          "object-src 'none'",
+          "base-uri 'self'",
+          "form-action 'none'",
+          "frame-ancestors 'self'",
+        ].join("; ");
+
+    const headers = { ...details.responseHeaders };
+    // 移除已有的 CSP 头（如 vite dev server 可能注入的）
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "content-security-policy") delete headers[key];
+    }
+    headers["Content-Security-Policy"] = [csp];
+    callback({ responseHeaders: headers });
+  });
+}
+
+// ─── AI 请求代理（主进程 net.fetch，支持流式 SSE） ───
+interface ProxyFetchRequest {
+  id: string;
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+function validateProxyUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function setupFetchProxy(): void {
+  // 非流式请求：invoke 直接返回结果
+  ipcMain.handle("ai:fetch", async (_event, request: ProxyFetchRequest) => {
+    if (!validateProxyUrl(request.url)) {
+      return { ok: false, error: "URL 协议不合法，仅允许 http/https" };
+    }
+    try {
+      const response = await net.fetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+      });
+      const body = await response.text();
+      const responseHeaders: Record<string, string> = {};
+      response.headers.forEach((value, key) => { responseHeaders[key] = value; });
+      return { ok: true, status: response.status, statusText: response.statusText, headers: responseHeaders, body };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  // 流式请求：通过 webContents.send 分片推送 SSE 数据
+  ipcMain.handle("ai:fetchStream", async (event, request: ProxyFetchRequest) => {
+    if (!validateProxyUrl(request.url)) {
+      return { ok: false, error: "URL 协议不合法，仅允许 http/https" };
+    }
+    const sender = event.sender;
+    const channelId = `ai:stream:${request.id}`;
+    try {
+      const response = await net.fetch(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: request.body,
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        const responseHeaders: Record<string, string> = {};
+        response.headers.forEach((value, key) => { responseHeaders[key] = value; });
+        return { ok: false, status: response.status, statusText: response.statusText, headers: responseHeaders, body: text };
+      }
+      if (!response.body) {
+        return { ok: false, error: "响应无 body" };
+      }
+      // 通知渲染层流式传输开始
+      sender.send(channelId, { type: "start", status: response.status });
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        sender.send(channelId, { type: "chunk", data: chunk });
+      }
+      // flush 剩余
+      const remaining = decoder.decode();
+      if (remaining) sender.send(channelId, { type: "chunk", data: remaining });
+      sender.send(channelId, { type: "end" });
+      return { ok: true, status: response.status };
+    } catch (error) {
+      sender.send(channelId, { type: "error", error: error instanceof Error ? error.message : String(error) });
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  // 中止流式请求
+  const abortControllers = new Map<string, AbortController>();
+  ipcMain.handle("ai:abortStream", async (_event, id: string) => {
+    abortControllers.get(id)?.abort();
+    abortControllers.delete(id);
+  });
+}
+
+// ─── safeStorage 加密/解密 IPC ───
+function setupSafeStorage(): void {
+  ipcMain.handle("secureStorage:encrypt", (_event, plaintext: string): string | null => {
+    if (!safeStorage.isEncryptionAvailable()) return null;
+    const encrypted = safeStorage.encryptString(plaintext);
+    return encrypted.toString("base64");
+  });
+
+  ipcMain.handle("secureStorage:decrypt", (_event, ciphertext: string): string | null => {
+    if (!safeStorage.isEncryptionAvailable()) return null;
+    try {
+      const buffer = Buffer.from(ciphertext, "base64");
+      return safeStorage.decryptString(buffer);
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle("secureStorage:isAvailable", (): boolean => {
+    return safeStorage.isEncryptionAvailable();
+  });
+}
 
 function createWindow(): void {
   const iconPath = path.join(__dirname, "../build/icon.png");
@@ -36,9 +223,9 @@ function createWindow(): void {
       preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
-      // 解除浏览器 CORS 限制：允许直连任意配置的 AI 端点及本地 Ollama / LM Studio
-      webSecurity: false,
+      sandbox: true,
+      // webSecurity 保持默认 true（不再禁用）
+      // AI 请求跨域通过主进程 net.fetch 代理解决
     },
   });
 
@@ -46,9 +233,9 @@ function createWindow(): void {
     mainWindow?.show();
   });
 
-  // 拦截外部链接在系统默认浏览器中打开
+  // 拦截外部链接：协议白名单 + 速率限制
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith("http:") || url.startsWith("https:")) {
+    if (isAllowedExternalUrl(url) && !isRateLimited()) {
       void shell.openExternal(url);
     }
     return { action: "deny" };
@@ -83,12 +270,15 @@ app.on("activate", () => {
 });
 
 app.whenReady().then(() => {
+  // CSP 注入
+  setupCSP();
+
   // 注册 IPC 原生接口
   ipcMain.handle("app:version", () => app.getVersion());
   ipcMain.handle("app:openExternal", async (_e, url: string) => {
-    if (url.startsWith("http:") || url.startsWith("https:")) {
-      await shell.openExternal(url);
-    }
+    if (!isAllowedExternalUrl(url)) return;
+    if (isRateLimited()) return;
+    await shell.openExternal(url);
   });
   ipcMain.handle("app:openUserDataFolder", async () => {
     return shell.openPath(app.getPath("userData"));
@@ -105,5 +295,12 @@ app.whenReady().then(() => {
   ipcMain.handle("window:close", () => mainWindow?.close());
   ipcMain.handle("window:isMaximized", () => mainWindow?.isMaximized() ?? false);
 
+  // AI 请求代理
+  setupFetchProxy();
+  // safeStorage 加密
+  setupSafeStorage();
+
   createWindow();
 });
+
+} // end of single-instance lock else block

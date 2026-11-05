@@ -206,3 +206,82 @@ export function assembleContext(input: ContextBuildInput): AssembledContext {
 }
 
 export { PROMPT_VERSION };
+
+/**
+ * 远期历史层（事件摘要）占记忆预算的份额。
+ * 摘要只是 recentTurns 之外区间的线索，不得挤占检索到的结构化记忆。
+ */
+export const SUMMARY_LAYER_SHARE = 0.25;
+
+/** 摘要层单条内容的字符上限（与 assembleContext 的口径一致） */
+const SUMMARY_ENTRY_CHARS = 1800;
+/** 摘要层标题 */
+export const SUMMARY_LAYER_HEADER = "【较早事件摘要（recentTurns 之外），不是权威状态】";
+
+export interface SummaryLayer {
+  /** 拼装好的提示词文本；无可用摘要时为空串（零开销） */
+  text: string;
+  /** 实际注入的摘要（调试面板可见） */
+  included: SummaryRecord[];
+  /** 因预算不足被整条丢弃的摘要数 */
+  dropped: number;
+  /** 最后一条是否被截断以贴合预算 */
+  truncated: boolean;
+  /** 实际消耗的 token 估算 */
+  tokens: number;
+}
+
+/** 单条摘要渲染为提示词行（与 assembleContext 内的摘要行同构） */
+function renderSummary(summary: SummaryRecord): string {
+  const facts = summary.keyFacts.slice(0, 12).join("\n");
+  const content = summary.content.slice(0, SUMMARY_ENTRY_CHARS);
+  return `- [事件摘要 ${summary.fromSeq}-${summary.toSeq}] ${content}${facts ? `\n  可追溯关键事实：\n  ${facts}` : ""}`;
+}
+
+/**
+ * 构建远期历史层：把 `getSummariesInRange` 的摘要压进给定 token 预算。
+ *
+ * 规则（#23 接线）：
+ * - 无摘要时返回空 text，不产生任何提示词开销；
+ * - 从**最近**的摘要往前塞（远期信息越新越有用）；
+ * - 超预算时先丢弃更早的整条摘要，仍超则截断最后保留的那条；
+ * - 输出按 seq 升序排列，保证提示词稳定（缓存友好）。
+ */
+export function buildSummaryLayer(summaries: SummaryRecord[] | undefined, tokenBudget: number): SummaryLayer {
+  const empty: SummaryLayer = { text: "", included: [], dropped: 0, truncated: false, tokens: 0 };
+  const usable = (summaries ?? []).filter((s) => !!s && (s.content || s.keyFacts.length > 0));
+  if (!usable.length || tokenBudget <= 0) return { ...empty, dropped: usable.length };
+  const ordered = [...usable].sort((a, b) => a.fromSeq - b.fromSeq);
+  const headerTokens = estimateTokens(SUMMARY_LAYER_HEADER);
+  let budget = tokenBudget - headerTokens;
+  if (budget <= 0) return { ...empty, dropped: ordered.length };
+  const kept: SummaryRecord[] = [];
+  let truncated = false;
+  // 从最近往前塞
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const line = renderSummary(ordered[i]);
+    const cost = estimateTokens(line);
+    if (cost <= budget) {
+      kept.unshift(ordered[i]);
+      budget -= cost;
+      continue;
+    }
+    // 整条放不下：若这是第一条（最近的摘要）且还有可观预算，截断保留
+    if (kept.length === 0 && budget > 40) {
+      const chars = Math.max(40, budget * 2);
+      kept.unshift({ ...ordered[i], content: ordered[i].content.slice(0, chars), keyFacts: [] });
+      truncated = true;
+      budget = 0;
+    }
+    break;
+  }
+  if (!kept.length) return { ...empty, dropped: ordered.length };
+  const text = [SUMMARY_LAYER_HEADER, ...kept.map(renderSummary)].join("\n");
+  return {
+    text,
+    included: kept,
+    dropped: ordered.length - kept.length,
+    truncated,
+    tokens: estimateTokens(text),
+  };
+}

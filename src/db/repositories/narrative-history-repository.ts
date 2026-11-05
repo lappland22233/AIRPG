@@ -3,6 +3,7 @@
  */
 
 import type { NarrativeEntry, TimelineId } from "@/types/save";
+import type { TurnId } from "@/types/common";
 import { BaseRepository } from "./base-repository";
 
 export class NarrativeHistoryRepository extends BaseRepository<NarrativeEntry> {
@@ -22,6 +23,33 @@ export class NarrativeHistoryRepository extends BaseRepository<NarrativeEntry> {
     const stale = (await this.byTimeline(timelineId)).filter((e) => e.seq > seq);
     await this.deleteMany(stale.map((e) => e.id));
     return stale.length;
+  }
+
+  /** 按 turnId 集合精确删除叙事条目（回档时用，避免 seq 复用导致残留） */
+  async deleteByTurnIds(timelineId: TimelineId, turnIds: Set<TurnId>): Promise<number> {
+    if (turnIds.size === 0) return 0;
+    const entries = await this.byTimeline(timelineId);
+    const stale = entries.filter((e) => turnIds.has(e.turnId));
+    if (stale.length > 0) await this.deleteMany(stale.map((e) => e.id));
+    return stale.length;
+  }
+
+  /** 删除指定 turnId 之后的所有叙事条目（含该 turnId 本身） */
+  async deleteFromTurn(timelineId: TimelineId, fromTurnId: TurnId): Promise<number> {
+    const entries = await this.byTimeline(timelineId);
+    const fromIndex = entries.findIndex((e) => e.turnId === fromTurnId);
+    if (fromIndex < 0) return 0;
+    const stale = entries.slice(fromIndex);
+    await this.deleteMany(stale.map((e) => e.id));
+    return stale.length;
+  }
+
+  /** 分页查询（按 seq 降序，支持 offset/limit） */
+  async page(timelineId: TimelineId, options: { offset?: number; limit?: number } = {}): Promise<NarrativeEntry[]> {
+    const entries = await this.byTimeline(timelineId);
+    const offset = options.offset ?? 0;
+    const limit = options.limit ?? 50;
+    return entries.slice(offset, offset + limit);
   }
 }
 

@@ -22,12 +22,21 @@ export interface TimelineRow {
 
 export async function listTimelineRows(worldId: WorldId): Promise<TimelineRow[]> {
   const metas = await timelinesRepository.byWorld(worldId);
-  const rows: TimelineRow[] = [];
-  for (const meta of metas) {
-    const head = await gameStatesRepository.getHead(meta.worldId, meta.id);
-    const eventCount = await eventsRepository.countByTimeline(meta.id);
-    rows.push({ meta, turnCount: head?.turnCount ?? 0, eventCount, isMain: meta.id === mainTimelineId(meta.worldId) });
-  }
+  // 阶段五长局优化：并发加载时间线状态头与计数，消除串行排队
+  const rows: TimelineRow[] = await Promise.all(
+    metas.map(async (meta) => {
+      const [head, eventCount] = await Promise.all([
+        gameStatesRepository.getHead(meta.worldId, meta.id),
+        eventsRepository.countByTimeline(meta.id),
+      ]);
+      return {
+        meta,
+        turnCount: head?.turnCount ?? 0,
+        eventCount,
+        isMain: meta.id === mainTimelineId(meta.worldId),
+      };
+    }),
+  );
   rows.sort((a, b) => Number(b.isMain) - Number(a.isMain) || a.meta.createdAt - b.meta.createdAt);
   return rows;
 }

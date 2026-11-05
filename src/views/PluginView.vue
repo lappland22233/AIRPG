@@ -142,7 +142,7 @@ function clearLegacy(instance: PluginInstance): Promise<void> {
 }
 
 function togglePermission(instance: PluginInstance, permission: PluginPermission, granted: boolean): Promise<void> {
-  return run(() => pluginManager.setPermission(instance.id, permission, granted), granted ? "已授权" : "已撤销权限");
+  return run(() => pluginManager.setPermission(instance.id, permission, granted, { confirmed: true }), granted ? "已授权" : "已撤销权限");
 }
 
 function diagnosticsFor(id: string): string {

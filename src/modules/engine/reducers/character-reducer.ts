@@ -1,5 +1,6 @@
 import { deepClone } from "@/db/clone";
 import type { CharacterState, GameEvent, RelationshipState } from "@/types";
+import { isFiniteNumber } from "@/utils/safe-num";
 import { clamp } from "../attribute-calculator";
 import { clampFavorability } from "../favorability";
 import type { GameState } from "../game-state";
@@ -18,6 +19,8 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       return true;
     }
     case "DAMAGE_APPLIED": {
+      // P0 NaN 防御：非有限数的 amount 直接跳过事件，杜绝 hp NaN 永久污染
+      if (!isFiniteNumber(Number(p.amount))) return true;
       const c = requireCharacter(state, String(p.targetId));
       const amount = Math.max(0, Math.floor(Number(p.amount)));
       c.hp = clamp(c.hp - amount, 0, c.maxHp);
@@ -34,12 +37,16 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       return true;
     }
     case "CHARACTER_HEALED": {
+      // P0 NaN 防御：非有限数的 amount 直接跳过
+      if (!isFiniteNumber(Number(p.amount))) return true;
       const c = requireCharacter(state, String(p.targetId));
       c.hp = clamp(c.hp + Math.max(0, Math.floor(Number(p.amount))), 0, c.maxHp);
       if (c.alive && c.hp > 0 && c.actionState === "incapacitated") c.actionState = "idle";
       return true;
     }
     case "RESOURCE_RESTORED": {
+      // P0 NaN 防御：非有限数的 amount 直接跳过
+      if (!isFiniteNumber(Number(p.amount))) return true;
       const c = requireCharacter(state, String(p.targetId));
       const resource = String(p.resource);
       const amount = Math.max(0, Math.floor(Number(p.amount)));
@@ -66,7 +73,9 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
     case "CHARACTER_RECOVERED": {
       const c = requireCharacter(state, String(p.characterId));
       if (c.alive && c.actionState === "incapacitated") {
-        c.hp = Math.min(c.maxHp, Math.max(1, Math.floor(Number(p.hp ?? 1))));
+        // P0 NaN 防御：非有限数的 hp 回退为 1（最低复活值）
+        const rawHp = Number(p.hp ?? 1);
+        c.hp = Math.min(c.maxHp, Math.max(1, isFiniteNumber(rawHp) ? Math.floor(rawHp) : 1));
         c.actionState = "idle";
       }
       return true;
@@ -95,6 +104,8 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       return true;
     }
     case "EXPERIENCE_GAINED": {
+      // P0 NaN 防御：非有限数的 amount 直接跳过
+      if (!isFiniteNumber(Number(p.amount))) return true;
       const c = requireCharacter(state, String(p.characterId));
       c.experience += Math.max(0, Math.floor(Number(p.amount)));
       return true;
@@ -129,6 +140,8 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       return true;
     }
     case "RELATION_CHANGED": {
+      // P0 NaN 防御：非有限数的 delta 直接跳过事件，杜绝关系维度 NaN 永久污染
+      if (!isFiniteNumber(Number(p.delta))) return true;
       const c = requireCharacter(state, String(p.subjectId));
       const targetId = String(p.targetId);
       const dimension = String(p.dimension) as "trust" | "hostility" | "respect" | "affection";
@@ -140,10 +153,15 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       rel.dimensions[dimension] = clamp(rel.dimensions[dimension] + Number(p.delta), -100, 100);
       rel.updatedAt = state.worldTime;
       rel.sourceEventIds.push(event.id);
+      if (rel.sourceEventIds.length > 50) {
+        rel.sourceEventIds = rel.sourceEventIds.slice(-50);
+      }
       c.relationships[targetId] = rel;
       return true;
     }
     case "FAVORABILITY_CHANGED": {
+      // P0 NaN 防御：非有限数的 delta 直接跳过事件
+      if (!isFiniteNumber(Number(p.delta))) return true;
       // 好感度（NPC → 玩家）：subjectId = 持有关系的 NPC，targetId = 玩家，
       // 写入 npc.relationships[playerId].favorability（旧存档缺字段按 0 起累加）。
       // clampFavorability 保证 -100..100 与整数化；valueAfter 仅作对账参考——
@@ -158,6 +176,9 @@ export function applyCharacterEvent(state: GameState, event: GameEvent): boolean
       rel.favorability = clampFavorability((rel.favorability ?? 0) + Number(p.delta));
       rel.updatedAt = state.worldTime;
       rel.sourceEventIds.push(event.id);
+      if (rel.sourceEventIds.length > 50) {
+        rel.sourceEventIds = rel.sourceEventIds.slice(-50);
+      }
       c.relationships[targetId] = rel;
       return true;
     }

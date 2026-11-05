@@ -198,9 +198,10 @@ export class GameRuntime {
    */
   private queueTail: Promise<unknown> = Promise.resolve();
 
-  /** 排队执行：前一个任务无论成败都继续下一个 */
+  /** 排队执行：前一个任务无论成败都继续下一个（P2-5 队列隔离：每次入队内部 catch 隔离，任一 rejection 不污染后续） */
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const run = this.queueTail.then(task, task);
+    // 链尾只跟踪「已完成」信号，不传播 rejection——确保任一任务的失败不会污染后续队列
     this.queueTail = run.then(
       () => undefined,
       () => undefined,
@@ -653,7 +654,15 @@ export class GameRuntime {
           runtime.combat.timelineId = timelineId;
           // 新字段兼容旧检查点，已经固定的顺序保持不变。
           runtime.combat.commandSequence ??= 0;
-          runtime.random = new SeedableRandom(Number(event.payload.randomState));
+          // P0 NaN 防御：恢复战斗随机种子前校验，非法值抛明确错误（读档失败要可诊断，不得静默 NaN）
+          const rawSeed = Number(event.payload.randomState);
+          if (!Number.isFinite(rawSeed) || rawSeed < 0) {
+            throw new Error(
+              `战斗检查点 randomState 非法（${String(event.payload.randomState)}）：` +
+              `必须为非负有限数。事件 id=${event.id}，seq=${event.seq}`,
+            );
+          }
+          runtime.random = new SeedableRandom(rawSeed);
         }
       } else if (event.type === "COMBAT_ENDED" && runtime.combat && runtime.combat.id === event.payload.combatId) {
         runtime.combat.status = event.payload.outcome as CombatState["status"];
@@ -1078,17 +1087,22 @@ export class GameRuntime {
   }
 
   private deriveAll(draft: GameState, trigger: ProposedEvent[], ctx: DeriveContext): ProposedEvent[] {
-    const asEvents = trigger.map((e) => this.toGameEvent(e, {
-      id: uuid(),
-      turnId: uuid(),
-      type: "derive",
-      actorId: "",
-      targetIds: [],
-      parameters: {},
-      source: "system",
-      createdAt: Date.now(),
+    // 阶段五长局优化：派生虚拟事件复用确定性结构，消除无谓 uuid() 分配
+    const asEvents: GameEvent[] = trigger.map((e, index) => ({
+      id: `derive-evt-${index}`,
+      timelineId: this.state.timelineId,
+      turnId: "derive-turn",
+      seq: 0,
+      type: e.type,
+      actorId: e.actorId ?? "",
+      targetIds: e.targetIds ?? [],
+      payload: e.payload,
+      occurredAt: draft.worldTime,
+      sourceActionId: "derive-action",
+      countsAsPlayerTurn: false,
       rulesetVersion: draft.rulesetVersion,
-    }, draft.worldTime));
+      importance: e.importance,
+    }));
     // 周任务刷新排在任务推导之前（不挂 deriveTimeEvents：开局无时间推进也要拿到当周任务）
     const derived: ProposedEvent[] = [...deriveWeeklyEvents(draft)];
     derived.push(...deriveQuestEvents(draft, asEvents));

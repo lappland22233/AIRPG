@@ -30,9 +30,9 @@ export function errorMessage(type: AiErrorType): string {
   return ERROR_MESSAGES[type];
 }
 
-/** 是否可重试 */
+/** 是否可重试（aborted 是用户主动取消，不应重试） */
 export function isRetryable(type: AiErrorType): boolean {
-  return type === "timeout" || type === "network" || type === "http_429" || type === "http_5xx" || type === "aborted";
+  return type === "timeout" || type === "network" || type === "http_429" || type === "http_5xx";
 }
 
 /** 从 HTTP 状态码分类 */
@@ -57,7 +57,7 @@ export function sanitizeErrorMessage(message: string, apiKey?: string): string {
   const parts = ["供应商错误详情已省略（脱敏白名单，不回显原文）"];
   const status = /\b([45]\d\d)\b/.exec(message)?.[1];
   if (status) parts.push(`HTTP ${status}`);
-  const keyLikePattern = /sk-[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{8,}|api[-_]?key["'\s:=]+[A-Za-z0-9._-]{8,}/i;
+  const keyLikePattern = /sk-[A-Za-z0-9_-]{8,}|AIza[A-Za-z0-9_-]{30,}|Bearer\s+[A-Za-z0-9._-]{8,}|api[-_]?key["'\s:=]+[A-Za-z0-9._-]{8,}|ghp_[A-Za-z0-9]{30,}|xox[baprs]-[A-Za-z0-9-]{10,}/i;
   const containsApiKey = !!apiKey && apiKey.length >= 8 && message.includes(apiKey);
   if (keyLikePattern.test(message) || containsApiKey) parts.push("原文含疑似密钥片段，已剔除");
   return parts.join("；");
@@ -82,8 +82,16 @@ export function toAiError(error: unknown, apiKey?: string): AiServiceError {
     if (error.name === "TimeoutError") return new AiServiceError("timeout", errorMessage("timeout"), undefined, true);
   }
   if (error instanceof TypeError) {
-    // fetch 网络层失败（含 CORS 预检失败）在浏览器中表现为 TypeError
-    return new AiServiceError("network", errorMessage("network"), undefined, true);
+    // fetch 网络层失败在浏览器/Node 中表现为 TypeError；按 message 区分网络/CORS/编程错误，
+    // 避免把「读取 undefined 属性」这类编程 bug 误判为可重试的网络错误而无限重试。
+    const raw = error.message ?? "";
+    if (/cors|cross-origin|access-control/i.test(raw)) {
+      return new AiServiceError("cors", errorMessage("cors"), undefined, true);
+    }
+    if (/failed to fetch|fetch failed|networkerror|network|load failed|connection|socket|dns|econnrefused|enotfound|etimedout|fetch/i.test(raw)) {
+      return new AiServiceError("network", errorMessage("network"), undefined, true);
+    }
+    return new AiServiceError("unknown", `${errorMessage("unknown")}（${sanitizeErrorMessage(raw, apiKey)}）`, undefined, false);
   }
   const raw = (error as Error)?.message ?? String(error);
   const summary = sanitizeErrorMessage(raw, apiKey);

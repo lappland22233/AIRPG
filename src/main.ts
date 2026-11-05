@@ -5,6 +5,7 @@ import { router } from "./app/router";
 import { useSettingsStore } from "./app/stores/settings";
 import { pluginManager } from "./modules/plugin/plugin-manager";
 import { clearLegacyLocalKeys } from "./modules/ai/secure-config";
+import { ensurePersistence } from "./modules/save/maintenance-service";
 import "./styles/tokens.css";
 import "./styles/global.css";
 
@@ -31,3 +32,12 @@ void pluginManager
   .init()
   .then(() => pluginManager.restoreEnabled())
   .catch((error) => console.warn("[worldloom] 插件恢复失败：", error));
+
+// P1-4：申请浏览器「持久化存储」，降低配额紧张时本地存档被整库回收的风险（失败不影响启动）
+void ensurePersistence()
+  .then((report) => {
+    if (!report.unsupported && !report.persisted) {
+      console.warn("[worldloom] 浏览器未授予持久化存储：空间不足时本地数据可能被回收，建议定期导出存档备份");
+    }
+  })
+  .catch((error) => console.warn("[worldloom] 存储持久化申请失败：", error));

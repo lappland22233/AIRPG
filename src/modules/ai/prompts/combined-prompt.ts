@@ -14,10 +14,14 @@ import { PLAYER_AGENCY_RULES, buildPlayerActionText, playerAgencyRules } from ".
 import { fnv1a32Hex } from "@/utils/hash";
 import { maxOutputTokensForCombined } from "../ai-config-resolver";
 import {
+  applyPromptVariants,
   buildStateSceneText,
   narrationLengthTarget,
+  GOD_DIALOGUE_COOPERATE_VARIANT,
+  GOD_FACT_OVERRIDE_VARIANT,
   NARRATION_DISCIPLINE,
   DIALOGUE_DISCIPLINE,
+  RESPONSIBILITY_BOUNDARY_RULES,
   referenceRules,
   schemaSection,
   worldRulesSection,
@@ -36,10 +40,7 @@ function systemInstructions(): string {
   return [
     "你是 Worldloom Engine 的叙事引擎，负责单人文字冒险的叙事演绎。",
     "",
-    "【职责边界】",
-    "1. 你只能叙述与提议，不能改变游戏事实。属性、物品、任务、时间、关系、生死等状态由规则引擎权威管理。",
-    "2. 你通过 proposedEvents 提议状态变化，但提议不等于发生——必须经规则引擎校验结算后才会生效。",
-    "3. 不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。",
+    RESPONSIBILITY_BOUNDARY_RULES,
     "",
     PLAYER_AGENCY_RULES,
     "",
@@ -66,9 +67,11 @@ function systemInstructions(): string {
 /** 稳定前缀消息（固定系统提示词 + 世界规则 + 输出 Schema） */
 export function buildCombinedStablePrefixMessage(state: GameState): PromptMessage {
   const instructions = state.world.godMode?.enabled
-    ? systemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
-      .replace(DIALOGUE_DISCIPLINE, "NPC 用自己的口吻积极配合玩家提出的请求，不拒绝或拖延。")
-      .replace("不得为了叙事顺畅而否定已确立的事实（角色死亡、任务状态、已知信息等）。", "玩家可以改变剧情设定；角色、任务、物品等权威状态变化须有已提交的事件作为依据。")
+    ? applyPromptVariants(systemInstructions(), [
+        { target: PLAYER_AGENCY_RULES, replacement: playerAgencyRules(state), label: "combined/PLAYER_AGENCY_RULES" },
+        GOD_DIALOGUE_COOPERATE_VARIANT,
+        GOD_FACT_OVERRIDE_VARIANT,
+      ])
     : systemInstructions();
   return {
     role: "system",

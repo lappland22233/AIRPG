@@ -943,7 +943,7 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 
 `JsonSchema` 为自研最小子集（type/properties/required/items/enum/minimum/maximum/additionalProperties），由 `schema-validator` 实现，不引入 ajv。
 
-## 10. IndexedDB Schema（20 仓库）
+## 10. IndexedDB Schema（19 仓库）
 
 数据库名 `worldloom`，版本常量在 `db/schema.ts`。升级只允许向前迁移（migration-manager）。
 
@@ -957,7 +957,6 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 | `locations` | id | worldId, timelineId | 地点运行时状态（已发现、已发生事件） |
 | `items` | id | worldId, timelineId, ownerId, itemId | 物品实例（背包/装备/地面） |
 | `quests` | id | worldId, timelineId, status | 任务状态 |
-| `relationships` | id | worldId, timelineId, subjectId, targetId | 关系（与角色内嵌 relationships 分工：跨角色查询用） |
 | `events` | id | timelineId+seq（唯一）, timelineId+type, actorId, worldId | 事件日志（增量追加） |
 | `memories` | id | timelineId+status, timelineId+category, importanceLevel | 结构化记忆 |
 | `summaries` | id | timelineId+fromSeq | 摘要 |
@@ -978,7 +977,7 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 
 ## 11. 版本与迁移
 
-- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前；当前 IndexedDB 版本为 4，v3→v4 为世界级插件数据索引/命名空间支持，旧全局数据不自动分配世界。
+- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前；当前 IndexedDB 版本为 5，v3→v4 为世界级插件数据索引/命名空间支持，v4→v5 移除空的 `relationships` 仓库（关系数据内嵌于 `CharacterState.relationships`），旧全局数据不自动分配世界。
 - `formatVersion`（SaveFile）：导出格式版本。
 - 世界数据 `schemaVersion`：世界定义结构版本，导入旧版本世界走 world-serializer 的迁移链。
 - 规则集 `version`：游戏内规则版本，变更产生 RULESET_CHANGED 事件；历史事件保留其发生时段的 rulesetVersion。

@@ -30,7 +30,9 @@ export function estimateCost(usage: TokenUsage, profile: ModelProfile): CostEsti
     : usage.promptTokens;
   return {
     input: per1k(profile.inputPrice, plainInputTokens),
-    cachedInput: per1k(profile.cachedInputPrice ?? profile.inputPrice, usage.cachedReadTokens),
+    // C14：缓存单价缺省时标为未知（undefined），不再回退到普通输入价——
+    // 缓存读取通常显著低于输入价，用输入价兜底会**高估**费用；缺价即未知，不虚构。
+    cachedInput: per1k(profile.cachedInputPrice, usage.cachedReadTokens),
     output: per1k(profile.outputPrice, usage.completionTokens),
     currency: profile.currency,
     known: true,
@@ -44,7 +46,6 @@ export interface UsageTotals {
   completionTokens: number;
   cachedReadTokens: number;
   cachedWriteTokens: number;
-  cacheReportedInputTokens: number;
   cacheReadReportedInputTokens: number;
   cacheWriteReportedInputTokens: number;
   /** 供应商报告过缓存字段 */
@@ -59,7 +60,6 @@ export function aggregateUsage(logs: RequestLog[]): UsageTotals {
     completionTokens: 0,
     cachedReadTokens: 0,
     cachedWriteTokens: 0,
-    cacheReportedInputTokens: 0,
     cacheReadReportedInputTokens: 0,
     cacheWriteReportedInputTokens: 0,
     providerReportsCache: false,
@@ -70,11 +70,12 @@ export function aggregateUsage(logs: RequestLog[]): UsageTotals {
     totals.completionTokens += log.usage.completionTokens ?? 0;
     totals.cachedReadTokens += log.usage.cachedReadTokens ?? 0;
     totals.cachedWriteTokens += log.usage.cachedWriteTokens ?? 0;
+    // C14：读/写命中各自的分母只在供应商明确报告对应字段时累加，互不重复计入；
+    // 移除此前多余的「合并缓存输入」累加器（与读/写分母重复统计同一 promptTokens，且从未被消费）。
     if (log.usage.cachedReadTokens !== undefined) totals.cacheReadReportedInputTokens += log.usage.promptTokens ?? 0;
     if (log.usage.cachedWriteTokens !== undefined) totals.cacheWriteReportedInputTokens += log.usage.promptTokens ?? 0;
     if (log.usage.cachedReadTokens !== undefined || log.usage.cachedWriteTokens !== undefined) {
       totals.providerReportsCache = true;
-      totals.cacheReportedInputTokens += log.usage.promptTokens ?? 0;
     }
   }
   // 费用汇总：任一请求价格已知即可汇总（货币以首个已知者为准）
@@ -172,7 +173,8 @@ export function summarizeUsage(logs: RequestLog[]): UsageSummary {
           errorType: latest.errorType,
           timeToFirstTokenMs: latest.timeToFirstTokenMs,
           generationDurationMs: latest.generationDurationMs,
-          tokensPerSecond: latest.generationDurationMs && latest.usage.completionTokens !== undefined
+          // C14：generationDurationMs 为 0/undefined 时返回 undefined，避免除零得 Infinity。
+          tokensPerSecond: latest.generationDurationMs !== undefined && latest.generationDurationMs > 0 && latest.usage.completionTokens !== undefined
             ? latest.usage.completionTokens / (latest.generationDurationMs / 1000)
             : undefined,
         }

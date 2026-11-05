@@ -1,5 +1,6 @@
 /**
- * 级联删除服务：彻底清除世界及其所有从属的时间线、事件日志、历史快照、记忆、叙事条目与请求日志。
+ * 级联删除服务：彻底清除世界及其所有从属的时间线、事件日志、历史快照、记忆、叙事条目、请求日志
+ * 以及实体、存档槽、配置和插件数据（阶段六完善：覆盖全部 19 个 store 中带 world/timeline 归属的数据）。
  */
 
 import { worldsRepository } from "@/db/repositories/worlds-repository";
@@ -10,6 +11,15 @@ import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
+import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
+import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
+import { charactersRepository } from "@/db/repositories/characters-repository";
+import { locationsRepository } from "@/db/repositories/locations-repository";
+import { itemsRepository } from "@/db/repositories/items-repository";
+import { questsRepository } from "@/db/repositories/quests-repository";
+import { summariesRepository } from "@/db/repositories/summaries-repository";
+import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
+import { pluginDataRepository } from "@/db/repositories/plugin-data-repository";
 
 export interface CascadeDeleteReport {
   worldId: string;
@@ -20,6 +30,15 @@ export interface CascadeDeleteReport {
   narrativesDeleted: number;
   proposalsDeleted: number;
   requestLogsDeleted: number;
+  gameStatesDeleted: number;
+  saveSlotsDeleted: number;
+  charactersDeleted: number;
+  locationsDeleted: number;
+  itemsDeleted: number;
+  questsDeleted: number;
+  summariesDeleted: number;
+  aiConfigsDeleted: number;
+  pluginDataDeleted: number;
 }
 
 export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteReport> {
@@ -32,6 +51,15 @@ export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteR
     narrativesDeleted: 0,
     proposalsDeleted: 0,
     requestLogsDeleted: 0,
+    gameStatesDeleted: 0,
+    saveSlotsDeleted: 0,
+    charactersDeleted: 0,
+    locationsDeleted: 0,
+    itemsDeleted: 0,
+    questsDeleted: 0,
+    summariesDeleted: 0,
+    aiConfigsDeleted: 0,
+    pluginDataDeleted: 0,
   };
 
   // 1. 获取该世界的所有时间线
@@ -75,9 +103,74 @@ export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteR
       await aiProposalsRepository.deleteMany(proposals.map((p) => p.id));
       report.proposalsDeleted += proposals.length;
     }
+
+    // 清理摘要
+    const summaries = await summariesRepository.byTimeline(tid);
+    if (summaries.length > 0) {
+      await summariesRepository.deleteMany(summaries.map((s) => s.id));
+      report.summariesDeleted += summaries.length;
+    }
+
+    // 清理状态头
+    const headId = GameStatesRepository.headId(worldId, tid);
+    const head = await gameStatesRepository.get(headId);
+    if (head) {
+      await gameStatesRepository.delete(headId);
+      report.gameStatesDeleted += 1;
+    }
   }
 
-  // 3. 清理请求日志
+  // 3. 清理属于世界的实体与数据
+  // 角色
+  const chars = await charactersRepository.byIndex("worldId", worldId);
+  if (chars.length > 0) {
+    await charactersRepository.deleteMany(chars.map((c) => c.id));
+    report.charactersDeleted += chars.length;
+  }
+
+  // 地点
+  const locs = await locationsRepository.byIndex("worldId", worldId);
+  if (locs.length > 0) {
+    await locationsRepository.deleteMany(locs.map((l) => l.id));
+    report.locationsDeleted += locs.length;
+  }
+
+  // 物品
+  const items = await itemsRepository.byIndex("worldId", worldId);
+  if (items.length > 0) {
+    await itemsRepository.deleteMany(items.map((i) => i.id));
+    report.itemsDeleted += items.length;
+  }
+
+  // 任务
+  const quests = await questsRepository.byIndex("worldId", worldId);
+  if (quests.length > 0) {
+    await questsRepository.deleteMany(quests.map((q) => q.id));
+    report.questsDeleted += quests.length;
+  }
+
+  // 存档槽
+  const slots = await saveSlotsRepository.listForWorld(worldId);
+  if (slots.length > 0) {
+    await saveSlotsRepository.deleteMany(slots.map((s) => s.id));
+    report.saveSlotsDeleted += slots.length;
+  }
+
+  // AI 配置（世界级专属）
+  const aiConfigs = await aiConfigsRepository.listForWorld(worldId);
+  if (aiConfigs.length > 0) {
+    await aiConfigsRepository.deleteMany(aiConfigs.map((c) => c.id));
+    report.aiConfigsDeleted += aiConfigs.length;
+  }
+
+  // 插件数据（世界级专属）
+  const pluginData = await pluginDataRepository.byWorld(worldId);
+  if (pluginData.length > 0) {
+    await pluginDataRepository.deleteMany(pluginData.map((p) => p.id));
+    report.pluginDataDeleted += pluginData.length;
+  }
+
+  // 请求日志
   const logs = await requestLogsRepository.recent(worldId, 10000);
   if (logs.length > 0) {
     await requestLogsRepository.deleteMany(logs.map((l) => l.id));
@@ -95,4 +188,3 @@ export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteR
 
   return report;
 }
-

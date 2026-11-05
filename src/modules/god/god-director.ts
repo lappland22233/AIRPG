@@ -178,11 +178,15 @@ export async function applyGodOperation(runtime: GameRuntime, operation: GodOper
       break;
     }
   }
-  for (const event of verifyAsAiProposal ? events : []) {
-    const checked = verifyProposalEvent(event, state);
-    if (!checked.ok) throw new Error(checked.reason);
-  }
+  // Verified copies: clamped payloads live in patchedEvent (the input events are never mutated).
+  const verifiedEvents = verifyAsAiProposal
+    ? events.map((event) => {
+        const checked = verifyProposalEvent(event, state);
+        if (!checked.ok) throw new Error(checked.reason);
+        return checked.patchedEvent ?? event;
+      })
+    : events;
   const id = uuid();
-  const result = await runtime.submitProposals({ actionId: `god-director-${id}`, turnId: `god-${id}`, events, expectedSeq: state.lastEventSeq, director: true });
+  const result = await runtime.submitProposals({ actionId: `god-director-${id}`, turnId: `god-${id}`, events: verifiedEvents, expectedSeq: state.lastEventSeq, director: true });
   return { result, entityId };
 }

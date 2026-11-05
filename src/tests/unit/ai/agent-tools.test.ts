@@ -37,7 +37,7 @@ describe("world query tools", () => {
   it("rejects ambiguous name references instead of selecting the first matching NPC", () => {
     const { state, player } = fixture();
     const preview = previewAgentEvents({ narration: "", proposedEvents: [{ type: "FAVORABILITY_CHANGED", payload: {
-      subjectId: "同名", targetId: player.id, delta: 1, reason: "回应" }, reason: "回应", importance: 0.4 }] }, state);
+      subjectId: "同名", targetId: player.id, delta: 1, reason: "回应" }, reason: "回应", importance: "B" }] }, state);
     expect(preview.validated.proposedEvents).toHaveLength(0);
     expect(preview.validated.rejected).toHaveLength(1);
   });
@@ -173,8 +173,8 @@ describe("world query tools", () => {
   it("materializes and sequentially previews new definitions then acquisition without writes", () => {
     const { state, player } = fixture();
     const events = materializeAgentIds([
-      { type: "ITEM_ADDED", payload: { itemId: "invented", name: "石头", description: "灰色石头" }, reason: "拾获", importance: 0.4 },
-      { type: "ITEM_ACQUIRED", actorId: player.id, payload: { itemId: "invented", quantity: 1 }, reason: "拾获", importance: 0.4 },
+      { type: "ITEM_ADDED", payload: { itemId: "invented", name: "石头", description: "灰色石头" }, reason: "拾获", importance: "B" },
+      { type: "ITEM_ACQUIRED", actorId: player.id, payload: { itemId: "invented", quantity: 1 }, reason: "拾获", importance: "B" },
     ], state, new Map());
     expect(events[0].payload.itemId).not.toBe("invented");
     expect(events[1].payload.itemId).toBe(events[0].payload.itemId);

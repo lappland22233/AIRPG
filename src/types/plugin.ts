@@ -214,9 +214,12 @@ export interface MemoryExtractorDefinition {
   extract(events: GameEvent[], ctx: StateReader): MemoryRecordInput[];
 }
 
+/** 插件 AI 适配器配置：剔除 apiKey，真实凭据由宿主在请求时注入 */
+export type PluginAiConfig = Omit<AiConfig, "apiKey">;
+
 export interface AiProviderDefinition {
   id: string;
-  createAdapter(config: AiConfig): AiProviderAdapter;
+  createAdapter(config: PluginAiConfig): AiProviderAdapter;
 }
 
 export interface UiPanelDefinition {

@@ -15,6 +15,7 @@ import {
   legacyPluginDataId,
 } from "@/db/repositories/plugin-data-repository";
 import { deepClone } from "@/db/clone";
+import { runInTransaction } from "@/db/indexed-db";
 import { PLUGIN_DATA_LIMITS, pluginDataSize } from "./storage-limits";
 
 /** 敏感键匹配规则（用于 redacted 导出时的默认保底脱敏） */
@@ -22,7 +23,7 @@ export const SENSITIVE_KEY_PATTERN =
   /^(token|auth|secret|password|credential|apiKey|api_key|bearer|private_key|privateKey|cookie|authorization)$/i;
 
 export const SENSITIVE_KEY_SUBSTRING_PATTERN =
-  /(token|secret|password|credential|private_key|apikey)/i;
+  /(token|secret|password|credential|private_key|apikey|auth|bearer|authorization)/i;
 
 /** 模块级脱敏与迁移注册表（跨实例共享） */
 const saveRedactors = new Map<string, PluginSaveRedactor>();
@@ -69,7 +70,15 @@ export function sanitizePluginDataForExport(values: Record<string, unknown>): Re
       result[key] = "[REDACTED]";
       continue;
     }
-    if (val && typeof val === "object" && !Array.isArray(val)) {
+    if (Array.isArray(val)) {
+      result[key] = val.map((item) =>
+        item && typeof item === "object" && !Array.isArray(item)
+          ? sanitizePluginDataForExport(item as Record<string, unknown>)
+          : Array.isArray(item)
+            ? item.map((sub) => sub && typeof sub === "object" ? sanitizePluginDataForExport(sub as Record<string, unknown>) : deepClone(sub))
+            : deepClone(item),
+      );
+    } else if (val && typeof val === "object") {
       result[key] = sanitizePluginDataForExport(val as Record<string, unknown>);
     } else {
       result[key] = deepClone(val);
@@ -151,9 +160,8 @@ export async function executePluginDataMigration(
       throw new Error(`插件 ${pluginId} 数据迁移后键数量 (${newKeys.length}) 超过上限 ${PLUGIN_DATA_LIMITS.maxKeysPerPlugin}`);
     }
 
-    // 删除旧记录并原子写入新版本记录
-    await pluginDataRepository.deleteMany(records.map((r) => r.id));
-
+    // 先完成全部校验与记录构造（可能抛错），再进入事务——
+    // 避免「旧记录已删、新记录校验失败」造成插件数据整组丢失。
     const now = Date.now();
     const newRecords: PluginDataRecord[] = newKeys.map((key) => {
       const val = values[key];
@@ -171,9 +179,13 @@ export async function executePluginDataMigration(
       };
     });
 
-    if (newRecords.length > 0) {
-      await pluginDataRepository.addMany(newRecords);
-    }
+    // 删除旧记录 + 写入新记录合并进单个事务：任一请求失败则整体回滚（原子迁移）。
+    // 事务内只能同步发起请求，不能 await（否则事务提前提交）。
+    await runInTransaction(["pluginData"], "readwrite", (tx) => {
+      const store = tx.objectStore("pluginData");
+      for (const record of records) store.delete(record.id);
+      for (const record of newRecords) store.add(deepClone(record));
+    });
 
     totalMigrated += newRecords.length;
     worldsCount += 1;

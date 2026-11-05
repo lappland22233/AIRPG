@@ -8,7 +8,10 @@ export const PLUGIN_DATA_LIMITS = {
   maxTotalBytes: 2 * 1024 * 1024,
 };
 
+const encoder = new TextEncoder();
+
 export function pluginDataSize(value: unknown): number {
   const serialized = JSON.stringify(value ?? null);
-  return serialized ? serialized.length : 0;
+  if (!serialized) return 0;
+  return encoder.encode(serialized).byteLength;
 }

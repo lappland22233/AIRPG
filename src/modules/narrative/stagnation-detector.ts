@@ -4,6 +4,7 @@
  */
 
 import type { NarrativeSample } from "./repetition-detector";
+import { STATEFUL_EVENT_TYPES, hasStatefulEvent } from "./shared/stateful-events";
 
 export interface StagnationReport {
   stagnantTurns: number;
@@ -12,13 +13,6 @@ export interface StagnationReport {
   suggestions: string[];
 }
 
-const STATEFUL_EVENTS = new Set([
-  "PLAYER_MOVED", "ITEM_ACQUIRED", "ITEM_REMOVED", "ITEM_CONSUMED", "GOLD_CHANGED",
-  "DAMAGE_APPLIED", "CHARACTER_DIED", "QUEST_ACCEPTED", "QUEST_STAGE_CHANGED",
-  "QUEST_COMPLETED", "QUEST_FAILED", "QUEST_ABANDONED", "RELATION_CHANGED",
-  "FACTION_REPUTATION_CHANGED", "NPC_LEARNED_FACT", "PROMISE_MADE", "LEVEL_UP",
-]);
-
 export function detectStagnation(
   history: NarrativeSample[],
   threshold = 4,
@@ -26,8 +20,7 @@ export function detectStagnation(
 ): StagnationReport {
   let stagnantTurns = 0;
   for (let i = history.length - 1; i >= 0; i--) {
-    const hasStateChange = history[i].eventTypes.some((t) => STATEFUL_EVENTS.has(t));
-    if (hasStateChange) break;
+    if (hasStatefulEvent(history[i].eventTypes)) break;
     stagnantTurns += 1;
   }
   const suggestions: string[] = [];
@@ -42,4 +35,4 @@ export function detectStagnation(
   return { stagnantTurns, isStagnant: stagnantTurns >= threshold, suggestions };
 }
 
-export { STATEFUL_EVENTS };
+export { STATEFUL_EVENT_TYPES as STATEFUL_EVENTS };

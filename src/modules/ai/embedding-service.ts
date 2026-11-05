@@ -8,6 +8,7 @@ import { modelNameForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
+import { proxyFetch } from "./electron-fetch-proxy";
 
 export interface EmbeddingResult {
   vectors: number[][];
@@ -66,7 +67,7 @@ export async function createEmbeddings(options: {
     const apiKey = resolveApiKey(config);
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
     const baseUrl = config.apiBaseUrl.replace(/\/+$/, "");
-    const response = await fetch(`${baseUrl}/embeddings`, {
+    const response = await proxyFetch(`${baseUrl}/embeddings`, {
       method: "POST",
       headers,
       body: JSON.stringify({ model: modelName, input: texts }),

@@ -34,11 +34,14 @@ describe("secure-config 密钥管理", () => {
     expect(maskKey("sk-e2e-test-key-123456")).toBe("sk-e…3456");
   });
 
-  it("导出剔除密钥与敏感头", () => {
-    const withKey = { ...config(), apiKey: "sk-plain-key" };
+  it("导出剔除密钥与非白名单头", () => {
+    const withKey = { ...config(), apiKey: "sk-plain-key", customHeaders: { Authorization: "Bearer sk-secret-value-123", "X-Custom": "ok", "Content-Type": "application/json", Accept: "*/*" } };
     const stripped = stripSecrets(withKey);
     expect(stripped.apiKey).toBeUndefined();
+    // 白名单模式：仅保留 content-type/accept 等已知安全头
     expect(stripped.customHeaders.Authorization).toBeUndefined();
-    expect(stripped.customHeaders["X-Custom"]).toBe("ok");
+    expect(stripped.customHeaders["X-Custom"]).toBeUndefined();
+    expect(stripped.customHeaders["Content-Type"]).toBe("application/json");
+    expect(stripped.customHeaders.Accept).toBe("*/*");
   });
 });

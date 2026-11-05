@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import { Archive, ArrowLeft, ChevronLeft, ChevronRight, Download, FolderOpen, HardDrive, RefreshCw, Search, Trash2, X } from "@lucide/vue";
 import { useToast } from "@/app/composables/useToast";
 import { useWorldStore } from "@/app/stores/world";
-import { estimateStorageUsage } from "@/modules/save/maintenance-service";
+import { describePersistence, estimateStorageUsage } from "@/modules/save/maintenance-service";
 import {
   compressRequestLogs,
   clampPageIndex,
@@ -20,6 +20,7 @@ const PAGE_SIZE = 50;
 const logs = ref<RequestLog[]>([]);
 const worldNames = ref<Record<string, string>>({});
 const storageUsage = ref<number | null>(null);
+const persistenceText = ref("检测中…");
 const filterText = ref("");
 const statusFilter = ref("all");
 const page = ref(0);
@@ -73,7 +74,7 @@ function worldName(log: RequestLog): string {
 async function refresh(): Promise<void> {
   loading.value = true;
   try {
-    const [report, estimate, worlds] = await Promise.all([
+    const [report, estimate, worlds, persistence] = await Promise.all([
       loadRequestLogStorageReport(),
       estimateStorageUsage(),
       (async () => {
@@ -81,9 +82,11 @@ async function refresh(): Promise<void> {
         await store.loadWorlds();
         return store.worlds;
       })(),
+      describePersistence(),
     ]);
     logs.value = report.logs;
     storageUsage.value = estimate?.usage ?? null;
+    persistenceText.value = persistence;
     worldNames.value = Object.fromEntries(worlds.map((world) => [world.id, world.name]));
     const existing = new Set(report.logs.map((log) => log.id));
     selectedIds.value = selectedIds.value.filter((id) => existing.has(id));
@@ -177,7 +180,7 @@ onMounted(() => { void refresh(); });
     <section class="storage-overview panel" aria-label="存储用量">
       <div class="overview-title"><div><span class="eyebrow">AI CALL LOGS</span><h2>世界调用记录</h2></div><strong>{{ formatStorageBytes(usageBytes) }} <small>/ {{ formatStorageBytes(REQUEST_LOG_STORAGE_LIMIT_BYTES) }}</small></strong></div>
       <div class="usage-track" role="progressbar" :aria-valuenow="Math.round(usagePercent)" aria-valuemin="0" aria-valuemax="100" aria-label="调用记录存储上限使用比例"><span :style="{ width: `${usagePercent}%` }" /></div>
-      <div class="overview-meta"><span>{{ logs.length.toLocaleString() }} 条调用记录</span><span>浏览器本地存储总占用：{{ storageUsage === null ? "不可用" : formatStorageBytes(storageUsage) }}</span><span>调用记录按总大小限制为 20 MB，空间不足时自动删除最早记录</span></div>
+      <div class="overview-meta"><span>{{ logs.length.toLocaleString() }} 条调用记录</span><span>浏览器本地存储总占用：{{ storageUsage === null ? "不可用" : formatStorageBytes(storageUsage) }}</span><span>{{ persistenceText }}</span><span>调用记录按总大小限制为 20 MB，空间不足时自动删除最早记录</span></div>
     </section>
 
     <section class="records panel" aria-labelledby="records-title">

@@ -196,7 +196,12 @@ export function createPluginApi(
 
     registerAiProvider(def: AiProviderDefinition): Disposable {
       require(EXTENSION_PERMISSION.aiProvider);
-      registerAdapter(def.id, def.createAdapter);
+      // 包装工厂：剔除 apiKey 后再传给插件，真实凭据由宿主在请求级注入 (request.apiKey)
+      const wrappedFactory = (config: import("@/types/ai").AiConfig) => {
+        const { apiKey: _stripped, ...safeConfig } = config;
+        return def.createAdapter(safeConfig);
+      };
+      registerAdapter(def.id, wrappedFactory);
       return acceptWithClaim("aiProvider", def.id, () => unregisterAdapter(def.id));
     },
 
@@ -253,7 +258,16 @@ export function createPluginApi(
 
     get storage() {
       require("storage:namespaced");
-      return createPluginStorage(pluginId, options?.getDataSchemaVersion);
+      const underlying = createPluginStorage(pluginId, options?.getDataSchemaVersion);
+      return new Proxy(underlying, {
+        get(target, prop, receiver) {
+          // 每次访问时实时检查权限（撤销即失效）
+          if (!granted.has("storage:namespaced")) {
+            throw new PluginPermissionError(pluginId, "storage:namespaced");
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
     },
 
     log,

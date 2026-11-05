@@ -33,10 +33,29 @@ export const DEFAULT_QUALITY_WEIGHTS: QualityWeights = {
   styleMatch: 0.05,
 };
 
+/** 动作类型 → 中文动词表（相关性评分用） */
+const ACTION_VERBS: Record<string, string[]> = {
+  move: ["前往", "走向", "抵达", "来到", "进入", "离开", "出发"],
+  talk: ["交谈", "对话", "说", "问", "回答", "开口", "搭话"],
+  attack: ["攻击", "打击", "砍", "刺", "挥", "冲", "劈"],
+  defend: ["防御", "挡", "格挡", "护", "撤退"],
+  investigate: ["调查", "查看", "观察", "搜索", "发现", "检查"],
+  rest: ["休息", "恢复", "睡", "打盹","喘息"],
+  attempt: ["尝试", "试图", "努力"],
+  accept_quest: ["接受", "任务", "委托"],
+  use_item: ["使用", "拿出", "打开", "喝下", "吃"],
+  trade: ["交易", "买", "卖", "交换"],
+  flee_combat: ["逃跑", "撤离", "逃离"],
+  use_combat_item: ["使用", "投掷", "喝下"],
+  wait: ["等待", "等候", "停留"],
+};
+
 export interface ScoreInput {
   narration: string;
   /** 本轮行动参数（相关性） */
   action: { type: string; parameters: Record<string, unknown> };
+  /** 行动目标的显示名（用于相关性匹配；由调用侧从 state 解析） */
+  targetNames?: string[];
   /** 与权威事实的冲突数量（一致性） */
   conflictCount: number;
   /** 重复检测报告（差异性/重复扣分） */
@@ -51,7 +70,9 @@ export interface ScoreInput {
   targetLength?: number;
   /** 是否存在独立的对白通道（单次模式 = true；旁白通道单独评分 = false） */
   hasDialogueChannel?: boolean;
-  /** 对白条数（仅 hasDialogueChannel 时参与风格评分） */
+  /** 对白总字符数（仅 hasDialogueChannel 时参与风格评分） */
+  dialogueCharCount?: number;
+  /** 对白条数（兼容旧调用） */
   dialogueLineCount?: number;
   /** 世界配置的对话占比（0~1） */
   configuredDialogueRatio?: number;
@@ -76,23 +97,21 @@ function sentenceLengthVariety(text: string): number {
 export function scoreNarrative(input: ScoreInput, weights: QualityWeights = DEFAULT_QUALITY_WEIGHTS): QualityScore {
   const { narration } = input;
 
-  // 相关性：叙述是否提及行动对象/参数；无参数的行动（wait/rest）给中性分
-  const paramText = Object.values(input.action.parameters).map((v) => String(v)).join("");
-  const relevance =
-    paramText.length > 0
-      ? narration.includes(paramText.slice(0, 8))
-        ? 1
-        : narration.length > 20
-          ? 0.6
-          : 0.3
-      : narration.length > 20
-        ? 0.6
-        : 0.4;
+  // 相关性：动作类型动词 + 目标实体名匹配（不再依赖 paramText 前 8 字，那通常是 UUID）
+  const actionVerbs = ACTION_VERBS[input.action.type] ?? [];
+  const targetNames = input.targetNames ?? [];
+  const verbHit = actionVerbs.some((v) => narration.includes(v));
+  const nameHit = targetNames.some((n) => n.length >= 2 && narration.includes(n));
+  let relevance: number;
+  if (verbHit && nameHit) relevance = 1;
+  else if (verbHit || nameHit) relevance = 0.8;
+  else if (narration.length > 20) relevance = 0.5;
+  else relevance = 0.3;
 
   // 一致性：无冲突 = 1，每个冲突扣 0.5
   const consistency = Math.max(0, 1 - input.conflictCount * 0.5);
 
-  // 差异性：1 - 重复度
+  // 差异性（合并 novelty 与 repetitionPenalty：不再双重计分）
   const novelty = 1 - input.repetition.overall;
 
   // 新信息：产生新事件数 → 归一
@@ -104,18 +123,19 @@ export function scoreNarrative(input: ScoreInput, weights: QualityWeights = DEFA
   // 人物独特性：出场角色数（≥2 个有对话角色得分高）
   const characterVoice = Math.min(1, input.distinctSpeakers / 2);
 
-  // 无意义重复扣分
+  // 重复扣分已合并入 novelty，此处保留字段兼容性但不再独立计分
   const repetitionPenalty = input.repetition.overall;
 
-  // 文风遵循：长度 + 句长变化（对白占比只在存在对白通道时参与）
+  // 文风遵循：长度 + 句长变化（对白占比按字符数计算，只在存在对白通道时参与）
   const target = Math.max(1, input.targetLength ?? 300);
   const lengthMatch = narration.length >= target * 0.45 && narration.length <= target * 1.6;
   const variety = sentenceLengthVariety(narration);
   let styleMatch = (lengthMatch ? 0.6 : 0.25) + variety * 0.4;
   if (input.hasDialogueChannel && input.configuredDialogueRatio !== undefined) {
-    const paragraphs = Math.max(1, narration.split(/\n+/).filter((p) => p.trim()).length);
-    const total = paragraphs + (input.dialogueLineCount ?? 0);
-    const actualRatio = total > 0 ? (input.dialogueLineCount ?? 0) / total : 0;
+    // 按字符数计算对白占比（而非条数）
+    const dialogueChars = input.dialogueCharCount ?? 0;
+    const totalChars = narration.length + dialogueChars;
+    const actualRatio = totalChars > 0 ? dialogueChars / totalChars : 0;
     const deviation = Math.abs(actualRatio - input.configuredDialogueRatio);
     styleMatch = styleMatch * 0.6 + (1 - Math.min(1, deviation * 2)) * 0.4;
   }
@@ -131,15 +151,15 @@ export function scoreNarrative(input: ScoreInput, weights: QualityWeights = DEFA
     repetitionPenalty,
     styleMatch,
   };
+  // novelty 与 repetitionPenalty 合并计分：只用 novelty 权重，repetitionPenalty 权重归入 novelty
   scores.overall =
-    weights.relevance * relevance +
-    weights.consistency * consistency +
-    weights.novelty * novelty +
-    weights.newInfo * newInfo +
-    weights.progression * progression +
-    weights.characterVoice * characterVoice +
-    weights.repetitionPenalty * (1 - repetitionPenalty) +
-    weights.styleMatch * styleMatch;
+    (weights.relevance * relevance) +
+    (weights.consistency * consistency) +
+    ((weights.novelty + weights.repetitionPenalty) * novelty) +
+    (weights.newInfo * newInfo) +
+    (weights.progression * progression) +
+    (weights.characterVoice * characterVoice) +
+    (weights.styleMatch * styleMatch);
   scores.overall = Math.round(Math.min(1, Math.max(0, scores.overall)) * 1000) / 1000;
   return scores;
 }

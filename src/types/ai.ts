@@ -2,7 +2,7 @@
  * AI 服务层：供应商配置、模型能力、结构化输出、请求日志。
  */
 
-import type { EntityId, EventId, QualityScore, TimelineId, TurnId, WorldId } from "./common";
+import type { EntityId, EventId, Importance, QualityScore, TimelineId, TurnId, WorldId } from "./common";
 import type { GameAction } from "./events";
 
 export type ReasoningEffort = "low" | "medium" | "high";
@@ -113,7 +113,10 @@ export interface AiActionChoice {
 /** 好感度变化建议（对白通道专用；不是事件提议） */
 export interface FavoriteDelta {
   characterId: EntityId;
-  /** 单条建议幅度，-10..10；引擎会截断 */
+  /**
+   * 单条建议幅度；上限以引擎 `MAX_RELATION_DELTA` 为单一来源（output-schema 与
+   * sanitizeFavorDelta 均从该常量取值/截断），引擎会截断到 ±MAX_RELATION_DELTA。
+   */
   delta: number;
   /** 变化理由（进日志与记忆） */
   reason?: string;
@@ -129,7 +132,12 @@ export interface AIStoryResponse {
     targetIds?: EntityId[];
     payload: Record<string, unknown>;
     reason: string;
-    importance: number;
+    /**
+     * 重要性等级（与记忆系统 importanceLevel、引擎 ProposedEvent.importance 一致）。
+     * 全链路以字符串等级 "S"|"A"|"B"|"C" 为准；模型若返回 0-1 数值，由 output-validator
+     * 的 normalizeImportance 作为内部转换兜底映射为等级。
+     */
+    importance: Importance;
   }>;
   suggestedChoices?: AiActionChoice[];
   continuityNotes?: Array<{ subjectIds: EntityId[]; claim: string; sourceEventIds?: EventId[] }>;

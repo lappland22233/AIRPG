@@ -728,6 +728,32 @@ describe("物品生成与校验", () => {
     expect(result.dropped).toHaveLength(1);
     expect(buildItemPrompt(world, 2).user).toContain("装备属性加成只能使用");
   });
+
+  it("B5：物品提示词动态插值的枚举/范围与 normalizeGeneratedItems 校验同源一致", () => {
+    const prompt = buildItemPrompt(world, 2).user;
+    // 提示词必须列出校验器接受的全部枚举（同源常量 ITEM_CATEGORIES / ITEM_RARITIES / ITEM_EQUIP_SLOTS）
+    for (const category of ["weapon", "armor", "accessory", "consumable", "material", "quest", "misc"]) {
+      expect(prompt).toContain(category);
+    }
+    for (const rarity of ["common", "uncommon", "rare", "epic", "legendary", "unique"]) {
+      expect(prompt).toContain(rarity);
+    }
+    for (const slot of ["main_hand", "off_hand", "head", "body", "legs", "feet", "accessory"]) {
+      expect(prompt).toContain(slot);
+    }
+    // equipmentBonuses 范围与校验常量一致（EQUIPMENT_BONUS_MIN=1 / EQUIPMENT_BONUS_MAX=50）
+    expect(prompt).toContain("1-50");
+    // 提示词声明的边界值（最高稀有度 legendary + 加成上限 50）确实被校验器原样接受，
+    // 一旦提示词与校验常量漂移（如提示 1-50 但校验裁剪到 20），此断言即失败。
+    const attr = world.attributeDefinitions[0].id;
+    const edge = normalizeGeneratedItems(
+      { items: [{ id: "item-edge", name: "传奇之刃", category: "weapon", rarity: "legendary", description: "传说级武器", equipSlot: "main_hand", equipmentBonuses: { [attr]: 50 }, buyPrice: 20 }] },
+      world,
+      5,
+    );
+    expect(edge.items).toHaveLength(1);
+    expect(edge.items[0].useEffects).toEqual([{ kind: "attributeBonus", attribute: attr, amount: 50, temporary: false }]);
+  });
 });
 
 describe("技能生成与校验", () => {

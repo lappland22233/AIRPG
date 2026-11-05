@@ -29,6 +29,32 @@ export interface ConflictReport {
   conflicts: Conflict[];
 }
 
+/** 从文本提取关键词集合（中文 ≥2 字片段、英文 ≥2 字单词），用于承诺匹配 */
+function extractKeywords(text: string): string[] {
+  const keywords: string[] = [];
+  // 英文/数字单词
+  for (const word of text.match(/[a-zA-Z0-9_]{2,}/g) ?? []) {
+    keywords.push(word.toLowerCase());
+  }
+  // 中文：按标点/空白分割后取 ≥2 字的片段
+  const segments = text.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const seg of segments) {
+    if (seg.length > 4) {
+      // 长片段用**重叠**二字滑窗（步长 1）：非重叠切片会把「替渔夫找回女儿」切成
+      // 「替渔/夫找/回女」等错位片段，导致自然语序改写（如「渔夫的女儿被找回」）漏检。
+      // 重叠滑窗产生「渔夫/找回/女儿」等真实词，配合 ≥50% 覆盖率阈值即可容忍改写；
+      // 完整长串不计入分母，避免其几乎必然失配而稀释覆盖率。
+      for (let i = 0; i <= seg.length - 2; i += 1) {
+        keywords.push(seg.slice(i, i + 2));
+      }
+    } else {
+      // 短片段本身即具区分度，整段保留
+      keywords.push(seg);
+    }
+  }
+  return [...new Set(keywords)];
+}
+
 /**
  * 八项检查：
  * 1. 叙述中出场角色是否存活
@@ -171,16 +197,33 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
   }
 
   // 7. 承诺检查（P2-8 实化）：不得声明未兑现承诺已兑现；单纯提及不算冲突
+  //    匹配策略：从承诺描述中提取关键词集合（≥2字的中文词/英文词），
+  //    叙述中出现 ≥50% 关键词即视为「提及」，再检查 ±30 字窗口内是否有完成声明。
   const completedClaim = /(已完成|已兑现|已经完成|已经兑现|履行了|兑现了)/;
   for (const promise of state.promises) {
     if (promise.status !== "pending") continue;
-    const keyword = promise.description.slice(0, 10);
-    if (!keyword || !response.narration.includes(keyword)) continue; // 未提及：无冲突
-    const nearby = response.narration.split(keyword).some((_, index) => {
-      const window = response.narration.slice(Math.max(0, index - 20), index + keyword.length + 20);
-      return completedClaim.test(window);
-    });
-    if (nearby) {
+    const promiseKeywords = extractKeywords(promise.description);
+    if (promiseKeywords.length === 0) continue;
+    // 在叙述中查找所有提及该承诺的位置（关键词重叠 ≥50%）
+    const narrationLower = response.narration;
+    let mentioned = false;
+    // 滑动窗口检测：每 10 字一段，检查该段是否包含足够关键词
+    const windowSize = Math.max(20, promise.description.length);
+    for (let pos = 0; pos <= narrationLower.length - 4; pos += 4) {
+      const slice = narrationLower.slice(pos, pos + windowSize);
+      const hits = promiseKeywords.filter((kw) => slice.includes(kw)).length;
+      if (hits >= Math.ceil(promiseKeywords.length * 0.5)) {
+        // 在命中位置 ±30 字窗口内检查完成声明
+        const contextStart = Math.max(0, pos - 30);
+        const contextEnd = Math.min(narrationLower.length, pos + windowSize + 30);
+        const context = narrationLower.slice(contextStart, contextEnd);
+        if (completedClaim.test(context)) {
+          mentioned = true;
+          break;
+        }
+      }
+    }
+    if (mentioned) {
       conflicts.push({
         kind: "promise_unfulfilled",
         detail: `承诺「${promise.description.slice(0, 30)}」仍待履行，叙述却声称已完成`,

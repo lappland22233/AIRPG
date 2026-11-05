@@ -11,8 +11,10 @@ import type {
   DialogueResponse,
   EventPermissionDecision,
   GameAction,
+  JsonSchema,
   ProposedEvent,
 } from "@/types";
+import type { Importance } from "@/types/common";
 import type { GameState } from "@/modules/engine/game-state";
 import { validateAgainstSchema } from "@/modules/engine/schema-validator";
 import { eventTypeRegistry } from "@/modules/engine/event-type-registry";
@@ -22,7 +24,10 @@ import {
   AI_NPC_AGENCY_SCHEMA,
   AI_NARRATION_SCHEMA,
   AI_STORY_RESPONSE_SCHEMA,
-  extractJsonPayload,
+  IMPORTANCE_LEVELS,
+  NARRATION_MAX_LENGTH,
+  detectTruncatedPayload,
+  parseJsonPayload,
 } from "./output-schema";
 import { MAX_RELATION_DELTA } from "@/modules/relations/favorability";
 import { AiServiceError } from "@/types/ai";
@@ -47,22 +52,66 @@ export class OutputValidationError extends AiServiceError {
   }
 }
 
-function parseNarrationWithSchema(raw: string, schema: typeof AI_NARRATION_SCHEMA, label: string): AIStoryResponse {
-  const payload = extractJsonPayload(raw);
+/** 模型可能返回 0-1 数值或等级字符串；统一归一为等级（数值→等级为内部转换兜底）。 */
+export function normalizeImportance(value: unknown): Importance {
+  if (typeof value === "string") {
+    const upper = value.trim().toUpperCase();
+    if ((IMPORTANCE_LEVELS as readonly string[]).includes(upper)) return upper as Importance;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value >= 0.85 ? "S" : value >= 0.6 ? "A" : value >= 0.3 ? "B" : "C";
+  }
+  return "C";
+}
+
+/** 宽进：删除 schema 未声明的顶层字段——多余字段剥离而非整条拒绝（配合 additionalProperties:false）。 */
+function stripUnknownTopLevelKeys(parsed: unknown, schema: JsonSchema): void {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !schema.properties) return;
+  const record = parsed as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!(key in schema.properties)) delete record[key];
+  }
+}
+
+/** 宽进：把 proposedEvents 里的数值 importance 预归一为等级字符串，使字符串枚举校验通过。 */
+function coerceImportance(parsed: unknown): void {
+  if (!parsed || typeof parsed !== "object") return;
+  const events = (parsed as Record<string, unknown>).proposedEvents;
+  if (!Array.isArray(events)) return;
+  for (const event of events) {
+    if (!event || typeof event !== "object") continue;
+    const record = event as Record<string, unknown>;
+    if ("importance" in record) record.importance = normalizeImportance(record.importance);
+  }
+}
+
+/** 宽容 JSON 解析 → 剥离多余顶层字段 → 归一 importance → Schema 校验。 */
+function parseWithSchema<T>(raw: string, schema: JsonSchema, label: string): T {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(payload);
+    parsed = parseJsonPayload(raw);
   } catch {
-    throw new OutputValidationError("invalid_json", "AI 输出不是有效 JSON");
+    throw new OutputValidationError("invalid_json", `${label}输出不是有效 JSON`);
   }
+  stripUnknownTopLevelKeys(parsed, schema);
+  coerceImportance(parsed);
   const result = validateAgainstSchema(parsed, schema);
   if (!result.ok) {
     throw new OutputValidationError("schema_violation", `${label}输出不符合 Schema：${result.errors.join("；")}`);
   }
-  const response = parsed as AIStoryResponse;
-  if (response.narration.length >= 7900) {
+  return parsed as T;
+}
+
+/** 截断判定：旁白达到长度上限（NARRATION_MAX_LENGTH），或 JSON 结构被截断（需补全才能解析）。 */
+function assertNotTruncated(raw: string, narration: string): void {
+  if (narration.length >= NARRATION_MAX_LENGTH || detectTruncatedPayload(raw)) {
     throw new OutputValidationError("truncated_output", "AI 输出可能被 Token 上限截断");
   }
+}
+
+function parseNarrationWithSchema(raw: string, schema: JsonSchema, label: string): AIStoryResponse {
+  const response = parseWithSchema<AIStoryResponse>(raw, schema, label);
+  assertNotTruncated(raw, response.narration ?? "");
   return response;
 }
 
@@ -78,18 +127,7 @@ export function parseNpcAgencyResponse(raw: string): AIStoryResponse {
 
 /** 对白通道：解析 + Schema 校验 */
 export function parseDialogueResponse(raw: string): DialogueResponse {
-  const payload = extractJsonPayload(raw);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    throw new OutputValidationError("invalid_json", "对白输出不是有效 JSON");
-  }
-  const result = validateAgainstSchema(parsed, AI_DIALOGUE_SCHEMA);
-  if (!result.ok) {
-    throw new OutputValidationError("schema_violation", `对白输出不符合 Schema：${result.errors.join("；")}`);
-  }
-  const response = parsed as DialogueResponse;
+  const response = parseWithSchema<DialogueResponse>(raw, AI_DIALOGUE_SCHEMA, "对白");
   return {
     lines: Array.isArray(response.lines) ? response.lines : [],
     favorDelta: response.favorDelta,
@@ -99,18 +137,7 @@ export function parseDialogueResponse(raw: string): DialogueResponse {
 
 /** Dialog interaction agent: reject free text so world changes can only enter as typed proposals. */
 export function parseInteractionResponse(raw: string): AIInteractionResponse {
-  const payload = extractJsonPayload(raw);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    throw new OutputValidationError("invalid_json", "交互行动输出不是有效 JSON");
-  }
-  const result = validateAgainstSchema(parsed, AI_INTERACTION_SCHEMA);
-  if (!result.ok) {
-    throw new OutputValidationError("schema_violation", `交互行动输出不符合 Schema：${result.errors.join("；")}`);
-  }
-  const response = parsed as AIInteractionResponse;
+  const response = parseWithSchema<AIInteractionResponse>(raw, AI_INTERACTION_SCHEMA, "交互行动");
   return {
     proposedEvents: Array.isArray(response.proposedEvents) ? response.proposedEvents : [],
     suggestedChoices: Array.isArray(response.suggestedChoices) ? response.suggestedChoices : undefined,
@@ -119,22 +146,8 @@ export function parseInteractionResponse(raw: string): AIInteractionResponse {
 
 /** 解析 + Schema 校验（单次模式） */
 export function parseStoryResponse(raw: string): AIStoryResponse {
-  const payload = extractJsonPayload(raw);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    throw new OutputValidationError("invalid_json", "AI 输出不是有效 JSON");
-  }
-  const result = validateAgainstSchema(parsed, AI_STORY_RESPONSE_SCHEMA);
-  if (!result.ok) {
-    throw new OutputValidationError("schema_violation", `AI 输出不符合 Schema：${result.errors.join("；")}`);
-  }
-  const response = parsed as AIStoryResponse;
-  // 截断检测：narration 以未闭合结构结束且无 proposedEvents 时疑似截断
-  if (response.narration.length >= 7900) {
-    throw new OutputValidationError("truncated_output", "AI 输出可能被 Token 上限截断");
-  }
+  const response = parseWithSchema<AIStoryResponse>(raw, AI_STORY_RESPONSE_SCHEMA, "AI");
+  assertNotTruncated(raw, response.narration ?? "");
   return response;
 }
 
@@ -178,13 +191,15 @@ export function resolveReferenceName(value: string, state: GameState): string | 
 
 /**
  * 宽进严出（给 AI 留空间）：在 schema 校验与引用检查**之前**做可修正的规范化——
- * ① 引用写成名字 → 解析成 id；② 缺 actorId → 补玩家；③ 字符串数字 → 数字；
- * ④ 丢掉 schema 未声明的多余字段（`additionalProperties:false` 会因此整条拒绝）。
+ * ① 引用写成名字 → 解析成 id；② 字符串数字 → 数字；
+ * ③ 丢掉 schema 未声明的多余载荷字段。
+ *
+ * 缺省 actorId **不再**补玩家（A2）：NPC 自主决策与对白通道各自带明确的 NPC actorId；
+ * 其余缺省保持缺省，由引用检查与规则引擎裁定（如引擎拒绝无 actorId 的 DAMAGE_APPLIED）。
  *
  * 原则：AI 的「小瑕疵」不该让整条提议被丢弃；真正的错误（引用确实不存在、数值越界）仍会被拦下。
  */
 export function coerceProposedEvent(event: ProposedEvent, state: GameState): ProposedEvent {
-  const player = [...state.characters.values()].find((c) => c.kind === "player");
   const payload: Record<string, unknown> = { ...event.payload };
   for (const [key, raw] of Object.entries(payload)) {
     if (NAME_RESOLVABLE_KEYS.has(key) && typeof raw === "string" && raw.trim()) {
@@ -201,7 +216,7 @@ export function coerceProposedEvent(event: ProposedEvent, state: GameState): Pro
   for (const [key, value] of Object.entries(payload)) {
     if (!allowed || allowed.has(key)) cleaned[key] = value;
   }
-  return { ...event, actorId: event.actorId ?? player?.id, targetIds: event.targetIds ?? [], payload: cleaned };
+  return { ...event, targetIds: event.targetIds ?? [], payload: cleaned };
 }
 
 export function validateProposals(response: AIStoryResponse, state: GameState): ValidatedProposal {
@@ -232,8 +247,8 @@ export function validateProposals(response: AIStoryResponse, state: GameState): 
         targetIds: proposed.targetIds ?? [],
         payload: proposed.payload,
         reason: proposed.reason,
-        // AI 提议的重要性为 0-1 连续值，映射到 S/A/B/C
-        importance: proposed.importance >= 0.85 ? "S" : proposed.importance >= 0.6 ? "A" : proposed.importance >= 0.3 ? "B" : "C",
+        // 全链路以字符串等级为准；normalizeImportance 兼容模型返回的 0-1 数值（内部转换）
+        importance: normalizeImportance(proposed.importance),
       },
       state,
     );

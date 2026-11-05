@@ -161,9 +161,14 @@ export async function decideNpcActions(options: {
         return parsed;
       }, promptVersion: `${AGENT_PROMPT_VERSION}/npcAgency`,
     }); } catch (error) {
-      if (!(error instanceof AiServiceError) || error.type !== "agent_budget") throw error;
-      budget.check(signal);
-      break;
+      const type = error instanceof AiServiceError ? error.type : undefined;
+      // 用户取消：向上传播，整轮停止。
+      if (type === "aborted") throw error;
+      // 预算耗尽：停止排期后续 NPC，已收集的提议照常返回（不整轮失败）。
+      if (type === "agent_budget") { budget.check(signal); break; }
+      // C10：其余错误（网络/超时/HTTP/Schema 等）降级为跳过该 NPC 决策，记 warning，继续下一个 NPC，不整轮失败。
+      console.warn(`[worldloom] NPC 自主决策跳过（${npc.id}）：${error instanceof Error ? error.message : String(error)}`);
+      continue;
     }
     proposedEvents.push(...parseNpcAgencyResponse(result.content).proposedEvents);
     if (proposedEvents.length >= MAX_NPC_AGENCY_EVENTS_PER_TURN) break;

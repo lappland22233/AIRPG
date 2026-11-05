@@ -158,7 +158,7 @@ export function useGameProposals(ctx: GameProposalsContext) {
       const result = await runtime.submitProposals({
         actionId: `ai-confirm-${id}` as GameAction["id"],
         turnId: record.turnId,
-        events: [record.event],
+        events: [check.patchedEvent ?? record.event],
       });
       await aiProposalsRepository.put({ ...record, status: "landed", resolvedAt: Date.now() });
       ctx.applySnapshot();

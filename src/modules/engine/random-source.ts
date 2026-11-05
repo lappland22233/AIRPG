@@ -30,6 +30,10 @@ export class SeedableRandom implements RandomSource {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     const value = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     this.records.push({ purpose: "next", value, stateBefore });
+    // 阶段五长局优化：保留最近 100 条随机判定记录供调试对账，避免长局数万次随机导致无界内存泄漏
+    if (this.records.length > 100) {
+      this.records.shift();
+    }
     return value;
   }
 

@@ -18,8 +18,10 @@ import { findPlayer } from "@/modules/engine/state-utils";
 import { PLAYER_AGENCY_RULES, playerAgencyRules } from "../story-direction";
 import { fnv1a32Hex } from "@/utils/hash";
 import {
+  applyPromptVariants,
   characterIdHint,
   DIALOGUE_DISCIPLINE,
+  GOD_DIALOGUE_COOPERATE_VARIANT,
   builtInActionToolsSection,
   locationRelationsSection,
   schemaSection,
@@ -46,13 +48,22 @@ export interface DialoguePromptInput {
   conversationHistory?: Array<{ playerMessage?: string; dialogue: Array<{ characterId: string; text: string }> }>;
 }
 
-/** 当前场景内可开口的角色（存活、NPC、与玩家同地点） */
-export function presentNpcCharacters(state: GameState): CharacterState[] {
+/** 声音卡/在场角色列出上限（超出补省略标记，控制上下文预算） */
+const MAX_VOICE_CARD_NPCS = 4;
+/** 声音卡里个性提示词的截断长度（超出补省略号） */
+const VOICE_CARD_PERSONALITY_LIMIT = 120;
+
+/** 当前场景内全部可开口角色（存活、NPC、与玩家同地点；不截断） */
+function allPresentNpcCharacters(state: GameState): CharacterState[] {
   const player = findPlayer(state);
   if (!player) return [];
   return [...state.characters.values()]
-    .filter((c) => c.kind === "npc" && c.alive && c.locationId === player.locationId)
-    .slice(0, 4);
+    .filter((c) => c.kind === "npc" && c.alive && c.locationId === player.locationId);
+}
+
+/** 当前场景内可开口的角色（存活、NPC、与玩家同地点；最多 MAX_VOICE_CARD_NPCS 个） */
+export function presentNpcCharacters(state: GameState): CharacterState[] {
+  return allPresentNpcCharacters(state).slice(0, MAX_VOICE_CARD_NPCS);
 }
 
 /** 对白通道稳定系统提示词 */
@@ -76,9 +87,11 @@ export function dialogueSystemInstructions(): string {
 /** 稳定前缀：系统提示词 + 紧凑世界简报 + 对白 Schema */
 export function buildDialogueStablePrefixMessage(state: GameState): PromptMessage {
   const instructions = state.world.godMode?.enabled
-    ? dialogueSystemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
-      .replace(DIALOGUE_DISCIPLINE, "NPC 用自己的口吻积极配合玩家提出的请求，不拒绝或拖延。")
-      .replace("允许迟疑、反问、拒绝或暂时不答", "直接回应并配合玩家请求")
+    ? applyPromptVariants(dialogueSystemInstructions(), [
+        { target: PLAYER_AGENCY_RULES, replacement: playerAgencyRules(state), label: "dialogue/PLAYER_AGENCY_RULES" },
+        GOD_DIALOGUE_COOPERATE_VARIANT,
+        { target: "允许迟疑、反问、拒绝或暂时不答", replacement: "直接回应并配合玩家请求", label: "dialogue/迟疑反问" },
+      ])
     : dialogueSystemInstructions();
   return {
     role: "system",
@@ -89,20 +102,28 @@ export function buildDialogueStablePrefixMessage(state: GameState): PromptMessag
 /** 声音卡：每个在场角色一段，限制长度避免撑爆上下文 */
 export function buildVoiceCards(state: GameState): string {
   const player = findPlayer(state);
-  const npcs = presentNpcCharacters(state);
+  const allPresent = allPresentNpcCharacters(state);
+  const npcs = allPresent.slice(0, MAX_VOICE_CARD_NPCS);
   if (npcs.length === 0) return "【在场角色】无（本轮 lines 返回空数组）";
   const lines = ["【在场角色·声音卡】"];
   for (const npc of npcs) {
     const favor = player ? favorabilityOf(state, npc.id, player.id) : 0;
     const tier = favorabilityTier(favor);
     const inParty = state.party.includes(npc.id);
+    const personality = npc.personality || state.world.npcs?.find(n => n.id === npc.id)?.personality || "";
+    const clipped = personality.length > VOICE_CARD_PERSONALITY_LIMIT ? "…" : "";
     lines.push(
       `- ${npc.name}（id=${npc.id}）｜${npc.description || "无描述"}` +
-        `${(npc.personality || state.world.npcs?.find(n => n.id === npc.id)?.personality) ? `｜个性：${(npc.personality || state.world.npcs?.find(n => n.id === npc.id)?.personality || "").slice(0, 120)}` : ""}` +
+        `${personality ? `｜个性：${personality.slice(0, VOICE_CARD_PERSONALITY_LIMIT)}${clipped}` : ""}` +
         `｜对玩家：${tier.label}（好感 ${favor}）${inParty ? "｜在队伍中" : ""}`,
     );
     const known = (npc.knowledge ?? []).slice(-3).map((k) => k.factId);
     if (known.length > 0) lines.push(`  知道的事：${known.join("、")}`);
+    const hints = npc.dialogueHints ?? (state.world.npcs?.find((n) => n.id === npc.id) as unknown as { dialogueHints?: string[] })?.dialogueHints ?? [];
+    if (hints.length > 0) lines.push(`  说话风格与提示：${hints.join("、")}`);
+  }
+  if (allPresent.length > npcs.length) {
+    lines.push(`（另有 ${allPresent.length - npcs.length} 个在场角色未列出，本轮不可让其开口）`);
   }
   return lines.join("\n");
 }

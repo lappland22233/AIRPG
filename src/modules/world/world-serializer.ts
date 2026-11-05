@@ -1,5 +1,5 @@
 /**
- * 世界序列化：JSON 导入导出 + schema 版本迁移链。
+ * 世界序列化：JSON 导入导出 + schema 版本迁移链（阶段六结构重构）。
  */
 
 import type { WorldDefinition } from "@/types/world";
@@ -13,39 +13,70 @@ export interface ParseWorldResult {
   warnings: string[];
 }
 
+export type WorldMigrationStep = (raw: Record<string, unknown>, warnings: string[]) => Record<string, unknown>;
+
+/** 声明式版本逐级迁移链 */
+export const WORLD_MIGRATIONS: Record<number, WorldMigrationStep> = {
+  0: (raw, warnings) => {
+    warnings.push("世界 schema 从旧版本升级：补齐结构化记忆配置与默认预算");
+    return raw;
+  },
+};
+
 function normalizePromptCorrections(value: unknown): MemoryPromptCorrection[] {
   if (!Array.isArray(value)) return [];
   return value.flatMap((entry): MemoryPromptCorrection[] => {
     if (!entry || typeof entry !== "object") return [];
     const item = entry as Record<string, unknown>;
-    if (typeof item.id !== "string" || !item.id
-      || typeof item.issueId !== "string" || !item.issueId
-      || (item.scope !== "game" && item.scope !== "memory")
-      || typeof item.instruction !== "string" || !item.instruction.trim()) return [];
-    return [{
-      id: item.id,
-      issueId: item.issueId,
-      scope: item.scope,
-      instruction: item.instruction.trim().slice(0, 500),
-      createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0,
-    }];
+    if (
+      typeof item.id !== "string" ||
+      !item.id ||
+      typeof item.issueId !== "string" ||
+      !item.issueId ||
+      (item.scope !== "game" && item.scope !== "memory") ||
+      typeof item.instruction !== "string" ||
+      !item.instruction.trim()
+    )
+      return [];
+    return [
+      {
+        id: item.id,
+        issueId: item.issueId,
+        scope: item.scope,
+        instruction: item.instruction.trim().slice(0, 500),
+        createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : 0,
+      },
+    ];
   });
 }
 
-/** 迁移链：按 schemaVersion 逐级升级（当前无历史版本，预留） */
+/** 迁移链：按 schemaVersion 逐级升级 */
 function migrateWorld(raw: Record<string, unknown>): { world: WorldDefinition; warnings: string[] } {
   const warnings: string[] = [];
-  let current = { ...raw } as unknown as WorldDefinition;
-  const version = typeof raw.schemaVersion === "number" ? raw.schemaVersion : 0;
+  let current = { ...raw };
+  let version = typeof raw.schemaVersion === "number" ? raw.schemaVersion : 0;
+
+  while (version < WORLD_SCHEMA_VERSION) {
+    const migrator = WORLD_MIGRATIONS[version];
+    if (migrator) {
+      current = migrator(current, warnings);
+    }
+    version += 1;
+  }
+
   const defaults = createDefaultMemoryConfig();
-  const rawMemoryConfig = raw.memoryConfig && typeof raw.memoryConfig === "object"
-    ? raw.memoryConfig as Partial<WorldDefinition["memoryConfig"]>
-    : {};
-  const rawBudget = rawMemoryConfig.contextBudget && typeof rawMemoryConfig.contextBudget === "object"
-    ? rawMemoryConfig.contextBudget
-    : {};
-  current = {
+  const rawMemoryConfig =
+    current.memoryConfig && typeof current.memoryConfig === "object"
+      ? (current.memoryConfig as Partial<WorldDefinition["memoryConfig"]>)
+      : {};
+  const rawBudget =
+    rawMemoryConfig.contextBudget && typeof rawMemoryConfig.contextBudget === "object"
+      ? rawMemoryConfig.contextBudget
+      : {};
+
+  const worldDef = {
     ...current,
+    schemaVersion: WORLD_SCHEMA_VERSION,
     memoryConfig: {
       ...defaults,
       ...rawMemoryConfig,
@@ -61,12 +92,9 @@ function migrateWorld(raw: Record<string, unknown>): { world: WorldDefinition; w
         : defaults.errorCorrectionMode,
       promptCorrections: normalizePromptCorrections(rawMemoryConfig.promptCorrections),
     },
-  };
-  if (version !== WORLD_SCHEMA_VERSION) {
-    warnings.push(`世界 schema 版本 ${version} 已迁移到 ${WORLD_SCHEMA_VERSION}`);
-    current = { ...current, schemaVersion: WORLD_SCHEMA_VERSION } as WorldDefinition;
-  }
-  return { world: current, warnings };
+  } as unknown as WorldDefinition;
+
+  return { world: worldDef, warnings };
 }
 
 /** Normalize locally stored worlds as well as imported documents. */
@@ -100,5 +128,5 @@ export function parseWorldJson(json: string): ParseWorldResult {
   }
   if (errors.length > 0) return { ok: false, errors, warnings };
   const migrated = migrateWorld(record);
-  return { ok: true, world: migrated.world, errors, warnings: [...warnings, ...migrated.warnings] };
+  return { ok: true, world: migrated.world, errors: [], warnings: [...warnings, ...migrated.warnings] };
 }

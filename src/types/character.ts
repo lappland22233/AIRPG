@@ -83,6 +83,8 @@ export interface CharacterState {
    * 进提示词的【在场角色】与【队伍】；名册角色开局从 `NpcDefinition.personality` 复制。
    */
   personality?: string;
+  /** 对白提示/语气暗示（进提示词声音卡，让 NPC 口吻更生动准确） */
+  dialogueHints?: string[];
   avatar?: string;
   classId?: EntityId;
   raceId?: EntityId;

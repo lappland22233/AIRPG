@@ -21,10 +21,32 @@ export class MemoryIndex {
     return this.byId.size;
   }
 
-  /** 全量加载（阶段 6 起支持增量；当前记忆量级可接受） */
+  /** 全量加载（使用 bulkLoad 清空重建，避免逐条 add 的 O(n²) 开销） */
   loadAll(memories: MemoryRecord[]): void {
     this.clear();
-    for (const memory of memories) this.add(memory);
+    // 批量重建倒排索引
+    this.inverted.bulkLoad(
+      memories.map((m) => ({ docId: m.id, text: `${m.content} ${m.tags.join(" ")} ${m.category}` })),
+    );
+    // 结构化索引
+    for (const memory of memories) {
+      this.byId.set(memory.id, memory);
+      for (const subject of memory.subjectIds) {
+        let set = this.bySubjectIndex.get(subject);
+        if (!set) {
+          set = new Set();
+          this.bySubjectIndex.set(subject, set);
+        }
+        set.add(memory.id);
+      }
+      let catSet = this.byCategoryIndex.get(memory.category);
+      if (!catSet) {
+        catSet = new Set();
+        this.byCategoryIndex.set(memory.category, catSet);
+      }
+      catSet.add(memory.id);
+    }
+    this.version += 1;
   }
 
   add(memory: MemoryRecord): void {
@@ -94,10 +116,33 @@ export class MemoryIndex {
       const memory = this.byId.get(memId);
       if (memory) out.set(memId, memory);
     }
-    // S 级记忆永远在候选集中（不得因摘要丢失）
+    // S 级记忆永远在候选集中（不得因摘要丢失），但设上限防止候选集爆炸
+    const sLevel: MemoryRecord[] = [];
     for (const memory of this.byId.values()) {
-      if (memory.importanceLevel === "S" && memory.status === "active") out.set(memory.id, memory);
+      if (memory.importanceLevel === "S" && memory.status === "active") sLevel.push(memory);
     }
+    // 按 recency 取前 10 条 S 级记忆（避免大量 S 级记忆污染候选集）
+    sLevel.sort((a, b) => b.validFrom - a.validFrom);
+    for (const memory of sLevel.slice(0, 10)) out.set(memory.id, memory);
+    return [...out.values()];
+  }
+
+  /** 检索候选集（复用已有 keywordHits，避免重复查询倒排索引） */
+  candidatesWithHits(query: RetrievalQuery, keywordHits: Map<string, number>): MemoryRecord[] {
+    const out = new Map<string, MemoryRecord>();
+    const entityIds = [...query.entityIds, ...query.questIds, ...query.locationIds];
+    for (const memory of this.bySubjectIds(entityIds)) out.set(memory.id, memory);
+    for (const [memId] of keywordHits) {
+      const memory = this.byId.get(memId);
+      if (memory) out.set(memId, memory);
+    }
+    // S 级记忆永远在候选集中，按 recency 取前 10
+    const sLevel: MemoryRecord[] = [];
+    for (const memory of this.byId.values()) {
+      if (memory.importanceLevel === "S" && memory.status === "active") sLevel.push(memory);
+    }
+    sLevel.sort((a, b) => b.validFrom - a.validFrom);
+    for (const memory of sLevel.slice(0, 10)) out.set(memory.id, memory);
     return [...out.values()];
   }
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Sparkles, Square, RotateCw } from "@lucide/vue";
 import type { CharacterState, NarrativeEntry, DialogueLine, AiActionChoice } from "@/types";
 import { ENGINE_CONSTANTS } from "@/config/engine-constants";
@@ -67,6 +67,30 @@ function loadMoreHistory(step = 40): void {
   historyWindowSize.value += step;
 }
 
+// F4: IntersectionObserver auto-loads earlier history when the user scrolls near the top.
+const sentinelRef = ref<HTMLElement | null>(null);
+let observer: IntersectionObserver | null = null;
+
+onMounted(() => {
+  const el = sentinelRef.value;
+  const stream = streamRef.value;
+  if (!el || !stream) return;
+  observer = new IntersectionObserver(
+    ([entry]) => {
+      if (entry.isIntersecting && !showAllHistory.value && props.entries.length > historyWindowSize.value) {
+        loadMoreHistory(40);
+      }
+    },
+    { root: stream, rootMargin: "200px 0px 0px 0px" },
+  );
+  observer.observe(el);
+});
+
+onBeforeUnmount(() => {
+  observer?.disconnect();
+  observer = null;
+});
+
 const historyGrouping = ref<"timeline" | "character" | "location">("timeline");
 
 const streamGroups = computed(() => {
@@ -106,7 +130,7 @@ const streamGroups = computed(() => {
     </div>
 
     <div ref="streamRef" class="stream" role="region" aria-label="叙事与对白流">
-      <div v-if="hasHiddenTimelineEntries" class="stream-window-banner" role="status">
+      <div v-if="hasHiddenTimelineEntries" ref="sentinelRef" class="stream-window-banner" role="status">
         <span>已折叠较早历史（当前显示最新 {{ displayedTimelineEntries.length }} 条，共 {{ entries.length }} 条）</span>
         <div class="window-actions">
           <button class="btn btn-ghost btn-xs" @click="loadMoreHistory(40)">加载更早 40 条</button>
@@ -246,6 +270,9 @@ const streamGroups = computed(() => {
   gap: var(--space-2);
   padding-bottom: var(--space-3);
   border-bottom: 1px dashed var(--color-border);
+  /* F4: Skip rendering for off-screen entries to keep DOM cost low in long sessions */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 200px;
 }
 .entry:last-child {
   border-bottom: none;
@@ -298,6 +325,10 @@ const streamGroups = computed(() => {
   align-items: center;
   gap: var(--space-3);
   margin-top: var(--space-2);
+}
+.history-group article {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 200px;
 }
 </style>
 

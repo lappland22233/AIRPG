@@ -46,8 +46,11 @@ export default defineConfig(({ mode }) => {
       rollupOptions: {
         output: {
           manualChunks(id) {
-            if (id.includes("node_modules/lucide-vue-next")) {
+            if (id.includes("@lucide/vue") || id.includes("lucide-vue-next")) {
               return "icons";
+            }
+            if (id.includes("node_modules/vue/") || id.includes("node_modules/@vue/")) {
+              return "vendor-vue";
             }
             if (id.includes("node_modules/pinia") || id.includes("node_modules/vue-router")) {
               return "framework";

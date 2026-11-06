@@ -108,22 +108,23 @@ export type VerifyResult = { ok: true; patchedEvent?: ProposedEvent } | { ok: fa
  * AI 单条提议的金币变动上限（|delta| 超出按幻觉/恶意剔除）。
  * 世界规则未提供金币上限字段，此处取保守常量；`balanceAfter` 另做逐条一致性校验。
  */
-export const MAX_AI_GOLD_DELTA = 1000;
+import { ENGINE_CONSTANTS } from "@/config/engine-constants";
+export const MAX_AI_GOLD_DELTA = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_GOLD_DELTA;
 
 /** AI 伤害提议上限：目标 maxHp 的比例上限（与攻击公式上界取大后生效） */
-export const MAX_DAMAGE_HP_RATIO = 1;
+export const MAX_DAMAGE_HP_RATIO = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_DAMAGE_HP_RATIO;
 
-/** AI 单条世界时间推进上限（分钟，7 天）：防一次提议把时间推到极远并触发全部定时事件 */
-export const MAX_AI_TIME_ADVANCE_MINUTES = 30 * 24 * 60;
+/** AI 单条世界时间推进上限（分钟，30 天）：防一次提议把时间推到极远并触发全部定时事件 */
+export const MAX_AI_TIME_ADVANCE_MINUTES = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_TIME_ADVANCE_MINUTES;
 
 /** AI 单条经验授予上限（与 MAX_AI_GOLD_DELTA 同级的保守常量，防一次授予天文数字经验） */
-export const MAX_AI_EXP_GAIN = 50000;
+export const MAX_AI_EXP_GAIN = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_EXP_GAIN;
 
 /** AI 单条状态效果持续回合上限（remainingTurns） */
-export const MAX_AI_STATUS_EFFECT_TURNS = 1000;
+export const MAX_AI_STATUS_EFFECT_TURNS = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_STATUS_EFFECT_TURNS;
 
 /** 计算攻击公式上界时假设的技能倍率上限（含暴击系数） */
-const MAX_SKILL_MULTIPLIER = 2;
+const MAX_SKILL_MULTIPLIER = ENGINE_CONSTANTS.AI_EVENT_LIMITS.MAX_SKILL_MULTIPLIER;
 
 /**
  * 系统内部事件：只允许引擎自身产生，AI 提议一律拒绝。
@@ -159,19 +160,19 @@ const LOCATION_PAYLOAD_KEYS = ["toLocationId", "fromLocationId", "locationId"];
  */
 const LOCATION_ID_RE = /^[a-z0-9][a-z0-9_-]{2,63}$/;
 const LOCATION_TYPES: ReadonlySet<string> = new Set(["town", "wilderness", "dungeon", "interior", "special"]);
-const MAX_LOCATION_NAME_LENGTH = 30;
-const MAX_LOCATION_DESCRIPTION_LENGTH = 400;
-const MAX_TRAVEL_MINUTES = 1440;
+const MAX_LOCATION_NAME_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_LOCATION_NAME;
+const MAX_LOCATION_DESCRIPTION_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_LOCATION_DESCRIPTION;
+const MAX_TRAVEL_MINUTES = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_TRAVEL_MINUTES;
 
 /** 队伍上限（平衡守卫：队伍过大会让战斗与叙述都失去焦点；离队后可再次招募） */
-const MAX_PARTY_SIZE = 8;
+const MAX_PARTY_SIZE = ENGINE_CONSTANTS.MAX_PARTY_SIZE;
 
 /** AI 即兴新增角色/物品的结构上限（防止把超长文本写进权威状态与提示词） */
-const MAX_ADDED_NPC_NAME_LENGTH = 20;
-const MAX_ADDED_NPC_DESCRIPTION_LENGTH = 200;
-const MAX_ADDED_NPC_PERSONALITY_LENGTH = 200;
-const MAX_ADDED_ITEM_NAME_LENGTH = 30;
-const MAX_ADDED_ITEM_DESCRIPTION_LENGTH = 300;
+const MAX_ADDED_NPC_NAME_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_NPC_NAME;
+const MAX_ADDED_NPC_DESCRIPTION_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_NPC_DESCRIPTION;
+const MAX_ADDED_NPC_PERSONALITY_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_NPC_PERSONALITY;
+const MAX_ADDED_ITEM_NAME_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_ITEM_NAME;
+const MAX_ADDED_ITEM_DESCRIPTION_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_ITEM_DESCRIPTION;
 const ITEM_RARITIES: ReadonlySet<string> = new Set(["common", "uncommon", "rare", "epic", "legendary", "unique"]);
 /** 召唤队友的最长集结时间（分钟） */
 const MAX_SUMMON_MINUTES = 240;

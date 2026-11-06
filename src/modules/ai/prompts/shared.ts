@@ -128,16 +128,17 @@ export function locationRelationsSection(state: GameState): string {
 }
 
 /** Fixed action-tool contract. Tools propose player choices; the engine owns every state change. */
+const ACTION_TOOLS_CONST = [
+  "【内置行动工具·固定规则】",
+  "游戏状态只能通过结构化事件或已登记行动交给本地规则引擎修改；自然语言叙述不是状态写入接口。",
+  "需要玩家作决定的后续行动，放入 suggestedChoices；它们只会显示为可选按钮，只有玩家点击后才执行。",
+  "可建议的行动：move(toLocationId)、recruit_companion(characterId)、trade(give/receive gold or items)、start_combat(targetIds)、dismiss_companion(characterId)、summon_companion(characterId)。",
+  "玩家提出去附近房间单独交谈，且在场 NPC 已明确同意时，可建议 private_scene：actorId 为玩家 ID，targetIds 为同意同行的在场 NPC ID，parameters 为 {name:房间名}（1–30 字）。只有玩家点击后才实际移动和隔离其他人，之前不得叙述为已进入房间。",
+  "NPC 到场使用 NPC_ADDED；NPC 离场/换地点使用 NPC_MOVED；NPC 接受明确的同行邀请时可提议 COMPANION_RECRUITED。所有事件先经本地 Schema、权限与世界状态校验。",
+  "start_combat 是玩家确认的行动选项，不是 AI 可直接写入的战斗事件；交易也必须经玩家确认和原子规则结算。",
+].join("\n");
 export function builtInActionToolsSection(): string {
-  return [
-    "【内置行动工具·固定规则】",
-    "游戏状态只能通过结构化事件或已登记行动交给本地规则引擎修改；自然语言叙述不是状态写入接口。",
-    "需要玩家作决定的后续行动，放入 suggestedChoices；它们只会显示为可选按钮，只有玩家点击后才执行。",
-    "可建议的行动：move(toLocationId)、recruit_companion(characterId)、trade(give/receive gold or items)、start_combat(targetIds)、dismiss_companion(characterId)、summon_companion(characterId)。",
-    "玩家提出去附近房间单独交谈，且在场 NPC 已明确同意时，可建议 private_scene：actorId 为玩家 ID，targetIds 为同意同行的在场 NPC ID，parameters 为 {name:房间名}（1–30 字）。只有玩家点击后才实际移动和隔离其他人，之前不得叙述为已进入房间。",
-    "NPC 到场使用 NPC_ADDED；NPC 离场/换地点使用 NPC_MOVED；NPC 接受明确的同行邀请时可提议 COMPANION_RECRUITED。所有事件先经本地 Schema、权限与世界状态校验。",
-    "start_combat 是玩家确认的行动选项，不是 AI 可直接写入的战斗事件；交易也必须经玩家确认和原子规则结算。",
-  ].join("\n");
+  return ACTION_TOOLS_CONST;
 }
 
 /**

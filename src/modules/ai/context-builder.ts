@@ -41,8 +41,27 @@ export const CONTEXT_VOLATILITY_ORDER = [
   "player-action",
 ] as const;
 
-/** 保守 Token 估算：CJK 每字≈1 token，ASCII≈0.3/字符（无精确分词器时的保守上界） */
-export function estimateTokens(text: string): number {
+/** 保守 Token 估算：CJK 每字≈1 token，ASCII 根据模型 tokenizer 取不同乘数 */
+const MODEL_ASCII_MULTIPLIER: Record<string, number> = {
+  // GPT-4o/o3 uses cl100k_base: English ~4 chars/token → ~0.25
+  "gpt-4o": 0.25, "gpt-4o-mini": 0.25, "o3": 0.25, "o4": 0.25,
+  // Claude uses its own tokenizer: English ~3.5 chars/token → ~0.28
+  "claude": 0.28,
+  // DeepSeek uses similar to Qwen: ~0.30
+  "deepseek": 0.30,
+};
+
+/** 根据模型名推断 ASCII token 密度乘数；未知模型保守取 0.30 */
+export function asciiMultiplierForModel(modelName?: string): number {
+  if (!modelName) return 0.30;
+  const lower = modelName.toLowerCase();
+  for (const [prefix, mult] of Object.entries(MODEL_ASCII_MULTIPLIER)) {
+    if (lower.startsWith(prefix)) return mult;
+  }
+  return 0.30;
+}
+
+export function estimateTokens(text: string, asciiMult = 0.3): number {
   let cjk = 0;
   let ascii = 0;
   for (const ch of text) {
@@ -56,7 +75,7 @@ export function estimateTokens(text: string): number {
       cjk += 1;
     } else if (code > 0x1f) ascii += 1;
   }
-  return Math.ceil(cjk + ascii * 0.3);
+  return Math.ceil(cjk + ascii * asciiMult);
 }
 
 export interface ContextBuildInput {

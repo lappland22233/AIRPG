@@ -271,8 +271,16 @@ export function buildRepetitionFeedback(report: RepetitionReport): string {
   if (report.findings.length === 0) {
     lines.push("- 叙事整体重复度偏高或缺乏实质推进");
   }
-  for (const finding of report.findings.slice(0, 5)) {
-    lines.push(`- ${finding.detail}`);
+  // A3: Sort by similarity descending (most severe first), keep top 3 for focused feedback.
+  const sorted = [...report.findings].sort((a, b) => b.similarity - a.similarity).slice(0, 3);
+  for (const finding of sorted) {
+    if (finding.kind === "opening_repeat") {
+      lines.push(`- ${finding.detail}（改法：用动作/物件/感官细节开头，不要用天气或时间）`);
+    } else if (finding.kind === "near_duplicate" || finding.kind === "identical_text") {
+      lines.push(`- ${finding.detail}（改法：换视角距离或信息切入角度）`);
+    } else {
+      lines.push(`- ${finding.detail}`);
+    }
   }
   lines.push("要求：改变信息呈现方式与句式，不得重复相同开场；不新增无关事件；不改变任何已确立事实。");
   return lines.join("\n");

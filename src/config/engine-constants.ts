@@ -46,6 +46,34 @@ export const ENGINE_CONSTANTS = {
 
   /** 规则集历史记录滑动窗口上限 */
   MAX_RULESET_HISTORY_WINDOW: 50,
+
+  /** AI 提议事件守卫上限（统一从此处引用，避免分散在各文件中的字面量） */
+  AI_EVENT_LIMITS: {
+    /** GOLD 变动上限 */
+    MAX_GOLD_DELTA: 1000,
+    /** 世界时间推进上限（分钟，30 天） */
+    MAX_TIME_ADVANCE_MINUTES: 30 * 24 * 60,
+    /** 单条经验授予上限 */
+    MAX_EXP_GAIN: 50000,
+    /** 状态效果持续回合上限 */
+    MAX_STATUS_EFFECT_TURNS: 1000,
+    /** 伤害相对 maxHp 比例上限 */
+    MAX_DAMAGE_HP_RATIO: 1,
+    /** 技能倍率上限（含暴击） */
+    MAX_SKILL_MULTIPLIER: 2,
+  },
+
+  /** AI 即兴新增实体的结构上限 */
+  STRUCTURAL_LIMITS: {
+    MAX_LOCATION_NAME: 30,
+    MAX_LOCATION_DESCRIPTION: 400,
+    MAX_TRAVEL_MINUTES: 1440,
+    MAX_NPC_NAME: 20,
+    MAX_NPC_DESCRIPTION: 200,
+    MAX_NPC_PERSONALITY: 200,
+    MAX_ITEM_NAME: 30,
+    MAX_ITEM_DESCRIPTION: 300,
+  },
 } as const;
 
 export type EngineConstants = typeof ENGINE_CONSTANTS;

@@ -1,6 +1,7 @@
 /** 世界作者的剧情基线是导航，不是自动执行的剧本。仅从定义与权威状态派生，不随机换主线。 */
 import type { GameState } from '@/modules/engine/game-state';
 import type { GameAction, QuestState } from '@/types';
+import { fnv1a32Hex } from '@/utils/hash';
 
 export const PLAYER_AGENCY_RULES = [
   '【玩家主导】',
@@ -69,9 +70,31 @@ export function currentMainQuest(state: GameState): QuestState | undefined {
   return [...state.quests.values()].find(q => q.type === 'main' && q.status === 'active');
 }
 
+/**
+ * A4: Story progress cache: hash last output per (worldId+timelineId) to emit a short marker
+ * when nothing has changed (pure rest/attack/wait turns save ~200 tokens/turn).
+ */
+const _storyProgressCache = new Map<string, { hash: string; text: string }>();
+
 export function buildStoryProgress(state: GameState): string {
+  // Compute a cheap fingerprint of the inputs that affect this section.
+  const mainQuests = (state.world.quests ?? []).filter(q => q.type === 'main');
+  const questStatusSnapshot = mainQuests.map(def => {
+    const quest = [...state.quests.values()].find(q => q.definitionId === def.id || q.id === def.id);
+    return quest ? `${quest.id}:${quest.status}:${quest.stage}` : 'none';
+  }).join('|');
+  const milestonesSnapshot = JSON.stringify(state.world.story?.milestones ?? null);
+  const endingSnapshot = state.currentEndingId ?? '';
+  const fingerprint = `${questStatusSnapshot}|${milestonesSnapshot}|${endingSnapshot}`;
+  const hash = fnv1a32Hex(fingerprint);
+  const cacheKey = `${state.worldId}:${state.timelineId}`;
+  const cached = _storyProgressCache.get(cacheKey);
+  if (cached && cached.hash === hash) {
+    return `\u3010\u5267\u60c5\u8fdb\u5ea6\u3011\u4e0e\u4e0a\u8f6e\u76f8\u540c\uff1b\u5148\u56de\u5e94\u73a9\u5bb6\u672c\u8f6e\u610f\u56fe\u3002`;
+  }
+  // Full generation
   const lines = ['【剧情进度·以实际状态为准】'];
-  for (const definition of (state.world.quests ?? []).filter(q => q.type === 'main')) {
+  for (const definition of mainQuests) {
     const quest = [...state.quests.values()].find(q => q.definitionId === definition.id || q.id === definition.id);
     if (quest) lines.push(`- ${quest.title} [${quest.id}]：${quest.status}；阶段 ${quest.stage + 1}`);
   }
@@ -79,14 +102,16 @@ export function buildStoryProgress(state: GameState): string {
   if (focus) lines.push(`当前主线参考：${focus.title}；仅当玩家本轮行动与之相关时衔接。`);
   const milestones = state.world.story?.milestones ?? [];
   const current = milestones.find(beat => {
-    if (!beat.questId) return false; // 没有完成判据时绝不把纯文本节点自动当成已推进。
+    if (!beat.questId) return false;
     const quest = [...state.quests.values()].find(q => q.definitionId === beat.questId || q.id === beat.questId);
     return quest?.status === 'active' || quest?.status === 'available';
   });
   if (current) lines.push(`相关剧情局势：${current.title}——${current.situation}`);
   if (state.currentEndingId) lines.push(`已触发结局：${state.currentEndingId}；不得假装尚未发生。`);
   lines.push('先回应玩家本轮意图，再处理与之有因果关系的世界反应；未关联任务的剧情节点不可因回合数或模型判断自动完成。');
-  return lines.join('\n');
+  const text = lines.join('\n');
+  _storyProgressCache.set(cacheKey, { hash, text });
+  return text;
 }
 
 /** 保留行动对象和原始意图，避免「talk」或「attempt」丢失了玩家到底想做什么。 */

@@ -19,6 +19,7 @@ export interface CombatActionInput {
   targetId?: string;
   skillId?: string;
   itemId?: string;
+  element?: "fire" | "water" | "lightning" | "oil" | "ice" | "physical";
 }
 
 export interface CombatTurnPlan {
@@ -44,8 +45,10 @@ function actionEvent(combat: CombatState, actorId: string, kind: CombatActionKin
 
 function pickTarget(state: GameState, combat: CombatState, actorId: string): string | undefined {
   const self = combat.participants.find((p) => p.characterId === actorId);
-  return combat.participants
-    .filter((p) => p.side !== self?.side && canFight(state.characters.get(p.characterId)))
+  const enemies = combat.participants.filter((p) => p.side !== self?.side && canFight(state.characters.get(p.characterId)));
+  const frontlineEnemies = enemies.filter((p) => (p.position ?? "front") === "front");
+  const candidates = frontlineEnemies.length > 0 ? frontlineEnemies : enemies;
+  return candidates
     .sort((a, b) => {
       const ca = state.characters.get(a.characterId)!;
       const cb = state.characters.get(b.characterId)!;
@@ -123,6 +126,14 @@ export function planCombatTurn(
       const target = next.participants.find((p) => p.characterId === targetId);
       if (!target || target.side === actor.side) throw new Error("只能攻击本场战斗中的敌方目标");
       if (!canFight(draft.characters.get(target.characterId))) throw new Error("目标已倒下，请选择其它目标");
+      if (target.position === "back") {
+        const hasLivingFrontline = next.participants.some(
+          (p) => p.side === target.side && (p.position ?? "front") === "front" && canFight(draft.characters.get(p.characterId)),
+        );
+        if (hasLivingFrontline) {
+          throw new Error("无法攻击后排目标：受到敌方前排掩护阻挡");
+        }
+      }
       action = { ...action, targetId };
       const tactic = action.kind === "precise_attack" ? { hitModifier: 15, damageMultiplier: 0.75 }
         : action.kind === "power_attack" ? { hitModifier: -15, damageMultiplier: 1.5 }
@@ -131,6 +142,7 @@ export function planCombatTurn(
         hitModifier: tactic.hitModifier,
         damageMultiplier: tactic.damageMultiplier * (target.guarding ? GUARD_DAMAGE_MULTIPLIER : 1),
         combatMode: next.mode,
+        element: action.element,
       });
     }
     record([actionEvent(next, action.actorId, action.kind, action.targetId), ...effects, characterActionCompletedEvent(action.actorId)]);
@@ -146,12 +158,37 @@ export function planCombatTurn(
         const participant = next.participants.find((p) => p.characterId === id)!;
         participant.actionPoints = ap;
         participant.guarding = false;
+        let wasStaggered = false;
+        if (participant.isStaggered) {
+          wasStaggered = true;
+          participant.actionPoints = 0;
+          participant.isStaggered = false;
+          participant.postureCurrent = Math.floor((participant.postureMax ?? 50) * 0.5);
+          record([
+            actionEvent(next, id, "wait"),
+            {
+              type: "COMBAT_POSTURE_CHANGED",
+              actorId: id,
+              targetIds: [id],
+              payload: {
+                combatId: next.id,
+                targetId: id,
+                postureBefore: 0,
+                postureAfter: participant.postureCurrent,
+                isStaggered: false,
+              },
+              reason: `${draft.characters.get(id)?.name ?? id} 处于失衡状态，跳过本次行动`,
+              importance: "B",
+            },
+            characterActionCompletedEvent(id),
+          ]);
+        }
         const periodicEvents = buildStatusPeriodicEvents(draft, id, next.mode);
         if (periodicEvents.length > 0) {
           record(periodicEvents);
           finish();
         }
-        if (canFight(draft.characters.get(id))) {
+        if (!wasStaggered && participant.actionPoints > 0 && canFight(draft.characters.get(id))) {
           return true;
         }
       }

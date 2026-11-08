@@ -36,9 +36,13 @@ function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
   switch (input.category) {
     case "death":
     case "quest":
-    case "promise":
     case "item":
       return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds);
+    case "promise": {
+      const oldPromiseId = old.subjectIds[old.subjectIds.length - 1];
+      const newPromiseId = input.subjectIds[input.subjectIds.length - 1];
+      return Boolean(oldPromiseId && newPromiseId && oldPromiseId === newPromiseId);
+    }
     case "faction":
     case "knowledge":
       return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds)
@@ -47,15 +51,19 @@ function sameFact(old: MemoryRecord, input: MemoryRecordInput): boolean {
       return input.subjectIds.length > 0 && sameIds(old.subjectIds, input.subjectIds)
         && old.tags[1] === input.tags?.[1];
     case "story": {
-      // story 版本化：按 (category, subjectIds排序, eventType标签) 判定同一事实
-      // 取代旧的 default:false（永不 superseded）
+      // story 版本化：按 (category, subjectIds排序, eventType标签, target标签) 判定同一事实
       const oldSorted = sortedIds(old.subjectIds);
       const newSorted = sortedIds(input.subjectIds);
       if (!sameIds(oldSorted, newSorted)) return false;
-      // eventType 存储在 tags[0]
       const oldEventType = old.tags[0] ?? "";
       const newEventType = input.tags?.[0] ?? "";
-      return oldEventType !== "" && oldEventType === newEventType;
+      if (oldEventType === "" || oldEventType !== newEventType) return false;
+      const oldTarget = old.tags?.find((t) => t.startsWith("target:")) ?? "";
+      const newTarget = input.tags?.find((t) => t.startsWith("target:")) ?? "";
+      if (oldTarget && newTarget) {
+        return oldTarget === newTarget;
+      }
+      return false;
     }
     default:
       // Unknown plugin categories do not define a stable fact key.
@@ -273,6 +281,9 @@ export class MemoryService {
       const hits: RetrievalHit[] = vectorMemories.flatMap((memory) => {
         const embedding = memory.embedding!;
         if (embedding.length !== vector.length || (query.currentWorldTime !== undefined && memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime)) return [];
+        if (query.currentSeq !== undefined && query.currentSeq > 0 && memory.sourceSeq !== undefined && memory.sourceSeq > query.currentSeq) {
+          return [];
+        }
         const denominator = queryMagnitude * magnitude(embedding);
         if (denominator === 0) return [];
         const semanticRelevance = Math.max(0, Math.min(1, dot(vector, embedding) / denominator));

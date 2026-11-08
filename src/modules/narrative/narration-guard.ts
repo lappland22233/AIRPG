@@ -137,7 +137,7 @@ export function cleanNarration(text: string): string {
 export type NarrationIssueSeverity = "hard" | "soft";
 
 export interface NarrationIssue {
-  code: "empty" | "vague" | "too_long" | "opening_repeat" | "sentence_start_repeat" | "cliche" | "quoted_speech";
+  code: "empty" | "vague" | "too_long" | "opening_repeat" | "sentence_start_repeat" | "cliche" | "quoted_speech" | "agency_violation";
   detail: string;
   severity: NarrationIssueSeverity;
 }
@@ -150,6 +150,27 @@ export interface NarrationVerification {
 export interface VaguenessVerdict {
   vague: boolean;
   reason?: string;
+}
+
+const AGENCY_PATTERNS = [
+  /你(?:决定|暗自决定|下定决心|不由自主地|情不自禁地|无可奈何地)/,
+  /你心里(?:想|暗想|感到|觉得|清楚|明白|盘算)/,
+  /你感到(?:一阵|无比|极其|深深的|有些)?(?:绝望|恐惧|害怕|悲伤|愤怒|欣喜|羞愧|内疚)/,
+  /你的脑海中(?:浮现|闪过|回荡)/,
+  /你心中(?:涌起|升起|充满|满是)/,
+];
+
+/**
+ * 剥夺玩家自主权判定：禁止 AI 旁白替玩家做心理决策、感受设定或动作主张。
+ */
+export function detectAgencyViolation(text: string): { violated: boolean; reason?: string } {
+  for (const pattern of AGENCY_PATTERNS) {
+    const match = text.match(pattern);
+    if (match) {
+      return { violated: true, reason: `旁白代替玩家做心理或动作决策（命中：「${match[0]}」）` };
+    }
+  }
+  return { violated: false };
 }
 
 /**
@@ -227,6 +248,10 @@ export function verifyNarration(input: {
   });
   if (vague.vague) {
     issues.push({ code: "vague", detail: vague.reason ?? "叙述空转", severity: "hard" });
+  }
+  const agency = detectAgencyViolation(text);
+  if (agency.violated) {
+    issues.push({ code: "agency_violation", detail: agency.reason ?? "代管玩家意志", severity: "hard" });
   }
   if (text.length > input.targetLength * 2) {
     issues.push({

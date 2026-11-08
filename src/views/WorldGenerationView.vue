@@ -1,6 +1,6 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { useRouter } from "vue-router";
+import { useRouter, onBeforeRouteLeave } from "vue-router";
 import { ArrowLeft, CheckCircle2, Layers, ScrollText, Sparkles, Users, Wand2, Package, Zap, Trophy, Compass } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
@@ -54,7 +54,19 @@ const stages = [
 const stageText = computed(() => stages[stageIndex.value] ?? stages[0]);
 const world = computed(() => candidate.value?.world ?? null);
 
+const isDirty = computed(() => {
+  return generating.value || candidate.value !== null || brief.value.trim().length > 30;
+});
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  if (isDirty.value) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener("beforeunload", handleBeforeUnload);
   try {
     aiConfig.value = await resolveGenerationConfig();
   } catch (error) {
@@ -62,7 +74,28 @@ onMounted(async () => {
   }
 });
 
-onBeforeUnmount(() => controller?.abort());
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", handleBeforeUnload);
+  controller?.abort();
+});
+
+if (typeof onBeforeRouteLeave === "function") {
+  onBeforeRouteLeave((_to, _from, next) => {
+    if (isDirty.value) {
+      const promptMsg = generating.value
+        ? "AI 世界正在生成中，离开将中止生成且消耗的 Token 不可退回。确定离开吗？"
+        : "已有生成的候选世界尚未保存，离开将丢失当前设定。确定离开吗？";
+      if (window.confirm(promptMsg)) {
+        controller?.abort();
+        next();
+      } else {
+        next(false);
+      }
+    } else {
+      next();
+    }
+  });
+}
 
 async function startGeneration(): Promise<void> {
   if (!brief.value.trim() || generating.value) return;

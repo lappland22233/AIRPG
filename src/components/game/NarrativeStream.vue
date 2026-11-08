@@ -71,8 +71,9 @@ function loadMoreHistory(step = 40): void {
 const sentinelRef = ref<HTMLElement | null>(null);
 let observer: IntersectionObserver | null = null;
 
-onMounted(() => {
-  const el = sentinelRef.value;
+function setupObserver(el: HTMLElement | null): void {
+  observer?.disconnect();
+  observer = null;
   const stream = streamRef.value;
   if (!el || !stream) return;
   observer = new IntersectionObserver(
@@ -84,6 +85,14 @@ onMounted(() => {
     { root: stream, rootMargin: "200px 0px 0px 0px" },
   );
   observer.observe(el);
+}
+
+watch([sentinelRef, streamRef], ([el]) => {
+  setupObserver(el);
+}, { flush: "post" });
+
+onMounted(() => {
+  setupObserver(sentinelRef.value);
 });
 
 onBeforeUnmount(() => {
@@ -93,10 +102,12 @@ onBeforeUnmount(() => {
 
 const historyGrouping = ref<"timeline" | "character" | "location">("timeline");
 
+const GROUP_ENTRY_LIMIT = 30;
+
 const streamGroups = computed(() => {
   const mode = historyGrouping.value;
   if (mode === "timeline") {
-    return [{ key: "all", label: "全部", entries: displayedTimelineEntries.value }];
+    return [{ key: "all", label: "全部", entries: displayedTimelineEntries.value, totalCount: props.entries.length, hasMore: false }];
   }
   const map = new Map<string, { label: string; entries: NarrativeEntry[] }>();
   for (const entry of props.entries) {
@@ -116,7 +127,12 @@ const streamGroups = computed(() => {
     group.entries.push(entry);
     map.set(key, group);
   }
-  return Array.from(map.entries()).map(([key, group]) => ({ key, ...group }));
+  return Array.from(map.entries()).map(([key, group]) => {
+    const totalCount = group.entries.length;
+    const hasMore = totalCount > GROUP_ENTRY_LIMIT;
+    const entries = hasMore ? group.entries.slice(-GROUP_ENTRY_LIMIT) : group.entries;
+    return { key, label: group.label, entries, totalCount, hasMore };
+  });
 });
 </script>
 
@@ -146,7 +162,7 @@ const streamGroups = computed(() => {
 
       <template v-for="group in streamGroups" :key="group.key">
         <details v-if="historyGrouping !== 'timeline'" class="history-group" :open="group.key === streamGroups[streamGroups.length - 1]?.key">
-          <summary>{{ group.label }} · {{ group.entries.length }} 条记录</summary>
+          <summary>{{ group.label }} · {{ group.totalCount }} 条记录{{ group.hasMore ? `（仅显示最近 ${group.entries.length} 条）` : "" }}</summary>
           <article v-for="entry in group.entries" :key="entry.id" class="entry">
             <p v-if="entry.sceneTitle" class="scene-title">{{ entry.sceneTitle }}</p>
             <p v-if="entry.playerMessage" class="player-message"><strong>你：</strong>{{ entry.playerMessage }}</p>

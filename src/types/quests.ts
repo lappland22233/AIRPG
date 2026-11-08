@@ -66,7 +66,7 @@ export interface QuestState {
 /** 状态机合法迁移表 */
 export const QUEST_TRANSITIONS: Record<QuestStatus, QuestStatus[]> = {
   locked: ["available"],
-  available: ["active", "locked"],
+  available: ["active", "locked", "failed"],
   active: ["completed", "failed", "abandoned"],
   completed: ["active"], // 仅可重复任务重新激活
   failed: [],

@@ -13,7 +13,7 @@ import type { ContextCorrectionIssue } from "./memory";
 import type { QuestState } from "./quests";
 import type { LootDrop } from "./loot";
 import type { CombatState } from "./combat-session";
-import type { ItemDefinition, LocationConnection, LocationDefinition, WorldDefinition } from "./world";
+import type { ItemDefinition, LocationConnection, LocationDefinition, QuestDefinition, WorldDefinition } from "./world";
 
 /**
  * 校验摘要算法标识（阶段一 P1-5）。
@@ -66,6 +66,8 @@ export interface SerializedGameState {
   addedConnections?: LocationConnection[];
   /** 动态新增的物品定义（`ITEM_ADDED` 归约产物；世界文档保持作者原始定义） */
   addedItems?: ItemDefinition[];
+  /** 运行时动态新增的任务定义（`QUEST_ADDED` 归约产物；世界文档保持作者原始定义） */
+  addedQuests?: QuestDefinition[];
   /** 队伍成员（角色 id；缺省 = 空队伍，旧存档兼容） */
   party?: string[];
   /** 未领取战利品随时间线持久化；旧存档缺省为空。 */
@@ -83,6 +85,12 @@ export interface SerializedGameState {
   currentEndingId?: EntityId;
   /** 最近一次刷新周任务的周序号（幂等标记；缺省 = 尚未刷新） */
   weeklyWeekIndex?: number;
+  /** 开局世界基因种子（确定性多周目初态与演化基准） */
+  genesisSeed?: string;
+  /** 开局宏观环境变故标签（干旱、庆典、兽潮等） */
+  environmentConditions?: string[];
+  /** 进行中的阵营战争 */
+  activeWars?: Array<{ factionAId: EntityId; factionBId: EntityId; declaredAt: number }>;
 }
 
 export interface Snapshot {

@@ -56,7 +56,17 @@ export function priceFor(
   // 好感方向：NPC（counterparty）对玩家（actor）的好感
   const mult = rewardMultiplierOf(favorabilityOf(state, counterpartyId, actorId));
   // 买入端玩家得利体现在「少付」：factor = 2 - mult；卖出端直接按 mult 多收
-  const factor = side === "buy" ? 2 - mult : mult;
+  let factor = side === "buy" ? 2 - mult : mult;
+
+  // 地点宏观状态物价倍率（如封城/隔离导致价格上涨）
+  const counterparty = state.characters.get(counterpartyId);
+  if (counterparty?.locationId && (state as any).locationRuntime) {
+    const locRt = (state as any).locationRuntime.get(counterparty.locationId);
+    if (locRt?.priceMultiplier && locRt.priceMultiplier > 0) {
+      factor *= locRt.priceMultiplier;
+    }
+  }
+
   return Math.round(base * quantity * factor);
 }
 

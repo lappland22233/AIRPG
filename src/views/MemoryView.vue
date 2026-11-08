@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import { useRoute } from "vue-router";
 import { Search, Brain, ShieldCheck, Filter, Info, Sparkles, Eye, Tag, Link2, Trash2 } from "@lucide/vue";
 import { memoryService } from "@/modules/memory/memory-service";
@@ -106,6 +106,10 @@ async function runBatchEmbedding(): Promise<void> {
 function cancelBatchEmbedding(): void {
   embeddingAbortController?.abort();
 }
+
+onBeforeUnmount(() => {
+  embeddingAbortController?.abort();
+});
 
 
 function conflictIdOf(report: RequestLog, conflict: NarrativeConflictDiagnostic, index: number): string {

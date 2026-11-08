@@ -18,7 +18,7 @@ const PAGE_SIZE = 50;
 const narrativeLimit = ref(PAGE_SIZE);
 const eventsLimit = ref(PAGE_SIZE);
 
-const displayedEntries = computed(() => game.entries.slice(0, narrativeLimit.value));
+const displayedEntries = computed(() => game.entries.slice().reverse().slice(0, narrativeLimit.value));
 const displayedEvents = computed(() => events.value.slice(0, eventsLimit.value));
 
 async function loadEvents(): Promise<void> {

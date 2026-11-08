@@ -201,6 +201,111 @@ export function narrateLocally(events: GameEvent[], state: GameState): LocalNarr
       case "PROMISE_MADE":
         parts.push(`你做出了一个承诺。`);
         break;
+      case "ITEM_REMOVED": {
+        const owner = event.actorId ? state.characters.get(event.actorId) : undefined;
+        const subject = owner && owner.kind !== "player" ? owner.name : "你";
+        const item = state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId);
+        parts.push(`${subject}失去了${item}。`);
+        break;
+      }
+      case "ITEM_CONSUMED": {
+        const item = state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId);
+        parts.push(`你使用了${item}。`);
+        break;
+      }
+      case "ITEM_EQUIPPED": {
+        const item = state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId);
+        parts.push(`你装备了${item}。`);
+        break;
+      }
+      case "ITEM_UNEQUIPPED": {
+        const item = state.world.items.find((i) => i.id === p.itemId)?.name ?? String(p.itemId);
+        parts.push(`你卸下了${item}。`);
+        break;
+      }
+      case "ITEM_CRAFTED": {
+        const recipe = String(p.recipeName ?? "物品");
+        parts.push(`你成功打造了${recipe}。`);
+        break;
+      }
+      case "ITEM_REPAIRED": {
+        parts.push(`你修缮了装备，恢复了耐久度。`);
+        break;
+      }
+      case "RESOURCE_RESTORED": {
+        const target = state.characters.get(String(p.targetId));
+        const resLabel = p.resource === "mp" ? "法力" : p.resource === "sp" ? "体力" : "精力";
+        parts.push(`${target?.kind === "player" ? "你" : nameOf(state, String(p.targetId))}恢复了${resLabel}。`);
+        break;
+      }
+      case "CHARACTER_REVIVED": {
+        parts.push(`${nameOf(state, String(p.characterId))}复活并重新站了起来。`);
+        break;
+      }
+      case "QUEST_STAGE_CHANGED": {
+        const quest = state.quests.get(String(p.questId));
+        parts.push(`任务「${quest?.title ?? String(p.questId)}」阶段推进。`);
+        break;
+      }
+      case "QUEST_OBJECTIVE_PROGRESS": {
+        const quest = state.quests.get(String(p.questId));
+        parts.push(`任务「${quest?.title ?? String(p.questId)}」目标更新：${Number(p.current)}/${Number(p.required)}。`);
+        break;
+      }
+      case "QUEST_ABANDONED": {
+        parts.push(`你放弃了任务「${state.quests.get(String(p.questId))?.title ?? String(p.questId)}」。`);
+        break;
+      }
+      case "PROMISE_FULFILLED": {
+        parts.push(`你兑现了承诺。`);
+        break;
+      }
+      case "PROMISE_BROKEN": {
+        parts.push(`承诺已违背。`);
+        break;
+      }
+      case "POI_INTERACTED": {
+        parts.push(`你调查了此处的特殊痕迹（${String(p.result ?? "交互完成")}）。`);
+        break;
+      }
+      case "TRAVEL_ENCOUNTER_TRIGGERED": {
+        parts.push(`在行进途中遭遇了突发状况！`);
+        break;
+      }
+      case "SERVICE_FEE_PAID": {
+        parts.push(`你支付了费用并享受了相关服务。`);
+        break;
+      }
+      case "TALENT_ALLOCATED": {
+        parts.push(`你分配了天赋点数，强化了自身能力。`);
+        break;
+      }
+      case "COMPANION_RECRUITED": {
+        parts.push(`${nameOf(state, String(p.characterId ?? p.newNpcId))}加入了队伍。`);
+        break;
+      }
+      case "COMPANION_DISMISSED": {
+        parts.push(`${nameOf(state, String(p.characterId))}离开了队伍。`);
+        break;
+      }
+      case "COMBAT_STARTED": {
+        parts.push(`战斗打响！`);
+        break;
+      }
+      case "COMBAT_ENDED": {
+        parts.push(`战斗结束。`);
+        break;
+      }
+      case "LOOT_CLAIMED": {
+        parts.push(`你收纳了战利品。`);
+        break;
+      }
+      case "FACTION_REPUTATION_CHANGED": {
+        const faction = state.world.factions.find((f) => f.id === p.factionId)?.name ?? String(p.factionId);
+        const rising = Number(p.delta) >= 0;
+        parts.push(`你在势力「${faction}」中的声望有所${rising ? "提升" : "下降"}。`);
+        break;
+      }
       default:
         if (event.type.startsWith("PLUGIN:")) {
           parts.push(`（${event.type.replace(/^PLUGIN:/, "")}）`);

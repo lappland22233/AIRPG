@@ -225,7 +225,8 @@ export class AiService {
       let dialogueErrorType: string | undefined;
       let dialogueRejected: GenerateResult["dialogueRejected"] = [];
       const firstArrival = action.type === "move" && (current.locationRuntime.get(findPlayer(current)?.locationId ?? "")?.visitedCount ?? 0) <= 1;
-      const needsPlanning = request.allowProposals !== false && (firstArrival || action.type === "talk" || typeof action.parameters.intent === "string" || typeof action.parameters.message === "string" || !NO_PLANNING_ACTION_TYPES.has(action.type));
+      const hasTravelEncounter = (request.events ?? []).some((e) => e.type === "TRAVEL_ENCOUNTER_TRIGGERED");
+      const needsPlanning = request.allowProposals !== false && (firstArrival || hasTravelEncounter || action.type === "talk" || typeof action.parameters.intent === "string" || typeof action.parameters.message === "string" || !NO_PLANNING_ACTION_TYPES.has(action.type));
       const present = [...current.characters.values()].filter(c => c.kind === "npc" && c.alive && c.locationId === findPlayer(current)?.locationId);
       if (present.length) {
         try {
@@ -345,7 +346,7 @@ export class AiService {
         const parsed = parseNarrationResponse(raw);
         // A narrator cannot smuggle changes into the settlement plan.
         if (parsed.proposedEvents.length) throw new AiServiceError("schema_violation", "旁白不允许提出事件，请把 proposedEvents 设为空数组");
-        parsed.narration = cleanNarration(parsed.narration);
+        // 先对原始文本复核自主权等违规项，再执行套话清洗，避免套话清洗切断句式破坏违规特征
         narrationIssues = verifyNarration({
           narration: parsed.narration,
           dialogueCount: dialogue.length,
@@ -353,6 +354,7 @@ export class AiService {
           targetLength: target,
           history: history.map(h => h.narration),
         }).issues;
+        parsed.narration = cleanNarration(parsed.narration);
         repetition = detectRepetition({
           turnId: action.turnId,
           narration: parsed.narration,
@@ -380,6 +382,17 @@ export class AiService {
           dialogueLineCount: dialogue.length,
           configuredDialogueRatio: current.world.narrativeConfig.dialogueRatio,
         });
+        for (const d of dialogue) {
+          const line = d.text?.trim() ?? "";
+          if (line.length >= 6 && parsed.narration.includes(line)) {
+            narrationIssues.push({
+              code: "quoted_speech",
+              detail: `旁白复述了 NPC 台词：「${line.slice(0, 12)}…」`,
+              severity: "soft",
+            });
+            break;
+          }
+        }
         const feedback = buildNarrationFeedback({ repetition, quality, issues: narrationIssues });
         if (qualityRetries === 0 && request.retryPolicy?.maxRetries !== 0 && feedback.trim() &&
           (narrationIssues.some(i => i.severity === "hard") || repetition.needsRetry || (request.retryPolicy?.acceptThreshold !== undefined && quality.overall < request.retryPolicy.acceptThreshold))) {
@@ -414,7 +427,15 @@ export class AiService {
       if (needsValidation) {
         const check = await validateCurrentTurnWithAgent({ state: current, action, response, config, signal: request.signal, budget, proposalOrigins });
         findings.push(...check.findings); worldValidationError = check.error;
-        if (check.error) throw new AiServiceError("schema_violation", "必要的世界事实校验未完成，未提交草稿");
+        if (check.error) {
+          if (request.signal?.aborted) {
+            throw new AiServiceError("aborted", "世界事实校验被取消");
+          }
+          if (budget && budget.remainingTokens() <= 0) {
+            throw new AiServiceError("agent_budget", "预算耗尽，世界事实校验未完成");
+          }
+          console.warn("世界事实校验降级放行：", check.error);
+        }
         const hard = check.findings.filter(f => f.severity === "hard");
         if (hard.length) {
           // Repairs to prose must never silently change the already prepared event batch.

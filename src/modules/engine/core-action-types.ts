@@ -66,6 +66,14 @@ function connectionExists(state: GameState, fromId: string, toId: string): boole
   );
 }
 
+function hashSeed(id: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < id.length; i++) {
+    h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0;
+  }
+  return h;
+}
+
 /**
  * 行动类型工厂：execute 只读 ctx.gameState（runtime 注入），
  * 随机源与判定记录每次调用从管道上下文获取（避免跨 runtime 实例的状态泄漏）。
@@ -100,6 +108,98 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
       parameterSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
       execute(input, baseCtx): ProposedEvent[] {
         return buildInitialSkillLearningEvents(stateOf(baseCtx), input.actorId);
+      },
+    },
+    {
+      type: "allocate_attribute_points",
+      label: "分配属性点",
+      description: "分配升级获得的自由属性点，提升角色基础属性",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          allocations: { type: "object", additionalProperties: true },
+        },
+        required: ["allocations"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const state = stateOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+
+        const allocations = (input.parameters.allocations ?? {}) as Record<string, number>;
+        let total = 0;
+        const validAttrs = new Set(state.world.attributeDefinitions.map((d) => d.id));
+
+        for (const [attr, points] of Object.entries(allocations)) {
+          const p = Number(points);
+          if (!Number.isInteger(p) || p < 1) throw new Error(`属性点分配数量必须为正整数：${attr}`);
+          if (!validAttrs.has(attr)) throw new Error(`未知属性类型：${attr}`);
+          total += p;
+        }
+
+        const available = actor.unspentAttributePoints ?? 0;
+        if (total > available) {
+          throw new Error(`可用属性点不足：需要 ${total} 点，剩余可用 ${available} 点`);
+        }
+        if (total === 0) {
+          throw new Error("请至少分配 1 点属性点");
+        }
+
+        return [
+          {
+            type: "ATTRIBUTE_POINTS_ALLOCATED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: {
+              characterId: actor.id,
+              allocations,
+              unspentRemaining: available - total,
+            },
+            reason: `分配 ${total} 点自由属性点`,
+            importance: "A",
+          },
+        ];
+      },
+    },
+    {
+      type: "allocate_talent",
+      label: "分配专精天赋",
+      description: "消耗升级获得的专精天赋点，解锁天赋专精特性",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          talentId: { type: "string", minLength: 1 },
+        },
+        required: ["talentId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const state = stateOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const talentId = requireParam(input.parameters, "talentId");
+        const unspent = actor.unspentTalentPoints ?? 0;
+        if (unspent < 1) {
+          throw new Error(`可用专精天赋点不足（当前 ${unspent}，需要 1）`);
+        }
+        if (actor.talents?.includes(talentId)) {
+          throw new Error(`已掌握该专精天赋：${talentId}`);
+        }
+        return [
+          {
+            type: "TALENT_ALLOCATED",
+            actorId: input.actorId,
+            targetIds: [input.actorId],
+            payload: {
+              characterId: input.actorId,
+              talentId,
+              unspentRemaining: unspent - 1,
+            },
+            reason: `解锁专精天赋「${talentId}」`,
+            importance: "A",
+          },
+        ];
       },
     },
     {
@@ -158,8 +258,35 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
           payload: { characterId: npc!.id, fromLocationId: actor.locationId, toLocationId: to, reason: "一同返回" },
           reason: "一同返回", importance: "B",
         }));
+        const encounterEvents: ProposedEvent[] = [];
+        if (actor.kind === "player" && (destination?.dangerLevel ?? 0) > 0) {
+          const danger = destination!.dangerLevel;
+          const threshold = Math.min(0.8, Math.max(0.05, 0.1 + danger * 0.08));
+          const encounterRandom = new SeedableRandom(hashSeed(`${state.timelineId}_${state.lastEventSeq}_${to}`));
+          const roll = encounterRandom.next();
+          if (roll < threshold) {
+            const types = ["ambush", "trader", "obstacle", "distressed"] as const;
+            const chosen = types[Math.floor(encounterRandom.next() * types.length)];
+            encounterEvents.push({
+              type: "TRAVEL_ENCOUNTER_TRIGGERED",
+              actorId: input.actorId,
+              targetIds: [],
+              payload: {
+                fromLocationId: actor.locationId,
+                toLocationId: to,
+                encounterType: chosen,
+                dangerLevel: danger,
+                roll: Math.round(roll * 100) / 100,
+                threshold: Math.round(threshold * 100) / 100,
+              },
+              reason: `路途遭遇（危险度 ${danger}）：触发 ${chosen}`,
+              importance: "B",
+            });
+          }
+        }
         return [
           ...invitedMoves,
+          ...encounterEvents,
           {
             type: "PLAYER_MOVED",
             actorId: input.actorId,
@@ -169,6 +296,139 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
           },
           ...buildTimeAdvanceEvents(state, minutes, `移动到 ${to}`),
         ];
+      },
+    },
+    {
+      type: "interact_poi",
+      label: "探索场景交互",
+      description: "与当前地点的兴趣点（宝箱/神殿/机关/采集等）交互并执行技能检定",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          poiId: { type: "string", minLength: 1 },
+          actionId: { type: "string", minLength: 1 },
+        },
+        required: ["poiId", "actionId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state, random } = ctxOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const poiId = requireParam(input.parameters, "poiId");
+        const actionId = requireParam(input.parameters, "actionId");
+
+        const currentLocation = state.world.locations.find((l) => l.id === actor.locationId);
+        if (!currentLocation) throw new Error(`当前地点不存在：${actor.locationId}`);
+        const poi = currentLocation.pointsOfInterest?.find((p) => p.id === poiId);
+        if (!poi) throw new Error(`当前地点未找到兴趣点：${poiId}`);
+        if (poi.isDepleted) throw new Error(`该兴趣点已被耗尽或已开启：${poi.name}`);
+
+        const actionDef = poi.actions.find((a) => a.actionId === actionId);
+        if (!actionDef) throw new Error(`未找到针对 ${poi.name} 的交互动作：${actionId}`);
+
+        const events: ProposedEvent[] = [];
+        if (actionDef.consumeItemId) {
+          const count = countInInventory(actor, actionDef.consumeItemId);
+          if (count < 1) throw new Error(`缺少必需物品：${actionDef.consumeItemId}`);
+          events.push({
+            type: "ITEM_REMOVED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: { itemId: actionDef.consumeItemId, quantity: 1, reason: `交互 ${poi.name} 消耗` },
+            reason: `交互 ${poi.name} 消耗物品`,
+            importance: "B",
+          });
+        }
+
+        let isSuccess = true;
+        let rollVal = 20;
+        const dc = actionDef.dc ?? 10;
+        if (actionDef.dc !== undefined && actionDef.dc > 0) {
+          const d20 = Math.floor(random.next() * 20) + 1;
+          const attrVal = actionDef.requiredAttribute ? (actor.finalAttributes[actionDef.requiredAttribute] ?? 0) : 0;
+          rollVal = d20 + attrVal;
+          isSuccess = rollVal >= dc;
+        }
+
+        if (isSuccess) {
+          const rewards = actionDef.rewards;
+          if (rewards?.gold && rewards.gold > 0) {
+            const currencyId = state.world.currencies?.[0]?.id ?? "gold";
+            const before = actor.currencies[currencyId] ?? 0;
+            events.push({
+              type: "GOLD_CHANGED",
+              actorId: actor.id,
+              targetIds: [actor.id],
+              payload: { currencyId, delta: rewards.gold, balanceAfter: before + rewards.gold, reason: `探索 ${poi.name} 获得金币` },
+              reason: `探索 ${poi.name} 获得金币`,
+              importance: "B",
+            });
+          }
+          if (rewards?.items && rewards.items.length > 0) {
+            for (const item of rewards.items) {
+              events.push({
+                type: "ITEM_ACQUIRED",
+                actorId: actor.id,
+                targetIds: [actor.id],
+                payload: { itemId: item.itemId, quantity: item.count, source: `poi:${poi.id}` },
+                reason: `探索 ${poi.name} 获得物品`,
+                importance: "B",
+              });
+            }
+          }
+          if (rewards?.experience && rewards.experience > 0) {
+            events.push({
+              type: "EXPERIENCE_GAINED",
+              actorId: actor.id,
+              targetIds: [actor.id],
+              payload: { characterId: actor.id, amount: rewards.experience, totalAfter: actor.experience + rewards.experience },
+              reason: `探索 ${poi.name} 获得经验`,
+              importance: "B",
+            });
+          }
+          events.push({
+            type: "POI_INTERACTED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: {
+              locationId: currentLocation.id,
+              poiId: poi.id,
+              actionId,
+              result: "success",
+              roll: rollVal,
+              dc,
+              rewards: rewards ? {
+                gold: rewards.gold,
+                items: rewards.items,
+                experience: rewards.experience,
+                buffEffectId: rewards.buffEffectId,
+                knowledgeFactId: rewards.knowledgeFactId,
+              } : undefined,
+            },
+            reason: `成功与 ${poi.name} 交互`,
+            importance: "B",
+          });
+        } else {
+          events.push({
+            type: "POI_INTERACTED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: {
+              locationId: currentLocation.id,
+              poiId: poi.id,
+              actionId,
+              result: "failure",
+              roll: rollVal,
+              dc,
+            },
+            reason: `与 ${poi.name} 交互检定未通过（掷骰 ${rollVal} < DC ${dc}）`,
+            importance: "B",
+          });
+        }
+
+        events.push(...buildTimeAdvanceEvents(state, 5, `探索交互 ${poi.name}`));
+        return events;
       },
     },
     {
@@ -224,12 +484,104 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
       },
     },
     {
-      type: "rest",
-      label: "休息",
-      description: "休息一段时间，恢复生命/魔力/体力",
+      type: "craft_item",
+      label: "配方打造与合成",
+      description: "依据已掌握或工坊提供的配方消耗原料与金币进行制造",
       parameterSchema: {
         type: "object",
-        properties: { hours: { type: "number", minimum: 1, maximum: 24 } },
+        properties: {
+          recipeId: { type: "string", minLength: 1 },
+        },
+        required: ["recipeId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const { state } = ctxOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const recipeId = requireParam(input.parameters, "recipeId");
+        const recipe = (state.world.recipes ?? []).find((r) => r.id === recipeId);
+        if (!recipe) throw new Error(`未找到配方：${recipeId}`);
+
+        for (const mat of recipe.inputMaterials) {
+          const count = countInInventory(actor, mat.itemId);
+          if (count < mat.count) {
+            const itemDef = state.world.items.find((i) => i.id === mat.itemId);
+            throw new Error(`原料不足：${itemDef?.name ?? mat.itemId} 需要 ${mat.count}，拥有 ${count}`);
+          }
+        }
+
+        const costGold = recipe.costGold ?? 0;
+        const currencyId = state.world.currencies?.[0]?.id ?? "gold";
+        const currentGold = actor.currencies[currencyId] ?? 0;
+        if (costGold > 0 && currentGold < costGold) {
+          throw new Error(`金币不足以支付打造费用：需要 ${costGold}，拥有 ${currentGold}`);
+        }
+
+        const events: ProposedEvent[] = [];
+        for (const mat of recipe.inputMaterials) {
+          events.push({
+            type: "ITEM_REMOVED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: { itemId: mat.itemId, quantity: mat.count, reason: `制造 ${recipe.name} 消耗` },
+            reason: `制造 ${recipe.name} 消耗原料`,
+            importance: "B",
+          });
+        }
+
+        if (costGold > 0) {
+          events.push({
+            type: "GOLD_CHANGED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: { currencyId, delta: -costGold, balanceAfter: currentGold - costGold, reason: `制造 ${recipe.name} 费用` },
+            reason: `制造 ${recipe.name} 支付打造费`,
+            importance: "B",
+          });
+        }
+
+        for (const out of recipe.outputItems) {
+          events.push({
+            type: "ITEM_ACQUIRED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: { itemId: out.itemId, quantity: out.count, source: `recipe:${recipe.id}` },
+            reason: `制造 ${recipe.name} 获得成品`,
+            importance: "A",
+          });
+        }
+
+        events.push({
+          type: "ITEM_CRAFTED",
+          actorId: actor.id,
+          targetIds: [actor.id],
+          payload: {
+            recipeId: recipe.id,
+            recipeName: recipe.name,
+            actorId: actor.id,
+            costGold,
+            inputMaterials: recipe.inputMaterials,
+            outputItems: recipe.outputItems,
+          },
+          reason: `成功制造 ${recipe.name}`,
+          importance: "A",
+        });
+
+        events.push(...buildTimeAdvanceEvents(state, 15, `制造 ${recipe.name}`));
+        return events;
+      },
+    },
+    {
+      type: "rest",
+      label: "休息",
+      description: "休息一段时间，恢复生命/魔力/体力（若在客栈住宿需支付服务金币并获得完全恢复）",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          hours: { type: "number", minimum: 1, maximum: 24 },
+          stayAtInn: { type: "boolean" },
+        },
         required: ["hours"],
         additionalProperties: false,
       },
@@ -239,30 +591,72 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         if (!actor) throw new Error(`角色不存在：${input.actorId}`);
         const hours = Number(input.parameters.hours ?? 1);
         const minutes = Math.floor(hours * 60);
-        return [
-          ...buildTimeAdvanceEvents(state, minutes, "休息"),
+        const stayAtInn = Boolean(input.parameters.stayAtInn);
+
+        const events: ProposedEvent[] = [];
+        let healMultiplier = 0.3 * hours;
+
+        if (stayAtInn) {
+          const innCost = Math.max(5, hours * 5);
+          const currencyId = state.world.currencies?.[0]?.id ?? "gold";
+          const currentGold = actor.currencies[currencyId] ?? 0;
+          if (currentGold < innCost) {
+            throw new Error(`金币不足，无法支付客栈住宿费用：需要 ${innCost}，拥有 ${currentGold}`);
+          }
+          events.push({
+            type: "SERVICE_FEE_PAID",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: {
+              serviceType: "inn_stay",
+              actorId: actor.id,
+              costGold: innCost,
+              reason: `客栈住宿 ${hours} 小时`,
+            },
+            reason: `支付客栈住宿费 ${innCost} 金币`,
+            importance: "B",
+          });
+          events.push({
+            type: "GOLD_CHANGED",
+            actorId: actor.id,
+            targetIds: [actor.id],
+            payload: {
+              currencyId,
+              delta: -innCost,
+              balanceAfter: currentGold - innCost,
+              reason: `客栈住宿 ${hours} 小时`,
+            },
+            reason: `支付客栈住宿费`,
+            importance: "B",
+          });
+          healMultiplier = 1.0;
+        }
+
+        events.push(...buildTimeAdvanceEvents(state, minutes, stayAtInn ? "客栈住宿" : "休息"));
+        events.push(
           {
             type: "CHARACTER_HEALED",
             actorId: input.actorId,
-            payload: { targetId: input.actorId, amount: Math.floor(actor.maxHp * 0.3 * hours), hpAfter: actor.maxHp },
-            reason: "休息恢复",
+            payload: { targetId: input.actorId, amount: Math.min(actor.maxHp, Math.floor(actor.maxHp * healMultiplier)), hpAfter: actor.maxHp },
+            reason: stayAtInn ? "客栈安眠完全恢复" : "休息恢复",
             importance: "B",
           },
           {
             type: "RESOURCE_RESTORED",
             actorId: input.actorId,
-            payload: { targetId: input.actorId, resource: "mp", amount: Math.floor(actor.maxMp * 0.3 * hours) },
-            reason: "休息恢复",
+            payload: { targetId: input.actorId, resource: "mp", amount: Math.min(actor.maxMp, Math.floor(actor.maxMp * healMultiplier)) },
+            reason: stayAtInn ? "客栈安眠完全恢复" : "休息恢复",
             importance: "B",
           },
           {
             type: "RESOURCE_RESTORED",
             actorId: input.actorId,
-            payload: { targetId: input.actorId, resource: "stamina", amount: Math.floor(actor.maxStamina * 0.3 * hours) },
-            reason: "休息恢复",
+            payload: { targetId: input.actorId, resource: "stamina", amount: Math.min(actor.maxStamina, Math.floor(actor.maxStamina * healMultiplier)) },
+            reason: stayAtInn ? "客栈安眠完全恢复" : "休息恢复",
             importance: "B",
           },
-        ];
+        );
+        return events;
       },
     },
     {
@@ -308,6 +702,67 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
       execute(input, baseCtx): ProposedEvent[] {
         const { state } = ctxOf(baseCtx);
         return buildUnequipEvents(state, input.actorId, requireParam(input.parameters, "slot"));
+      },
+    },
+    {
+      type: "repair_equipment",
+      label: "修理装备",
+      description: "在铁匠铺支付金币修理磨损的装备，恢复其耐久度",
+      parameterSchema: {
+        type: "object",
+        properties: {
+          itemInstanceId: { type: "string", minLength: 1 },
+        },
+        required: ["itemInstanceId"],
+        additionalProperties: false,
+      },
+      execute(input, baseCtx): ProposedEvent[] {
+        const state = stateOf(baseCtx);
+        const actor = state.characters.get(input.actorId);
+        if (!actor) throw new Error(`角色不存在：${input.actorId}`);
+        const instanceId = requireParam(input.parameters, "itemInstanceId");
+        const instance = state.itemInstances.get(instanceId);
+        if (!instance) throw new Error(`物品实例不存在：${instanceId}`);
+        if (instance.ownerId !== input.actorId) {
+          throw new Error("无法修理非自身持有的装备");
+        }
+        const maxDurability = instance.maxDurability ?? 100;
+        const currentDurability = instance.durability ?? maxDurability;
+        const missing = maxDurability - currentDurability;
+        if (missing <= 0) {
+          throw new Error("装备完好无损，无需修理");
+        }
+        // 修理费用：每点耐久 1 金币，最低 5 金币
+        const repairCost = Math.max(5, missing);
+        const currencyId = state.world.currencies[0]?.id ?? "gold";
+        const playerGold = actor.currencies[currencyId] ?? 0;
+        if (playerGold < repairCost) {
+          throw new Error(`修理金币不足（需要 ${repairCost}，当前 ${playerGold}）`);
+        }
+
+        return [
+          {
+            type: "GOLD_CHANGED",
+            actorId: input.actorId,
+            targetIds: [input.actorId],
+            payload: { currencyId, delta: -repairCost },
+            reason: `支付铁匠铺装备修理费 ${repairCost} G`,
+            importance: "C",
+          },
+          {
+            type: "ITEM_REPAIRED",
+            actorId: input.actorId,
+            targetIds: [input.actorId],
+            payload: {
+              characterId: input.actorId,
+              itemInstanceId: instanceId,
+              goldPaid: repairCost,
+              durabilityRestored: missing,
+            },
+            reason: "铁匠铺修缮装备，耐久度完全恢复",
+            importance: "B",
+          },
+        ];
       },
     },
     {

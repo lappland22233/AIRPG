@@ -190,7 +190,7 @@ export const useGameStore = defineStore("game", () => {
     locations.value = [...state.locationRuntime.values()].map((l) => deepClone(l));
     // 世界定义以运行时状态为准：AI 新增的地点（LOCATION_ADDED）会并入 state.world，
     // 地图/可达地点/目标指引都读 world，故每次提交后同步一次（世界文档本身保持作者原文）
-    world.value = state.world;
+    world.value = deepClone(state.world);
     dynamicLocationIds.value = state.dynamicLocations.map((l) => l.id);
     partyIds.value = [...state.party];
     combat.value = runtime.getCombat() ? deepClone(runtime.getCombat()!) : null;

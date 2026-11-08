@@ -59,6 +59,47 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "auto",
   },
   {
+    type: "POI_INTERACTED",
+    description: "与地点内的兴趣点（POI）交互检定与结算",
+    payloadSchema: object(
+      {
+        locationId: idStr,
+        poiId: idStr,
+        actionId: idStr,
+        result: str,
+        roll: num,
+        dc: num,
+        rewards: object({
+          gold: num,
+          items: { type: "array", items: object({ itemId: idStr, count: num }, ["itemId", "count"]) },
+          experience: num,
+          buffEffectId: str,
+          knowledgeFactId: str,
+        }),
+      },
+      ["locationId", "poiId", "actionId", "result"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
+    type: "TRAVEL_ENCOUNTER_TRIGGERED",
+    description: "路途行进中触发动态随机遭遇",
+    payloadSchema: object(
+      {
+        fromLocationId: idStr,
+        toLocationId: idStr,
+        encounterType: str,
+        dangerLevel: num,
+        roll: num,
+        threshold: num,
+      },
+      ["fromLocationId", "toLocationId", "encounterType"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
     type: "ITEM_ACQUIRED",
     description: "获得物品",
     payloadSchema: object({ itemId: idStr, quantity: num, instanceId: idStr, source: str, transferFrom: idStr }, ["itemId", "quantity"]),
@@ -78,6 +119,38 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     payloadSchema: object({ itemId: idStr, instanceId: idStr, quantity: num, effect: str }, ["itemId"]),
     importance: "B",
     defaultTier: "auto",
+  },
+  {
+    type: "ITEM_CRAFTED",
+    description: "通过配方消耗原材料与金币打造/合成新物品",
+    payloadSchema: object(
+      {
+        recipeId: idStr,
+        recipeName: str,
+        actorId: idStr,
+        costGold: num,
+        inputMaterials: { type: "array", items: object({ itemId: idStr, count: num }, ["itemId", "count"]) },
+        outputItems: { type: "array", items: object({ itemId: idStr, count: num }, ["itemId", "count"]) },
+      },
+      ["recipeId", "actorId"],
+    ),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "SERVICE_FEE_PAID",
+    description: "支付城镇设施或服务费用（如客栈住宿、向导师学习等）",
+    payloadSchema: object(
+      {
+        serviceType: str,
+        actorId: idStr,
+        costGold: num,
+        reason: str,
+      },
+      ["serviceType", "actorId", "costGold"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
   },
   {
     type: "ITEM_EQUIPPED",
@@ -185,6 +258,108 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "conditional",
   },
   {
+    type: "QUEST_ADDED",
+    description:
+      "随剧情或突发事件动态新增一个支线任务/突发委托/悬赏令。" +
+      "必须给出唯一 questId、标题 title（≤30 字）、描述 description（≤400 字）；" +
+      "可选 category（side/emergent/bounty）、issuerNpcId、targetLocationId、rewards 与 stages/objectives。" +
+      "新增后默认为 confirm 待确认权限，经玩家确认后激活并进入任务追踪。",
+    payloadSchema: object(
+      {
+        questId: idStr,
+        title: str,
+        description: str,
+        category: str,
+        issuerNpcId: idStr,
+        targetLocationId: idStr,
+        rewards: { type: "object", additionalProperties: true },
+        stages: { type: "array" },
+        objectives: { type: "array" },
+        definition: { type: "object", additionalProperties: true },
+      },
+      ["questId", "title", "description"],
+    ),
+    importance: "A",
+    defaultTier: "confirm",
+  },
+  {
+    type: "ITEM_DURABILITY_CHANGED",
+    description: "物品耐久变动（战斗使用、受击磨损或日常消耗）",
+    payloadSchema: object(
+      {
+        itemInstanceId: str,
+        durabilityBefore: num,
+        durabilityAfter: num,
+        reason: str,
+      },
+      ["itemInstanceId", "durabilityBefore", "durabilityAfter"],
+    ),
+    importance: "C",
+    defaultTier: "auto",
+  },
+  {
+    type: "ITEM_REPAIRED",
+    description: "在铁匠铺修缮装备，恢复耐久度并支付修理费用",
+    payloadSchema: object(
+      {
+        characterId: idStr,
+        itemInstanceId: str,
+        goldPaid: num,
+        durabilityRestored: num,
+      },
+      ["characterId", "itemInstanceId", "goldPaid", "durabilityRestored"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
+    type: "TALENT_ALLOCATED",
+    description: "角色分配进阶天赋点，解锁天赋专精特性",
+    payloadSchema: object(
+      {
+        characterId: idStr,
+        talentId: str,
+        unspentRemaining: num,
+      },
+      ["characterId", "talentId"],
+    ),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "ELEMENTAL_REACTION_OCCURRED",
+    description: "战斗中异种元素碰撞触发连锁反应（爆燃、感电、碎裂、深度冻结）",
+    payloadSchema: object(
+      {
+        combatId: idStr,
+        targetId: idStr,
+        reactionType: str,
+        sourceElements: { type: "array", items: { type: "string" } },
+        bonusDamage: num,
+        appliedStatus: str,
+      },
+      ["combatId", "targetId", "reactionType"],
+    ),
+    importance: "A",
+    defaultTier: "auto",
+  },
+  {
+    type: "REACTIVE_PASSIVE_TRIGGERED",
+    description: "受击、闪避、濒死或暴击时触发反应式被动技能特技",
+    payloadSchema: object(
+      {
+        combatId: idStr,
+        characterId: idStr,
+        triggerHook: str,
+        passiveSkillId: str,
+        effectDetail: str,
+      },
+      ["combatId", "characterId", "triggerHook", "passiveSkillId"],
+    ),
+    importance: "B",
+    defaultTier: "auto",
+  },
+  {
     type: "NPC_ADDED",
     description:
       "随剧情新增一名 NPC（路边商贩、临时同伴、传闻中的人物、刚遇见的幸存者等）。" +
@@ -259,6 +434,22 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
       ["round", "actorId", "action"],
     ),
     importance: "C",
+    defaultTier: "restricted",
+  },
+  {
+    type: "COMBAT_POSTURE_CHANGED",
+    description: "战斗实体架势值变化与失衡状态判定",
+    payloadSchema: object(
+      {
+        combatId: idStr,
+        targetId: idStr,
+        postureBefore: num,
+        postureAfter: num,
+        isStaggered: bool,
+      },
+      ["combatId", "targetId", "postureAfter", "isStaggered"],
+    ),
+    importance: "B",
     defaultTier: "restricted",
   },
   {
@@ -405,6 +596,36 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     defaultTier: "auto",
   },
   {
+    type: "ATTRIBUTE_POINTS_ALLOCATED",
+    description: "分配升级获得的自由属性点，提升基础属性",
+    payloadSchema: object(
+      {
+        characterId: idStr,
+        allocations: { type: "object", additionalProperties: true },
+        unspentRemaining: num,
+      },
+      ["characterId", "allocations"],
+    ),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "NPC_OPINION_SHIFTED",
+    description: "NPC 之间或 NPC 对角色的评价与好感关系演化",
+    payloadSchema: object(
+      {
+        fromNpcId: idStr,
+        toTargetId: idStr,
+        delta: num,
+        currentTrust: num,
+        reason: str,
+      },
+      ["fromNpcId", "toTargetId", "delta"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
     type: "NPC_LEARNED_FACT",
     description: "NPC 获知事实（知识来源可追溯）",
     payloadSchema: object({ npcId: idStr, factId: str, sourceEventId: idStr, knowledgeKind: str }, ["npcId", "factId", "sourceEventId"]),
@@ -480,7 +701,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     type: "PROMISE_FULFILLED",
     systemOnly: true,
     description: "兑现承诺",
-    payloadSchema: object({ promiseId: idStr, rewardGranted: bool }, ["promiseId"]),
+    payloadSchema: object({ promiseId: idStr, npcId: idStr, rewardGranted: bool }, ["promiseId"]),
     importance: "S",
     defaultTier: "restricted",
   },
@@ -488,7 +709,7 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     type: "PROMISE_BROKEN",
     systemOnly: true,
     description: "违背承诺",
-    payloadSchema: object({ promiseId: idStr }, ["promiseId"]),
+    payloadSchema: object({ promiseId: idStr, npcId: idStr }, ["promiseId"]),
     importance: "S",
     defaultTier: "restricted",
   },
@@ -507,6 +728,53 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
     importance: "S",
     defaultTier: "restricted",
     irreversible: true,
+  },
+  {
+    type: "FACTION_WAR_DECLARED",
+    description: "势力敌意破裂，爆发阵营战争",
+    payloadSchema: object(
+      { factionAId: idStr, factionBId: idStr, reason: str, battlegroundLocationId: idStr },
+      ["factionAId", "factionBId", "reason"],
+    ),
+    importance: "S",
+    defaultTier: "confirm",
+  },
+  {
+    type: "LOCATION_STATE_CHANGED",
+    description: "城镇与据点宏观状态剧变（封锁/被围/废墟/繁荣）",
+    payloadSchema: object(
+      { locationId: idStr, previousState: str, newState: str, reason: str, priceMultiplier: num, travelTimeMultiplier: num },
+      ["locationId", "newState"],
+    ),
+    importance: "A",
+    defaultTier: "conditional",
+  },
+  {
+    type: "NPC_RELOCATED",
+    description: "NPC 因战乱灾荒逃难迁徙或任务调动",
+    payloadSchema: object(
+      { characterId: idStr, fromLocationId: idStr, toLocationId: idStr, reason: str },
+      ["characterId", "toLocationId"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
+  },
+  {
+    type: "RUMOR_SPREAD",
+    description: "流言沿商路网络向相邻地点涟漪扩散传播",
+    payloadSchema: object(
+      {
+        factId: str,
+        fromLocationId: idStr,
+        toLocationId: idStr,
+        sourceEventId: idStr,
+        topic: str,
+        claim: str,
+      },
+      ["factId", "fromLocationId", "toLocationId"],
+    ),
+    importance: "B",
+    defaultTier: "conditional",
   },
 ];
 

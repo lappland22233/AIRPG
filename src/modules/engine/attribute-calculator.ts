@@ -45,11 +45,24 @@ export function computeEquipmentBonuses(
     if (!instanceId) continue;
     const item = itemInstances.get(instanceId);
     if (!item) continue;
+    const isBroken = item.durability !== undefined && item.durability <= 0;
+    const mult = isBroken ? 0.2 : 1.0;
     const def = itemDefs.get(item.itemId);
-    if (!def?.useEffects) continue;
-    for (const effect of def.useEffects) {
-      if (effect.kind === "attributeBonus") {
-        bonuses[effect.attribute] = (bonuses[effect.attribute] ?? 0) + effect.amount;
+    if (def?.useEffects) {
+      for (const effect of def.useEffects) {
+        if (effect.kind === "attributeBonus") {
+          const val = Math.floor(effect.amount * mult);
+          bonuses[effect.attribute] = (bonuses[effect.attribute] ?? 0) + val;
+        }
+      }
+    }
+    // 词缀额外属性加成
+    if (item.affixes) {
+      for (const affix of item.affixes) {
+        if (bonuses[affix.stat] !== undefined) {
+          const val = Math.floor(affix.value * mult);
+          bonuses[affix.stat] = (bonuses[affix.stat] ?? 0) + val;
+        }
       }
     }
   }
@@ -160,12 +173,22 @@ function sumEffect(
     if (!instanceId) continue;
     const item = itemInstances.get(instanceId);
     if (!item) continue;
+    const isBroken = item.durability !== undefined && item.durability <= 0;
+    const mult = isBroken ? 0.2 : 1.0;
     const def = itemDefs.get(item.itemId);
-    if (!def?.useEffects) continue;
-    for (const effect of def.useEffects) {
-      if (effect.kind === "custom" && effect.effectId === `equipment_${kind}`) {
-        const amount = Number(effect.params?.amount ?? 0);
-        total += Number.isFinite(amount) ? amount : 0;
+    if (def?.useEffects) {
+      for (const effect of def.useEffects) {
+        if (effect.kind === "custom" && effect.effectId === `equipment_${kind}`) {
+          const amount = Number(effect.params?.amount ?? 0);
+          total += Number.isFinite(amount) ? Math.floor(amount * mult) : 0;
+        }
+      }
+    }
+    if (item.affixes) {
+      for (const affix of item.affixes) {
+        if (affix.stat === kind) {
+          total += Math.floor(affix.value * mult);
+        }
       }
     }
   }

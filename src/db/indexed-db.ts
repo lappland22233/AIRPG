@@ -48,6 +48,10 @@ function classifyError(error: unknown): DbError {
         return new DbError("transaction", "数据库事务已关闭，操作未生效。", error);
       case "AbortError":
         return new DbError("transaction", "数据库事务被中止，操作未生效。", error);
+      case "ConstraintError":
+        return new DbError("transaction", "数据唯一性冲突（其他标签页可能已提交新回合），请刷新后重试。", error);
+      case "InvalidStateError":
+        return new DbError("blocked", "数据库连接已失效或被其他标签页打断，请刷新重试。", error);
       default:
         return new DbError("unknown", `数据库错误：${error.name}`, error);
     }
@@ -201,12 +205,20 @@ export async function runInTransaction<T>(
       "[worldloom] 事务在回调返回前已结束：work 中 await 了非 IndexedDB 的 Promise，本次写入可能未包含在该事务中",
     );
   }
+  function resolveWorkError(err: unknown): Error {
+    if (err instanceof DbError) return err;
+    if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+      return classifyError(err);
+    }
+    return err instanceof Error ? err : classifyError(err);
+  }
+
   try {
     await completion;
   } catch (error) {
-    throw failed ? (workError instanceof Error ? workError : classifyError(workError)) : error;
+    throw failed ? resolveWorkError(workError) : error;
   }
-  if (failed) throw workError instanceof Error ? workError : classifyError(workError);
+  if (failed) throw resolveWorkError(workError);
   return result as T;
 }
 

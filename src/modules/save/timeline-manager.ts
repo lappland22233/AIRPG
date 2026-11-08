@@ -8,7 +8,7 @@
 
 import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
-import { checksumOf } from "@/db/checksum";
+import { checksumOf, inferChecksumAlgorithm } from "@/db/checksum";
 import { runInTransaction } from "@/db/indexed-db";
 import type { StoreName } from "@/db/schema";
 import type { GameEvent } from "@/types/events";
@@ -246,6 +246,14 @@ export async function createBranch(
   fromSeq: number,
   options: BranchOptions = {},
 ): Promise<TimelineMeta> {
+  const sourceTimeline = await timelinesRepository.get(sourceTimelineId);
+  if (!sourceTimeline) {
+    throw new Error(`源时间线不存在：${sourceTimelineId}`);
+  }
+  if (fromSeq < 0) {
+    throw new Error(`无效的分支截断序号：${fromSeq}`);
+  }
+
   const newTimelineId = `${worldId}:${uuid()}`;
   const sourceEvents = (await eventsRepository.byTimeline(sourceTimelineId)).sort((a, b) => a.seq - b.seq);
   const kept = sourceEvents.filter((e) => e.seq <= fromSeq);
@@ -254,92 +262,153 @@ export async function createBranch(
   const copiedEvents: GameEvent[] = kept.map((event) => remapEventReferences(event, worldId, newTimelineId, eventIdMap));
   const lastSeq = copiedEvents.reduce((max, event) => Math.max(max, event.seq), 0);
 
-  const timeline: TimelineMeta = {
-    id: newTimelineId,
-    worldId,
-    parentTimelineId: sourceTimelineId,
-    branchFromSeq: fromSeq,
-    branchReason: options.reason ?? "manual",
-    createdAt: Date.now(),
-    label: options.label ?? `分支 @${fromSeq}`,
+  const written = {
+    events: [] as string[],
+    memories: [] as string[],
+    summaries: [] as string[],
+    narratives: [] as string[],
+    snapshotId: undefined as string | undefined,
+    headId: undefined as string | undefined,
+    timelineId: newTimelineId,
   };
-  await timelinesRepository.put(timeline);
-  if (copiedEvents.length > 0) await eventsRepository.putMany(copiedEvents);
 
-  // 记忆：仅复制来源事件全部保留的条目，并重写事件引用与取代指针
-  const memories = await memoriesRepository.byTimeline(sourceTimelineId);
-  const memoryIdMap = new Map<string, string>();
-  const memoryCopies = [];
-  for (const m of memories) {
-    const mapped = m.sourceEventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
-    if (m.sourceEventIds.length > 0 && mapped.length !== m.sourceEventIds.length) continue;
-    const newId = `mem_${uuid()}`;
-    memoryIdMap.set(m.id, newId);
-    memoryCopies.push({ ...deepClone(m), id: newId, worldId, timelineId: newTimelineId, sourceEventIds: mapped });
-  }
-  for (const m of memoryCopies) {
-    if (m.supersededBy) {
-      const successor = memoryIdMap.get(m.supersededBy);
-      m.supersededBy = successor;
-      if (!successor && m.status === "superseded") { m.status = "active"; m.validUntil = undefined; }
+  try {
+    const timeline: TimelineMeta = {
+      id: newTimelineId,
+      worldId,
+      parentTimelineId: sourceTimelineId,
+      branchFromSeq: fromSeq,
+      branchReason: options.reason ?? "manual",
+      createdAt: Date.now(),
+      label: options.label ?? `分支 @${fromSeq}`,
+    };
+    await timelinesRepository.put(timeline);
+
+    if (copiedEvents.length > 0) {
+      await eventsRepository.putMany(copiedEvents);
+      written.events.push(...copiedEvents.map((e) => e.id));
     }
-  }
-  if (memoryCopies.length > 0) await memoriesRepository.putMany(memoryCopies);
 
-  // 摘要的正文覆盖整个区间，不能仅靠关键事件来源判断是否跨过分支点。
-  const summaries = await summariesRepository.byTimeline(sourceTimelineId);
-  const summaryCopies = [];
-  for (const s of summaries) {
-    if (s.toSeq > lastSeq) continue;
-    const mapped = s.sourceEventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
-    if (s.sourceEventIds.length > 0 && mapped.length !== s.sourceEventIds.length) continue;
-    summaryCopies.push({ ...deepClone(s), id: uuid(), worldId, timelineId: newTimelineId, sourceEventIds: mapped });
-  }
-  if (summaryCopies.length > 0) await summariesRepository.putMany(summaryCopies);
+    // 记忆：仅复制来源事件全部保留的条目，并重写事件引用与取代指针
+    const memories = await memoriesRepository.byTimeline(sourceTimelineId);
+    const memoryIdMap = new Map<string, string>();
+    const memoryCopies = [];
+    for (const m of memories) {
+      const mapped = m.sourceEventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
+      if (m.sourceEventIds.length > 0 && mapped.length !== m.sourceEventIds.length) continue;
+      const newId = `mem_${uuid()}`;
+      memoryIdMap.set(m.id, newId);
+      memoryCopies.push({ ...deepClone(m), id: newId, worldId, timelineId: newTimelineId, sourceEventIds: mapped });
+    }
+    for (const m of memoryCopies) {
+      if (m.supersededBy) {
+        const successor = memoryIdMap.get(m.supersededBy);
+        m.supersededBy = successor;
+        if (!successor && m.status === "superseded") { m.status = "active"; m.validUntil = undefined; }
+      }
+    }
+    if (memoryCopies.length > 0) {
+      await memoriesRepository.putMany(memoryCopies);
+      written.memories.push(...memoryCopies.map((m) => m.id));
+    }
 
-  // 继承父时间线有效快照，避免分支加载时从 seq 1 全量回放数千事件导致主线程卡顿
-  const sourceSnapshots = (await snapshotsRepository.byTimeline(sourceTimelineId))
-    .filter((s) => s.seq <= fromSeq)
-    .sort((a, b) => b.seq - a.seq);
-  let branchSnapshotId: string | undefined;
-  if (sourceSnapshots.length > 0) {
-    const baseSnapshot = sourceSnapshots[0];
-    const remappedState = remapSnapshotState(baseSnapshot.state, worldId, newTimelineId, eventIdMap);
-    const checksum = await checksumOf(remappedState);
-    const branchSnapshot: Snapshot = {
-      id: `snap_${uuid()}`,
+    // 摘要的正文覆盖整个区间，不能仅靠关键事件来源判断是否跨过分支点。
+    const summaries = await summariesRepository.byTimeline(sourceTimelineId);
+    const summaryCopies = [];
+    for (const s of summaries) {
+      if (s.toSeq > lastSeq) continue;
+      const mapped = s.sourceEventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
+      if (s.sourceEventIds.length > 0 && mapped.length !== s.sourceEventIds.length) continue;
+      summaryCopies.push({ ...deepClone(s), id: uuid(), worldId, timelineId: newTimelineId, sourceEventIds: mapped });
+    }
+    if (summaryCopies.length > 0) {
+      await summariesRepository.putMany(summaryCopies);
+      written.summaries.push(...summaryCopies.map((s) => s.id));
+    }
+
+    // 叙事历史：复制 ≤ fromSeq 的历史条目，重写事件引用与新时间线 ID
+    const narratives = await narrativeHistoryRepository.byTimeline(sourceTimelineId);
+    const narrativeCopies = [];
+    for (const n of narratives) {
+      if (n.seq > fromSeq) continue;
+      const mappedEventIds = n.eventIds.map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
+      if (n.eventIds.length > 0 && mappedEventIds.length === 0) continue;
+      narrativeCopies.push({
+        ...deepClone(n),
+        id: `narr_${uuid()}`,
+        worldId,
+        timelineId: newTimelineId,
+        eventIds: mappedEventIds,
+      });
+    }
+    if (narrativeCopies.length > 0) {
+      await narrativeHistoryRepository.putMany(narrativeCopies);
+      written.narratives.push(...narrativeCopies.map((n) => n.id));
+    }
+
+    // 继承父时间线有效快照，避免分支加载时从 seq 1 全量回放数千事件导致主线程卡顿
+    const sourceSnapshots = (await snapshotsRepository.byTimeline(sourceTimelineId))
+      .filter((s) => s.seq <= fromSeq)
+      .sort((a, b) => b.seq - a.seq);
+    let branchSnapshotId: string | undefined;
+    let branchSnapshotWorldTime: number | undefined;
+    if (sourceSnapshots.length > 0) {
+      const baseSnapshot = sourceSnapshots[0];
+      const remappedState = remapSnapshotState(baseSnapshot.state, worldId, newTimelineId, eventIdMap);
+      const checksum = await checksumOf(remappedState);
+      const branchSnapshot: Snapshot = {
+        id: `snap_${uuid()}`,
+        worldId,
+        timelineId: newTimelineId,
+        seq: baseSnapshot.seq,
+        turnCount: baseSnapshot.turnCount,
+        rulesetVersion: baseSnapshot.rulesetVersion,
+        memoryIndexVersion: baseSnapshot.memoryIndexVersion,
+        trigger: "manual",
+        state: remappedState,
+        checksum,
+        checksumAlg: inferChecksumAlgorithm(checksum),
+        createdAt: Date.now(),
+      };
+      await snapshotsRepository.put(branchSnapshot);
+      branchSnapshotId = branchSnapshot.id;
+      branchSnapshotWorldTime = baseSnapshot.state.worldTime;
+      written.snapshotId = branchSnapshot.id;
+    }
+
+    // 状态头（turnCount 由事件推导），随后事件回放重建并落库
+    const world = await worldsRepository.get(worldId);
+    const headId = GameStatesRepository.headId(worldId, newTimelineId);
+    await gameStatesRepository.putHead({
+      id: headId,
       worldId,
       timelineId: newTimelineId,
-      seq: baseSnapshot.seq,
-      turnCount: baseSnapshot.turnCount,
-      rulesetVersion: baseSnapshot.rulesetVersion,
-      memoryIndexVersion: baseSnapshot.memoryIndexVersion,
-      trigger: "manual",
-      state: remappedState,
-      checksum,
-      createdAt: Date.now(),
-    };
-    await snapshotsRepository.put(branchSnapshot);
-    branchSnapshotId = branchSnapshot.id;
+      turnCount: deriveTurnCount(copiedEvents),
+      lastEventSeq: lastSeq,
+      worldTime: branchSnapshotWorldTime ?? world?.ruleset.time.startWorldTime ?? 0,
+      rulesetVersion: world?.ruleset.version ?? 1,
+      memoryIndexVersion: 0,
+      lastSnapshotId: branchSnapshotId,
+      updatedAt: Date.now(),
+    });
+    written.headId = headId;
+
+    const runtime = await GameRuntime.load(worldId, newTimelineId);
+    if (runtime) await persistState(runtime);
+
+    return timeline;
+  } catch (error) {
+    try {
+      if (written.events.length > 0) await eventsRepository.deleteMany(written.events);
+      if (written.memories.length > 0) await memoriesRepository.deleteMany(written.memories);
+      if (written.summaries.length > 0) await summariesRepository.deleteMany(written.summaries);
+      if (written.narratives.length > 0) await narrativeHistoryRepository.deleteMany(written.narratives);
+      if (written.snapshotId) await snapshotsRepository.delete(written.snapshotId);
+      if (written.headId) await gameStatesRepository.delete(written.headId);
+      await timelinesRepository.delete(written.timelineId);
+    } catch (cleanupError) {
+      console.error("[worldloom] 分支失败补偿回滚异常：", cleanupError);
+    }
+    throw error;
   }
-
-  // 状态头（turnCount 由事件推导），随后事件回放重建并落库
-  const world = await worldsRepository.get(worldId);
-  await gameStatesRepository.putHead({
-    id: GameStatesRepository.headId(worldId, newTimelineId),
-    worldId,
-    timelineId: newTimelineId,
-    turnCount: deriveTurnCount(copiedEvents),
-    lastEventSeq: lastSeq,
-    worldTime: world?.ruleset.time.startWorldTime ?? 0,
-    rulesetVersion: world?.ruleset.version ?? 1,
-    memoryIndexVersion: 0,
-    lastSnapshotId: branchSnapshotId,
-    updatedAt: Date.now(),
-  });
-
-  const runtime = await GameRuntime.load(worldId, newTimelineId);
-  if (runtime) await persistState(runtime);
-
-  return timeline;
 }

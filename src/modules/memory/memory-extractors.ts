@@ -240,7 +240,10 @@ const EXTRACTORS: Array<{ match: (e: GameEvent) => boolean; extract: Extractor }
         importance: e.importance === "S" ? 0.95 : 0.7,
         importanceLevel: e.importance as Importance,
         factKind: "certain",
-        tags: [e.type],
+        tags: [
+          e.type,
+          ...(e.payload?.itemId ? [`target:${e.payload.itemId}`] : e.payload?.locationId ? [`target:${e.payload.locationId}`] : []),
+        ],
       }),
     ],
   },
@@ -261,12 +264,13 @@ export function extractMemoriesFromEvent(event: GameEvent): MemoryRecordInput[] 
 export function extractMemoriesFromEvents(events: GameEvent[]): MemoryRecordInput[] {
   const out: MemoryRecordInput[] = [];
   for (const event of events) out.push(...extractMemoriesFromEvent(event));
-  // 批内合并：相同 (category, subjectIds排序, tags[0]) 的只保留最后一条
+  // 批内合并：相同 (category, subjectIds排序, tags[0], targetTag) 的只保留最后一条
   const seen = new Map<string, number>();
   const merged: MemoryRecordInput[] = [];
   for (let i = 0; i < out.length; i++) {
     const input = out[i];
-    const key = `${input.category}|${[...input.subjectIds].sort().join(",")}|${input.tags?.[0] ?? ""}`;
+    const targetTag = input.tags?.find((t) => t.startsWith("target:")) ?? "";
+    const key = `${input.category}|${[...input.subjectIds].sort().join(",")}|${input.tags?.[0] ?? ""}|${targetTag}`;
     if (input.category === "story" && key !== "||") {
       const prev = seen.get(key);
       if (prev !== undefined) {

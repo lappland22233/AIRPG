@@ -5,7 +5,7 @@ import { createAdapter } from "./providers/adapter-registry";
 import { managedChat } from "./request-manager";
 import { maxOutputTokensForTask, modelNameForTask, reasoningEffortForTask } from "./ai-config-resolver";
 import { resolveApiKey } from "./secure-config";
-import { extractJsonPayload } from "./output-schema";
+import { extractJsonPayload, parseJsonPayload } from "./output-schema";
 import { cacheParamsFor } from "./cache-manager";
 import { toAiError } from "./error-classifier";
 import { writeRequestLog } from "./request-log";
@@ -67,7 +67,7 @@ export async function generateAiEventSummary(options: {
     }, undefined, { maxRetries: 1 });
     diagnostics.responseText = response.content;
     responseUsage = response.usage;
-    const parsed = JSON.parse(extractJsonPayload(response.content)) as Record<string, unknown>;
+    const parsed = parseJsonPayload(response.content) as Record<string, unknown>;
     const summary = typeof parsed.summary === "string" ? parsed.summary.trim() : "";
     if (summary.length === 0 || summary.length > 1800) throw new Error("AI 摘要长度不符合 1..1800 字限制");
     diagnostics.localParse = "JSON 与长度校验通过；本地关键事实与来源事件保持原样。";

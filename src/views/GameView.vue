@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   Swords,
@@ -401,6 +401,12 @@ const { showHelp: showKeyboardHelp } = useGameShortcuts({
       void submitIntent();
     }
   },
+});
+
+onBeforeUnmount(() => {
+  if (game.generating) {
+    game.stopGeneration();
+  }
 });
 </script>
 

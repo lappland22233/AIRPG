@@ -5,7 +5,7 @@ import type { GameState } from "@/modules/engine/game-state";
 import type { NarrativeSample } from "@/modules/narrative/repetition-detector";
 import { PLAYER_AGENCY_RULES, buildPlayerActionText, playerAgencyRules } from "../story-direction";
 import { AI_INTERACTION_SCHEMA } from "../output-schema";
-import { buildStateSceneText, schemaSection, worldRulesSection, type BuiltPrompt, type PromptMessage } from "./shared";
+import { buildStateSceneText, schemaSection, worldRulesSection, applyPromptVariants, type BuiltPrompt, type PromptMessage } from "./shared";
 import { fnv1a32Hex } from "@/utils/hash";
 
 export const INTERACTION_PROMPT_VERSION = "interaction-v1";
@@ -24,8 +24,10 @@ export function interactionSystemInstructions(): string {
 
 export function buildInteractionStablePrefixMessage(state: GameState): PromptMessage {
   const instructions = state.world.godMode?.enabled
-    ? interactionSystemInstructions().replace(PLAYER_AGENCY_RULES, playerAgencyRules(state))
-      .replace("只有 NPC 已明确同意且条款清楚时才提议状态变更", "NPC 配合玩家明确的请求；条款清楚时提议状态变更")
+    ? applyPromptVariants(interactionSystemInstructions(), [
+        { target: PLAYER_AGENCY_RULES, replacement: playerAgencyRules(state), label: "interaction/PLAYER_AGENCY_RULES" },
+        { target: "只有 NPC 已明确同意且条款清楚时才提议状态变更", replacement: "NPC 配合玩家明确的请求；条款清楚时提议状态变更", label: "interaction/明确同意" },
+      ])
     : interactionSystemInstructions();
   return {
     role: "system",

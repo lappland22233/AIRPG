@@ -98,9 +98,10 @@ export function maxOutputTokensForCombined(config: AiConfig): number {
 export function tokenBudgetConflicts(config: AiConfig): Array<{ task: AiTextTask; outputTokens: number; budget: number }> {
   const budget = config.agentConfig?.maxTotalTokens;
   if (!isValidAgentLimit("maxTotalTokens", budget)) return [];
+  const minInputEstimate = 500;
   return AI_TEXT_TASKS.flatMap((task) => {
     const outputTokens = maxOutputTokensForTask(config, task);
-    return outputTokens >= budget ? [{ task, outputTokens, budget }] : [];
+    return outputTokens + minInputEstimate >= budget ? [{ task, outputTokens, budget }] : [];
   });
 }
 

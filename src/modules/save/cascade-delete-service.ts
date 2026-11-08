@@ -170,8 +170,8 @@ export async function purgeWorldCascade(worldId: string): Promise<CascadeDeleteR
     report.pluginDataDeleted += pluginData.length;
   }
 
-  // 请求日志
-  const logs = await requestLogsRepository.recent(worldId, 10000);
+  // 请求日志（全量删除，不截断）
+  const logs = await requestLogsRepository.recent(worldId, Number.MAX_SAFE_INTEGER);
   if (logs.length > 0) {
     await requestLogsRepository.deleteMany(logs.map((l) => l.id));
     report.requestLogsDeleted += logs.length;
@@ -208,6 +208,9 @@ export interface TimelineCascadeDeleteReport {
 
 /** 单时间线级联清理：删除指定时间线下的所有从属数据 */
 export async function purgeTimelineCascade(worldId: string, timelineId: string): Promise<TimelineCascadeDeleteReport> {
+  if (timelineId === `${worldId}:main` || timelineId === "main") {
+    throw new Error("主时间线禁止级联删除");
+  }
   const report: TimelineCascadeDeleteReport = {
     timelineId,
     eventsDeleted: 0,
@@ -296,6 +299,11 @@ export async function purgeTimelineCascade(worldId: string, timelineId: string):
   if (slots.length > 0) {
     await saveSlotsRepository.deleteMany(slots.map((s) => s.id));
     report.saveSlotsDeleted = slots.length;
+  }
+
+  const logs = await requestLogsRepository.byTimeline(timelineId);
+  if (logs.length > 0) {
+    await requestLogsRepository.deleteMany(logs.map((l) => l.id));
   }
 
   await timelinesRepository.delete(timelineId);

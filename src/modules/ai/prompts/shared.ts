@@ -109,14 +109,30 @@ export function worldRulesSection(state: GameState): string {
 
 /** Stable location graph: keep authored place and route relationships in the system prefix. */
 export function locationRelationsSection(state: GameState): string {
+  const isDynamic = (id: string, loc?: LocationDefinition) =>
+    Boolean(loc?.privateScene) ||
+    id.startsWith("room-") ||
+    id.startsWith("agent-") ||
+    id.startsWith("dyn_") ||
+    id.startsWith("loc-rt-") ||
+    state.dynamicLocations?.some((d) => d.id === id);
+
+  const authoredLocations = state.world.locations.filter((loc) => !isDynamic(loc.id, loc));
+  const dynamicIds = new Set(
+    state.world.locations.filter((loc) => isDynamic(loc.id, loc)).map((loc) => loc.id),
+  );
+  const authoredConnections = state.world.connections.filter(
+    (conn) => !dynamicIds.has(conn.fromId) && !dynamicIds.has(conn.toId),
+  );
+
   const nameOf = (id: string): string => state.world.locations.find((location) => location.id === id)?.name ?? id;
-  const allLocations = state.world.locations;
+  const allLocations = authoredLocations;
   const shownLocations = allLocations.slice(0, LOCATION_RELATION_LIMIT);
   const locations = shownLocations.map((location) => `- ${location.name} [${location.id}]`);
   if (allLocations.length > shownLocations.length) {
     locations.push(`- （另有 ${allLocations.length - shownLocations.length} 个地点未列出）`);
   }
-  const allRoutes = state.world.connections;
+  const allRoutes = authoredConnections;
   const shownRoutes = allRoutes.slice(0, ROUTE_RELATION_LIMIT);
   const routes = shownRoutes.map((route) =>
     `- ${nameOf(route.fromId)} [${route.fromId}] → ${nameOf(route.toId)} [${route.toId}]${route.bidirectional ? "（双向）" : ""}`,

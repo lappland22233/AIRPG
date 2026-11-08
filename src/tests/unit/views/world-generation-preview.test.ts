@@ -9,7 +9,7 @@ const mocked = vi.hoisted(() => ({
   success: vi.fn(),
 }));
 
-vi.mock("vue-router", () => ({ useRouter: () => ({ push: vi.fn() }) }));
+vi.mock("vue-router", () => ({ useRouter: () => ({ push: vi.fn() }), onBeforeRouteLeave: vi.fn() }));
 vi.mock("@/app/stores/world", () => ({ useWorldStore: () => ({ saveWorld: vi.fn() }) }));
 vi.mock("@/app/composables/useToast", () => ({ useToast: () => ({ showError: mocked.error, showSuccess: mocked.success }) }));
 vi.mock("@/modules/ai/world-gen-service", () => ({

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } from "@lucide/vue";
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
 import { useGameStore } from "@/app/stores/game";
@@ -47,10 +48,39 @@ const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
   { key: "maxTotalTokens", label: "每回合输入及输出 Token 预算" },
 ];
 
+const isDirty = computed(() => {
+  return editing.value !== null || keyInput.value.length > 0;
+});
+
+function handleBeforeUnload(event: BeforeUnloadEvent): void {
+  if (isDirty.value) {
+    event.preventDefault();
+    event.returnValue = "";
+  }
+}
+
+onBeforeRouteLeave((_to, _from, next) => {
+  if (isDirty.value) {
+    const confirmed = window.confirm("当前有未保存的 AI 配置，确定要离开吗？");
+    if (confirmed) {
+      next();
+    } else {
+      next(false);
+    }
+  } else {
+    next();
+  }
+});
+
 onMounted(async () => {
+  window.addEventListener("beforeunload", handleBeforeUnload);
   refreshAdapters();
   await store.loadConfigs();
   await syncActiveConfig();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeunload", handleBeforeUnload);
 });
 
 async function syncActiveConfig(): Promise<void> {

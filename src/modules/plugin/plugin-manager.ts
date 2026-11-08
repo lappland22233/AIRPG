@@ -351,6 +351,11 @@ export class PluginManager {
     const current = this.instances.get(manifest.id);
     if (!current) throw new Error(`插件未安装，无法升级：${manifest.id}`);
     const wasEnabled = current.status === "enabled";
+    const existingMigrators = [
+      ...getPluginDataMigrators(manifest.id),
+      ...(this.dataMigrators.get(manifest.id) ?? []),
+      ...(this.loadedModules.get(manifest.id)?.dataMigrators ?? []),
+    ];
     if (wasEnabled) await this.disable(manifest.id);
     const granted = manifest.permissions.filter((p) => !SENSITIVE_PERMISSIONS.has(p));
     const upgraded: PluginInstance = {
@@ -373,6 +378,7 @@ export class PluginManager {
     if (nextDataVersion > currentDataVersion) {
       const nextModule = await this.resolveModule(upgraded);
       const steps = [
+        ...existingMigrators,
         ...(this.dataMigrators.get(manifest.id) ?? []),
         ...(nextModule?.dataMigrators ?? []),
       ];

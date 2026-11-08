@@ -5,7 +5,7 @@
 
 import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
-import { checksumOf } from "@/db/checksum";
+import { checksumOf, inferChecksumAlgorithm } from "@/db/checksum";
 import { runInTransaction } from "@/db/indexed-db";
 import type { StoreName } from "@/db/schema";
 import type { GameEvent } from "@/types/events";
@@ -41,6 +41,10 @@ import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
 import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
 import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
 import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
+import { charactersRepository } from "@/db/repositories/characters-repository";
+import { locationsRepository } from "@/db/repositories/locations-repository";
+import { itemsRepository } from "@/db/repositories/items-repository";
+import { questsRepository } from "@/db/repositories/quests-repository";
 import { applyEvents, createEmptyState, deserializeState, serializeState, type GameState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
 import { backfillQuestDeadlines } from "@/modules/engine/quest-deadline";
@@ -430,7 +434,7 @@ function emptyWritten(): WrittenRecords {
 }
 
 /** 导入失败回滚：按清单删除本次会话写入的记录（倒序：先叶子后主体） */
-async function rollbackWritten(written: WrittenRecords): Promise<void> {
+async function rollbackWritten(written: WrittenRecords, worldId?: string): Promise<void> {
   try {
     await eventsRepository.deleteMany(written.events);
     await memoriesRepository.deleteMany(written.memories);
@@ -445,6 +449,21 @@ async function rollbackWritten(written: WrittenRecords): Promise<void> {
     await saveSlotsRepository.deleteMany(written.slots);
     await timelinesRepository.deleteMany(written.timelines);
     await worldsRepository.deleteMany(written.worlds);
+
+    if (worldId) {
+      const [chars, locs, items, quests] = await Promise.all([
+        charactersRepository.byIndex("worldId", worldId),
+        locationsRepository.byIndex("worldId", worldId),
+        itemsRepository.byIndex("worldId", worldId),
+        questsRepository.byIndex("worldId", worldId),
+      ]);
+      await Promise.all([
+        charactersRepository.deleteMany(chars.map((c) => c.id)),
+        locationsRepository.deleteMany(locs.map((l) => l.id)),
+        itemsRepository.deleteMany(items.map((i) => i.id)),
+        questsRepository.deleteMany(quests.map((q) => q.id)),
+      ]);
+    }
   } catch (error) {
     console.error("[worldloom] 导入回滚未完成，可能残留部分数据：", error);
   }
@@ -591,7 +610,16 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
       const state = remapSnapshotState(snapshot.state, newWorldId, timelineId, eventIdMap);
       // 与运行时加载使用同一结构检查，不能把摘要正确但无法恢复的快照重新签名。
       deserializeState(state, world, timelineId);
-      return { ...deepClone(snapshot), id: `snap_${uuid()}`, worldId: newWorldId, timelineId, state, checksum: await checksumOf(state) };
+      const newChecksum = await checksumOf(state);
+      return {
+        ...deepClone(snapshot),
+        id: `snap_${uuid()}`,
+        worldId: newWorldId,
+        timelineId,
+        state,
+        checksum: newChecksum,
+        checksumAlg: inferChecksumAlgorithm(newChecksum),
+      };
     } catch {
       return undefined;
     }
@@ -671,6 +699,8 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     }
   }
 
+  const activeTimelineId = mapTimeline(save.activeTimelineId);
+
   // 每个时间线的状态头（turnCount 由事件推导）
   const eventsByTimeline = new Map<string, GameEvent[]>();
   for (const event of events) {
@@ -684,20 +714,22 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     const lastSnapshot = snapshots
       .filter((s) => s.timelineId === t.id && s.seq <= lastSeq)
       .sort((a, b) => b.seq - a.seq)[0];
+    const worldTime = t.id === activeTimelineId
+      ? save.gameState.worldTime
+      : (lastSnapshot?.state.worldTime ?? world.ruleset.time.startWorldTime);
     return {
       id: GameStatesRepository.headId(newWorldId, t.id),
       worldId: newWorldId,
       timelineId: t.id,
       turnCount: deriveTurnCount(tlEvents),
       lastEventSeq: lastSeq,
-      worldTime: world.ruleset.time.startWorldTime,
+      worldTime,
       rulesetVersion: world.ruleset.version,
       memoryIndexVersion: 0,
       lastSnapshotId: lastSnapshot?.id,
       updatedAt: Date.now(),
     };
   });
-  const activeTimelineId = mapTimeline(save.activeTimelineId);
   const slot = {
     id: uuid(),
     worldId: newWorldId,
@@ -726,7 +758,7 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     written.slots.push(slot.id);
   } catch (error) {
     // 收尾失败同样回滚：否则会留下「有事件、无状态头」的合法前缀存档（静默丢尾部）
-    await rollbackWritten(written);
+    await rollbackWritten(written, newWorldId);
     throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`);
   }
 

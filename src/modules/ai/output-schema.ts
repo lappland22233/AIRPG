@@ -185,19 +185,36 @@ export const AI_STORY_RESPONSE_SCHEMA: JsonSchema = {
   additionalProperties: false,
 };
 
-/** 尝试从模型输出中提取 JSON（处理 ```json 包裹与前后杂质） */
+/** 剥离推理模型常见的 <think>...</think> 标签，避免污染 JSON 提取与 Agent 上下文 */
+export function stripThinkingTags(text: string): string {
+  return text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, "").trim();
+}
+
+/** 尝试从模型输出中提取 JSON（处理 ```json 包裹、前后杂质与截断代码围栏） */
 export function extractJsonPayload(raw: string): string {
-  const trimmed = raw.trim();
-  // 去掉 markdown 代码围栏
-  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/.exec(trimmed);
+  const cleaned = stripThinkingTags(raw);
+  const trimmed = cleaned.trim();
+  // 1. 去掉完整的 markdown 代码围栏
+  const fenced = /^```(?:json)?\s*\n?([\s\S]*?)\n?```$/i.exec(trimmed);
   if (fenced) return fenced[1].trim();
-  // 截取第一个 { 到最后一个 }
-  const start = trimmed.indexOf("{");
-  const end = trimmed.lastIndexOf("}");
+
+  // 2. 截断场景：只有开头围栏但结尾被截断（例如 ```json\n{...）
+  const leadingFence = /^```(?:json)?\s*\n?/i.exec(trimmed);
+  const withoutLeading = leadingFence ? trimmed.slice(leadingFence[0].length).trim() : trimmed;
+
+  // 3. 截取第一个 { 到最后一个 }
+  const start = withoutLeading.indexOf("{");
+  const end = withoutLeading.lastIndexOf("}");
   if (start !== -1 && end > start) {
-    return trimmed.slice(start, end + 1);
+    return withoutLeading.slice(start, end + 1);
   }
-  return trimmed;
+
+  // 4. 截断容错：如果包含 { 但被截断导致没有末尾 }，截取从 { 开始的全部剩余内容，以便后续修复器修补
+  if (start !== -1) {
+    return withoutLeading.slice(start);
+  }
+
+  return withoutLeading;
 }
 
 /** 去掉对象/数组结尾多余的逗号（`{"a":1,}` → `{"a":1}`），模型最常见的坏格式之一。 */

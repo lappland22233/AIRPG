@@ -90,6 +90,12 @@ export interface CharacterState {
   raceId?: EntityId;
   level: number;
   experience: number;
+  /** 未分配的自由属性点（每升一级获得 3 点） */
+  unspentAttributePoints?: number;
+  /** 未分配的专精天赋点（每升一级获得 1 点） */
+  unspentTalentPoints?: number;
+  /** 已激活的专精天赋 ID 列表 */
+  talents?: string[];
   /** 基础值（升级分配） */
   baseAttributes: Record<EntityId, number>;
   /** 装备加成 */
@@ -113,6 +119,10 @@ export interface CharacterState {
   statusEffects: StatusEffectInstance[];
   currencies: Record<EntityId, number>;
   factionReputations: Record<EntityId, number>;
+  /** 战斗站位倾向（前排近战/后排远程或法系，缺省为 front） */
+  combatPosition?: "front" | "back";
+  /** VIP 巡逻/经商路线（地点 ID 列表，自律演化引擎据此沿线位移） */
+  patrolRoute?: EntityId[];
   /** key = 对方角色 ID */
   relationships: Record<EntityId, RelationshipState>;
   knowledge: KnowledgeRecord[];
@@ -122,6 +132,14 @@ export interface CharacterState {
   deathInfo?: { cause: string; occurredAt: number; eventId: EventId };
   schedule?: NpcScheduleEntry[];
   updatedAt: number;
+}
+
+export interface ItemAffix {
+  id: string;
+  name: string;
+  type: "prefix" | "suffix";
+  stat: string;
+  value: number;
 }
 
 /** 物品实例（背包/装备/地面掉落共用） */
@@ -136,6 +154,9 @@ export interface ItemInstance {
   locationId?: EntityId;
   quantity: number;
   durability?: number;
+  maxDurability?: number;
+  /** 随机前缀与后缀词缀 */
+  affixes?: ItemAffix[];
   /** 来源事件（可追溯） */
   sourceEventId: EventId;
   acquiredAt: number;
@@ -152,6 +173,11 @@ export interface LocationRuntime {
   visitedCount: number;
   lastVisitedAt?: number;
   occurredEventIds: EventId[];
+  status?: "normal" | "quarantined" | "besieged" | "prosperous" | "ruins";
+  priceMultiplier?: number;
+  travelTimeMultiplier?: number;
+  activeRumors?: string[];
+  depletedPoiIds?: string[];
 }
 
 export interface PromiseRecord {

@@ -17,6 +17,8 @@ export interface GameState {
   dynamicConnections: import("./world").LocationConnection[];
   /** 运行时动态新增的物品定义（ITEM_ADDED 归约产物） */
   dynamicItems: import("./world").ItemDefinition[];
+  /** 运行时动态新增的任务定义（QUEST_ADDED 归约产物） */
+  dynamicQuests: import("./world").QuestDefinition[];
   /** 队伍成员（角色 id） */
   party: string[];
   pendingLoot: Map<string, import("./loot").LootDrop>;
@@ -32,4 +34,10 @@ export interface GameState {
   currentEndingId?: string;
   /** 最近一次刷新周任务的周序号（对应 modules/engine/game-state.ts 的同名字段） */
   weeklyWeekIndex?: number;
+  /** 开局世界基因种子（确定性多周目初态与演化基准） */
+  genesisSeed?: string;
+  /** 开局宏观环境变故标签（干旱、庆典、兽潮等） */
+  environmentConditions?: string[];
+  /** 进行中的阵营战争 */
+  activeWars?: Array<{ factionAId: string; factionBId: string; declaredAt: number }>;
 }

@@ -22,15 +22,24 @@ export function buildNarrationFeedback(input: {
   const repetition = buildRepetitionFeedback(input.repetition);
   if (repetition) sections.push(repetition);
 
-  const issues = (input.issues ?? []).filter((issue) => issue.severity === "soft");
-  if (issues.length > 0) {
-    sections.push(
-      [
-        "【旁白问题】",
-        ...issues.slice(0, 4).map((issue) => `- ${issue.detail}`),
-        "要求：保持事实与已发生事件不变，只改表达方式；不要新增事件或人物。",
-      ].join("\n"),
-    );
+  const allIssues = (input.issues ?? []).slice(0, 4);
+  if (allIssues.length > 0) {
+    const hardIssues = allIssues.filter((i) => i.severity === "hard");
+    const softIssues = allIssues.filter((i) => i.severity === "soft");
+    const lines = ["【旁白问题】"];
+    if (hardIssues.length > 0) {
+      lines.push("严重违规（必须立即修正）：");
+      lines.push(...hardIssues.map((i) => `- [严重] ${i.detail}`));
+      lines.push("要求：坚决归还玩家自主权，不代替玩家做决定或心理活动；保持事实与已发生事件不变。");
+    }
+    if (softIssues.length > 0) {
+      lines.push("表达缺陷：");
+      lines.push(...softIssues.map((i) => `- ${i.detail}`));
+      if (hardIssues.length === 0) {
+        lines.push("要求：保持事实与已发生事件不变，只改表达方式；不要新增事件或人物。");
+      }
+    }
+    sections.push(lines.join("\n"));
   }
 
   // 最低分项：只在明显偏低时给指令，避免为 0.01 的差距反复重写

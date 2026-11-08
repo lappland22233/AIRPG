@@ -58,6 +58,9 @@ import { countPlayerTurns } from "./turn-count";
 import { annotateQuestAcceptance, backfillQuestDeadlines, buildExpiredQuestEvents } from "./quest-deadline";
 import { characterActionCompletedEvent } from "./skill-events";
 import { canFight, normalizeDamageEvents } from "./combat-events";
+import { eventTierOf } from "./event-catalog";
+import { applyGenesisSeeding, type GenesisSeedingResult } from "./genesis-seed-engine";
+import { deriveCascadeEvents } from "./cascade-engine";
 import { buildResolveLootEvents } from "./loot-engine";
 import type { ResolveLootInput } from "@/types/loot";
 import { validateWorld } from "@/modules/world/world-validator";
@@ -67,6 +70,7 @@ import type { CombatMode } from "@/types/combat-session";
 export interface StartCombatOptions {
   mode?: CombatMode;
   includeAllies?: boolean;
+  positions?: Record<string, "front" | "back">;
 }
 
 export class ActionRejectedError extends Error {
@@ -167,7 +171,18 @@ export class GameRuntime {
 
   /** Prepare once; commit the exact same materialized events and reducer state. No writes. */
   prepareProposals(input: SubmitProposalsInput): { id: string; baseSeq: number; state: GameState; events: GameEvent[] } {
-    if (input.expectedSeq !== undefined && input.expectedSeq !== this.state.lastEventSeq) throw new ActionRejectedError("precondition_failed", "世界状态已变化，草稿已过期");
+    if (input.expectedSeq !== undefined && input.expectedSeq !== this.state.lastEventSeq) {
+      throw new ActionRejectedError("precondition_failed", "世界状态已变化，草稿已过期");
+    }
+    for (const e of input.events) {
+      const tier = eventTierOf(e);
+      if (tier === "restricted") {
+        throw new ActionRejectedError("precondition_failed", `事件类型 ${e.type} 属于受限级别（restricted），禁止进入 AI 预演草稿`);
+      }
+      if (tier === "confirm") {
+        throw new ActionRejectedError("precondition_failed", `事件类型 ${e.type} 需要玩家确认（confirm），不能直接进入自动预演草稿`);
+      }
+    }
     const action: GameAction = { id: input.actionId, turnId: input.turnId, type: "ai_proposal_batch",
       actorId: mainActorOf(input.events), targetIds: [], parameters: {}, source: "ai_proposal", createdAt: Date.now(), rulesetVersion: this.state.rulesetVersion };
     const events = deepClone(input.events);
@@ -281,7 +296,15 @@ export class GameRuntime {
     this.state = state;
     this.eventStore = new EventStore(state.worldId, state.timelineId);
     this.transaction = new TransactionEngine(state);
-    this.random = new SeedableRandom(Date.now() >>> 0);
+    const hashSeed = (id: string): number => {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < id.length; i++) {
+        h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0;
+      }
+      return h;
+    };
+    const defaultSeed = hashSeed(state.timelineId || state.worldId || "worldloom");
+    this.random = new SeedableRandom(defaultSeed);
     if (state.combatSession) {
       this.combat = deepClone(state.combatSession);
       if (Number.isFinite(state.combatRandomState)) this.random = new SeedableRandom(state.combatRandomState!);
@@ -314,7 +337,15 @@ export class GameRuntime {
   /** 开始新游戏：创建主时间线、实例化任务、生成玩家角色（CHARACTER_SPAWNED 事件） */
   static async startNewGame(
     world: WorldDefinition,
-    player: { name: string; classId?: string; raceId?: string; startLocationId?: string; startingGold?: number; startingItems?: Array<{ itemId: string; quantity: number }> },
+    player: {
+      name: string;
+      classId?: string;
+      raceId?: string;
+      startLocationId?: string;
+      startingGold?: number;
+      startingItems?: Array<{ itemId: string; quantity: number }>;
+      seed?: string;
+    },
   ): Promise<GameRuntime> {
     GameRuntime.assertConditionsRegistered(world);
     const timeline = await timelinesRepository.ensureMain(world.id);
@@ -359,7 +390,15 @@ export class GameRuntime {
         })),
       });
     }
+    if (player.seed) {
+      applyGenesisSeeding(runtime.getState(), player.seed);
+    }
     return runtime;
+  }
+
+  /** 手动播撒开局世界基因种子（微调势力初始关系、宏观环境标签与流言情报） */
+  applyGenesisSeed(seed: string): GenesisSeedingResult {
+    return applyGenesisSeeding(this.state, seed);
   }
 
   /**
@@ -453,7 +492,7 @@ export class GameRuntime {
         return !!member && !enemyIds.includes(id) && canFight(member) && member.locationId === player.locationId;
       })),
     ];
-    const { combat, events, randomState } = startCombat(this.state, allies, enemyIds, seed, options.mode);
+    const { combat, events, randomState } = startCombat(this.state, allies, enemyIds, seed, options.mode, { positions: options.positions });
     const previousCombat = this.combat;
     const previousRandom = this.random;
     this.combat = combat;
@@ -529,6 +568,7 @@ export class GameRuntime {
     targetId?: string;
     skillId?: string;
     itemId?: string;
+    element?: "fire" | "water" | "lightning" | "oil" | "ice" | "physical";
     actionId?: string;
     expectedSequence?: number;
   }): Promise<CommitResult> {
@@ -899,6 +939,19 @@ export class GameRuntime {
       rulesetVersion: this.state.rulesetVersion,
     };
 
+    const isConfirmAction = String(actionId).startsWith("ai-confirm-");
+    if (!input.director) {
+      for (const e of input.events) {
+        const tier = eventTierOf(e);
+        if (tier === "restricted") {
+          throw new ActionRejectedError("precondition_failed", `事件类型 ${e.type} 属于受限级别（restricted），禁止 AI 提议落地`);
+        }
+        if (tier === "confirm" && !isConfirmAction) {
+          throw new ActionRejectedError("precondition_failed", `事件类型 ${e.type} 需要玩家确认（confirm），不能直接由 AI 批次自动落地`);
+        }
+      }
+    }
+
     let resolved: ResolvedDraft;
     try {
       this.assertEventSchemas(input.events, "proposed");
@@ -1109,6 +1162,8 @@ export class GameRuntime {
     // 承诺触发器（可编程任务条件）：满足才发报酬，玩家不能「点一下领取」
     derived.push(...derivePromiseEvents(draft, asEvents));
     derived.push(...deriveEndingEvents(draft));
+    // 临界点蝴蝶效应级联判定（势力好感破阈值引发战争与封城）
+    derived.push(...deriveCascadeEvents(draft, trigger));
     const timeAdvanced = trigger.find((e) => e.type === "WORLD_TIME_ADVANCED");
     if (timeAdvanced) {
       derived.push(...deriveTimeEvents(draft, Number(timeAdvanced.payload.from ?? draft.worldTime)));

@@ -45,7 +45,7 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
       }
       const def = state.world.items.find((i) => i.id === itemId);
       const maxStack = def?.maxStack ?? 99;
-      const instanceId = String(p.instanceId ?? uuid());
+      const instanceId = String(p.instanceId ?? `${event.id}:item`);
       if (typeof p.transferFrom === "string") {
         const instance = state.itemInstances.get(instanceId);
         if (quantity !== 1 || !instance || instance.itemId !== itemId || instance.ownerId !== null) {
@@ -238,6 +238,33 @@ export function applyInventoryEvent(state: GameState, event: GameEvent): boolean
       const after = before + delta;
       if (after < 0) throw new Error(`applyEvents: 货币不足 ${currencyId}`);
       c.currencies[currencyId] = after;
+      return true;
+    }
+    case "ITEM_CRAFTED":
+    case "SERVICE_FEE_PAID":
+      return true;
+    case "ITEM_DURABILITY_CHANGED": {
+      const instanceId = String(p.itemInstanceId);
+      const instance = state.itemInstances.get(instanceId);
+      if (instance) {
+        instance.durability = Math.max(0, Number(p.durabilityAfter ?? 0));
+        if (instance.ownerId) {
+          const owner = state.characters.get(instance.ownerId);
+          if (owner) recalc(state, owner);
+        }
+      }
+      return true;
+    }
+    case "ITEM_REPAIRED": {
+      const instanceId = String(p.itemInstanceId);
+      const instance = state.itemInstances.get(instanceId);
+      if (instance) {
+        instance.durability = instance.maxDurability ?? 100;
+        if (instance.ownerId) {
+          const owner = state.characters.get(instance.ownerId);
+          if (owner) recalc(state, owner);
+        }
+      }
       return true;
     }
     default:

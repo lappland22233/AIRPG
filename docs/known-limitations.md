@@ -46,7 +46,7 @@
 - 自动队友和敌人已接入战斗战术 AI（`combat-ai.ts`）：支持低血量（≤40%）自动使用背包恢复药品、自身与负伤队友（≤50%）优先施放治疗技能、进攻与增益技能压制、残血危机（≤25%）采取防御姿态（defend）减伤，以及优先打击非防御目标的战术集火。复杂多回合连携与物品赠予等战术后续可继续丰富。
 - 开战与每次战斗行动都会保存检查点与随机状态；刷新、回档、分支和导入可恢复行动顺序与剩余 AP。
 - 每场可选择沿用世界默认、生死战或比试；生死战致死，比试中零血为击倒、结束后恢复到 1 HP，且不算击杀、不产生战利品。旧会话遵守世界默认。撤退和投降遵守世界开关，均无胜利奖励；战斗外伤害遵守世界默认规则。
-- 主动技能支持数值/公式消耗、本人行动次数冷却、伤害/治疗/资源恢复及有限状态效果，可为各效果选择施法者或所选目标；作者可选开放免费逐级训练。被动、永久属性成长、自定义和无规则效果技能暂不能执行。
+- 主动技能支持数值/公式消耗、本人行动次数冷却、伤害/治疗/资源恢复及有限状态效果，可为各效果选择施法者或所选目标；作者可选开放免费逐级训练。引擎已扩展支持被动特技属性加成与反应式触发（M2.3，如闪避反击、受击荆棘、濒死狂暴、暴击追击）以及升级自由属性配点（M1.4），永久自定义法术流派技能树仍在持续扩展中。
 - 战利品支持自动领取、整包确认和逐项领取；未领物品留在原地点，需由对应玩家返回领取或明确放弃。非战斗世界行动的普通攻击路径仍保留。
 
 ## 私人小场景
@@ -88,7 +88,7 @@
 
 - **模块依赖（环已解开，契约层未拆）**：`engine → ai`、`engine → relations` 的反向导入已移除——`engine/proposal-verifier` 自带 `checkReferences`（`ai/output-validator` 反过来从它导入），`relations/favorability` 仅转发 `engine/favorability`。依赖现为单向 `ai → engine`、`relations → engine`；但 ai 仍直接引用 engine 的具体模块（game-state / proposal-verifier / event-type-registry 等），拆成独立契约层的工作尚未完成。
 - **Store 领域拆分完成**：`app/stores/game.ts` 已完成领域解耦，拆解为 `game-proposals.ts`、`game-narrative.ts`、`game-combat.ts`、`game-trade.ts` 等领域子 Composable，状态由单例会话上下文统一协调。
-- **长函数/长文件**：`game-state.applyEvent`（约 430 行 switch）、`AiService.generate`（约 190 行）、`turn-pipeline.ts`（约 800 行）、`game.ts`、`SaveView.vue` / `GameView.vue` 仍未拆分。
+- **长函数/长文件**：归约器已拆分为各个领域 Reducer 模块（`character` / `combat` / `inventory` / `quest` / `world` 等）；但 `AiService.generate`（约 190 行）、`turn-pipeline.ts`（约 800 行）、`SaveView.vue` / `GameView.vue` 仍有进一步下沉拆分空间。
 - **待核查的冗余**：部分插件 UI 注册表辅助方法暂无生产调用。用量统计辅助函数和数据库迁移链已接线，不属于未实现项。
 - **可访问性未全量核验**：`global.css` 已有 `:focus-visible` 与 `prefers-reduced-motion` 降级；但 `GameView` / `CharacterView` / `InventoryView` / `QuestView` / `MapView` / `RelationshipsView` / `JournalView` 仍缺 `aria-*` / `<label>` 覆盖，未按 Web Interface Guidelines 逐条审核（对比度、键盘路径、焦点管理、响应式断点）。
 - **魔法数字仍有残留**：fixpoint 上界已命名为 `MAX_DERIVE_ITERATIONS`，但好感度上限、topK 默认值、重试策略、`startingGold` 等仍以字面量分散在多处。
@@ -156,6 +156,15 @@
 
 ## 本次审查记录
 
+- **2026-11-08 全面审查与整改大修**：
+  - 修复 Electron SSRF 私网 IP 与回环穿透隐患，强化导航拦截保护渲染进程凭据；
+  - 修复交易漏洞：强制双向闭环与在场存活断言，杜绝印钞印物；
+  - 消除世界归约器中动态地点 ID 的随机 UUID，保持确定性；
+  - 增强提议校验：覆盖基础属性范围字典（0~500）与死亡角色关系变动拦截；
+  - 修复记忆系统：`PROMISE_FULFILLED` 携带 `npcId` 与 `sameFact` 版本化对齐，`story` 引入 `target:` 标的物指纹避免跨实体记忆误冲刷；
+  - 旁白守卫接入 `detectAgencyViolation` 坚决捍卫玩家控制权；世界事实校验接入网络超时软降级；
+  - 修复时间线分支复制历史叙事记录，级联删除保护主时间线，插件升级保留历史迁移器；
+  - 前端引入通用 Focus Trap 组合式函数，AI 配置页接入离开防丢守卫，折叠列表分页保护。
 - 2026-10-26 至 2026-10-29 全量审查与修复见 [review-2026-10-26.md](review-2026-10-26.md)、[review-2026-10-27.md](review-2026-10-27.md)、[review-2026-10-28.md](review-2026-10-28.md) 与最新审查报告，包括解耦依赖环、世界编辑器表单补齐、记忆批量向量化、级联删除与核心玩法加固。
 - 2026-10-26 审查时的 E2E 首次运行遇到沙箱回环监听限制与未安装浏览器；当时临时安装浏览器后 Playwright **12/12 通过**。后续阶段的验证记录见 [testing.md](testing.md)。
 
@@ -177,5 +186,5 @@
 
 ## 内容与 NPC
 
-- 初始 NPC 来自世界名册。可选的附近 NPC 自主决策可以产生移动；名册尚无完整的确定性日程配置与执行，`dialogueHints` 也未完整接入。
+- 初始 NPC 来自世界名册。可选的附近 NPC 自主决策可以产生移动；名册已支持基于时钟的确定性日程自动派发（`deriveTimeEvents`），且 `dialogueHints` 已完整接入对白通道声音卡提示词。
 - 交谈为结构化事件（`CHARACTER_TALKED`），没有按 NPC 编写的固定对白文本；对白由叙事层（本地叙述器或 AI）生成。

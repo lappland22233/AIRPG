@@ -96,10 +96,54 @@ interface ProxyFetchRequest {
   body?: string;
 }
 
+function parseHexIpv4(hexStr: string): string | null {
+  const parts = hexStr.split(":");
+  if (parts.length === 2) {
+    const hi = parseInt(parts[0], 16);
+    const lo = parseInt(parts[1], 16);
+    if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
+      return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+    }
+  }
+  return null;
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const raw = hostname.toLowerCase();
+  const lower = raw.startsWith("[") && raw.endsWith("]") ? raw.slice(1, -1) : raw;
+  if (lower === "localhost" || lower.endsWith(".localhost")) return true;
+  if (lower === "::1" || lower === "0.0.0.0" || lower === "::") return true;
+  if (lower.startsWith("fe80:") || lower.startsWith("fc") || lower.startsWith("fd")) return true;
+
+  // 深度防御：处理 IPv4 映射/兼容的 IPv6 十六进制规范化格式（如 ::ffff:7f00:1, ::7f00:1）
+  if (lower.startsWith("::ffff:")) {
+    const rest = lower.slice(7);
+    const mapped = parseHexIpv4(rest) ?? rest;
+    return isPrivateOrLoopbackHost(mapped);
+  }
+  if (lower.startsWith("::") && lower.includes(":")) {
+    const rest = lower.slice(2);
+    const mapped = parseHexIpv4(rest);
+    if (mapped) return isPrivateOrLoopbackHost(mapped);
+  }
+
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^0\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(lower)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/.test(lower)) return true; // CGNAT
+  if (/^(22[4-9]|2[3-5]\d)\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) return true; // 组播与保留段
+  return false;
+}
+
 function validateProxyUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (isPrivateOrLoopbackHost(parsed.hostname)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -116,6 +160,7 @@ function setupFetchProxy(): void {
         method: request.method,
         headers: request.headers,
         body: request.body,
+        redirect: "error", // 拦截一切 30x 跳转，杜绝重定向逃逸至私网
       });
       const body = await response.text();
       const responseHeaders: Record<string, string> = {};
@@ -145,6 +190,7 @@ function setupFetchProxy(): void {
         headers: request.headers,
         body: request.body,
         signal: controller.signal,
+        redirect: "error", // 拦截一切 30x 跳转，杜绝重定向逃逸至私网
       });
       if (!response.ok) {
         const text = await response.text();
@@ -253,6 +299,40 @@ function createWindow(): void {
       void shell.openExternal(url);
     }
     return { action: "deny" };
+  });
+
+  function isAllowedAppNavigation(urlStr: string): boolean {
+    try {
+      const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+      if (devServerUrl) {
+        return new URL(urlStr).origin === new URL(devServerUrl).origin;
+      }
+      if (!urlStr.startsWith("file://")) return false;
+      const appDistPath = path.resolve(__dirname, "../dist").replace(/\\/g, "/");
+      const targetPath = fileURLToPath(urlStr).replace(/\\/g, "/");
+      return targetPath.startsWith(appDistPath);
+    } catch {
+      return false;
+    }
+  }
+
+  // 拦截窗口内跳转与重定向，防止恶意网页继承 Preload 凭据
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!isAllowedAppNavigation(url)) {
+      event.preventDefault();
+      if (isAllowedExternalUrl(url) && !isRateLimited()) {
+        void shell.openExternal(url);
+      }
+    }
+  });
+
+  mainWindow.webContents.on("will-redirect", (event, url) => {
+    if (!isAllowedAppNavigation(url)) {
+      event.preventDefault();
+      if (isAllowedExternalUrl(url) && !isRateLimited()) {
+        void shell.openExternal(url);
+      }
+    }
   });
 
   // 加载页面：开发环境加载 dev server，生产环境加载离线打包产物

@@ -77,7 +77,7 @@ export async function createEmbeddings(options: {
     const raw = await response.json() as unknown;
     const root = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
     usage = parseUsage(root.usage);
-    options.budget?.account(usage, inputEstimate);
+    options.budget?.account(usage.promptTokens !== undefined ? { ...usage, completionTokens: 0 } : usage, inputEstimate);
     const data = Array.isArray(root.data) ? root.data : [];
     const vectors = data.map((item) => {
       const embedding = item && typeof item === "object" ? (item as Record<string, unknown>).embedding : undefined;
@@ -110,6 +110,9 @@ export async function createEmbeddings(options: {
     if (options.budget) options.budget.logs.push(log);
     return { vectors, modelName, usage };
   } catch (error) {
+    if (!usage?.promptTokens) {
+      options.budget?.refund(inputEstimate);
+    }
     const aiError = toAiError(error, resolveApiKey(config) || undefined);
     const validationError = error instanceof EmbeddingResponseError ? error.message : undefined;
     diagnostics.localParse = validationError

@@ -172,6 +172,36 @@ export interface RaceDefinition {
   traits: string[];
 }
 
+export interface PoiRewardDefinition {
+  gold?: number;
+  items?: Array<{ itemId: EntityId; count: number }>;
+  experience?: number;
+  buffEffectId?: string;
+  knowledgeFactId?: string;
+  discoveredPoiId?: EntityId;
+}
+
+export interface PoiActionDefinition {
+  actionId: string;
+  label: string;
+  requiredAttribute?: string;
+  dc?: number;
+  consumeItemId?: EntityId;
+  rewards?: PoiRewardDefinition;
+  failureEffect?: RuleEffect;
+}
+
+export interface PointOfInterestDefinition {
+  id: EntityId;
+  name: string;
+  type: "chest" | "shrine" | "gathering" | "mechanism" | "ruins" | "custom";
+  description: string;
+  discoveredByDefault?: boolean;
+  actions: PoiActionDefinition[];
+  isDepleted?: boolean;
+  respawnMinutes?: number;
+}
+
 export interface LocationDefinition {
   id: EntityId;
   name: string;
@@ -183,6 +213,28 @@ export interface LocationDefinition {
   enterConditions?: RuleCondition[];
   /** 临时私人场景：玩家在场时仅允许受邀者进入；离开后不再限制。 */
   privateScene?: { originId: EntityId; participantIds: EntityId[] };
+  /** 地点内兴趣点（宝箱/神殿/机关/采集点等） */
+  pointsOfInterest?: PointOfInterestDefinition[];
+}
+
+export interface RecipeMaterial {
+  itemId: EntityId;
+  count: number;
+}
+
+export interface RecipeOutput {
+  itemId: EntityId;
+  count: number;
+}
+
+export interface RecipeDefinition {
+  id: EntityId;
+  name: string;
+  category: "blacksmith" | "alchemy" | "cooking" | "custom";
+  description?: string;
+  inputMaterials: RecipeMaterial[];
+  outputItems: RecipeOutput[];
+  costGold?: number;
 }
 
 export interface LocationConnection {
@@ -274,6 +326,10 @@ export interface QuestDefinition {
   endingInfluences?: EntityId[];
   /** 奖励发放者 NPC（可选）：奖励倍率按玩家对他的好感度算。缺省回退 relatedCharacters[0]，再缺省不加成 */
   rewardGiverNpcId?: EntityId;
+  /** 任务分类（普通支线/即兴突发/悬赏委托） */
+  category?: "side" | "emergent" | "bounty";
+  /** 发起/发布此任务的 NPC ID */
+  issuerNpcId?: EntityId;
 }
 
 export interface EndingDefinition {
@@ -489,6 +545,8 @@ export interface WorldDefinition {
   intro?: WorldIntro;
   /** 周任务候选池（可选：未配或为空 → 自动派生兜底） */
   weeklyQuestPool?: WeeklyQuestTemplate[];
+  /** 生产/锻造/炼金/烹饪配方列表 */
+  recipes?: RecipeDefinition[];
   narrativeConfig: NarrativeConfig;
   memoryConfig: MemoryConfig;
   aiConfigId?: EntityId;

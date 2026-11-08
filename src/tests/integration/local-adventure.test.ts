@@ -109,10 +109,18 @@ describe("本地冒险闭环（无 AI）", () => {
     expect(countInInventory(runtime.getPlayer()!, potion.id)).toBe(2);
     log.push("拾取补给与遗物");
 
-    // 9. 交易：买地图（原子性）
+    // 9. 交易：买地图（原子性双向交易）
+    const merchant = createNpcCharacter(world, runtime.timelineId, {
+      name: "流浪海商",
+      locationId: runtime.getPlayer()!.locationId,
+    });
+    merchant.inventory.push({ itemId: world.items[3].id, quantity: 1 });
+    await runtime.spawnCharacter(merchant);
+
     const tradeResult = await runtime.submit({
       type: "trade",
       actorId: playerId,
+      targetIds: [merchant.id],
       parameters: { giveGold: 60, receiveItems: [{ itemId: world.items[3].id, quantity: 1 }] },
     });
     expect(tradeResult.committed).toBe(true);

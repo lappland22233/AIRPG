@@ -23,6 +23,7 @@ Thumbs.db
 Desktop.ini
 
 # AI 助手本地配置与工作区数据（不进仓库）
+.agents/
 .codebuddy/
 .commandcode/
 .commandcode*/

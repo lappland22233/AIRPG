@@ -193,11 +193,74 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
   // 连通性提示（仅 warning）
   if (world.locations.length > 1 && world.connections.length === 0) {
     warn("connections", "多个地点之间没有连接，玩家将无法移动");
+  } else if (world.locations.length > 1) {
+    const spawnId = world.locations.find((l) => l.discoveredByDefault)?.id ?? world.locations[0]?.id;
+    if (spawnId) {
+      const reachable = new Set<string>([spawnId]);
+      const queue = [spawnId];
+      const connMap = new Map<string, string[]>();
+      for (const l of world.locations) connMap.set(l.id, []);
+      for (const conn of world.connections) {
+        if (connMap.has(conn.fromId)) connMap.get(conn.fromId)!.push(conn.toId);
+        if (conn.bidirectional && connMap.has(conn.toId)) connMap.get(conn.toId)!.push(conn.fromId);
+      }
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        for (const next of connMap.get(curr) ?? []) {
+          if (!reachable.has(next)) {
+            reachable.add(next);
+            queue.push(next);
+          }
+        }
+      }
+      const unreachable = world.locations.filter((l) => !reachable.has(l.id));
+      if (unreachable.length > 0) {
+        warn("locations", `以下地点从初始出生点无法到达（连通孤岛）：${unreachable.map((l) => l.name || l.id).join("、")}`);
+      }
+    }
+  }
+
+  // ---- 物品与配方 ----
+  const itemIds = collectIds(world.items ?? []);
+  if (itemIds.size !== (world.items?.length ?? 0)) err("items", "物品 ID 重复");
+  for (const item of world.items ?? []) {
+    if (item.currencyId && !currencyIds.has(item.currencyId)) {
+      err(`items.${item.id}`, `物品计价货币不存在：${item.currencyId}`);
+    }
+  }
+  for (const recipe of world.recipes ?? []) {
+    for (const mat of recipe.inputMaterials ?? []) {
+      if (!itemIds.has(mat.itemId)) err(`recipes.${recipe.id}`, `配方所需原料不存在：${mat.itemId}`);
+    }
+    for (const out of recipe.outputItems ?? []) {
+      if (!itemIds.has(out.itemId)) err(`recipes.${recipe.id}`, `配方产物不存在：${out.itemId}`);
+    }
   }
 
   // ---- 任务 ----
   const questIds = collectIds(world.quests);
   if (questIds.size !== world.quests.length) err("quests", "任务 ID 重复");
+
+  // 任务前置条件环路检测（DAG）
+  const questAdj = new Map<string, string[]>();
+  for (const q of world.quests) questAdj.set(q.id, [...q.prerequisites]);
+  const visitedQuest = new Map<string, "visiting" | "visited">();
+  for (const q of world.quests) {
+    if (!visitedQuest.has(q.id)) {
+      const dfs = (curr: string, path: string[]) => {
+        visitedQuest.set(curr, "visiting");
+        for (const pre of questAdj.get(curr) ?? []) {
+          if (visitedQuest.get(pre) === "visiting") {
+            err(`quests.${curr}`, `任务前置依赖构成环路死锁：${[...path, pre].join(" -> ")}`);
+          } else if (!visitedQuest.has(pre)) {
+            dfs(pre, [...path, pre]);
+          }
+        }
+        visitedQuest.set(curr, "visited");
+      };
+      dfs(q.id, [q.id]);
+    }
+  }
   for (const quest of world.quests) {
     if (quest.timeoutTurns !== undefined && (!Number.isSafeInteger(quest.timeoutTurns) || quest.timeoutTurns < 1)) err(`quests.${quest.id}.timeoutTurns`, "任务时限必须为安全范围内的正整数");
     for (const pre of quest.prerequisites) {
@@ -214,6 +277,11 @@ export function validateWorld(world: WorldDefinition): ValidationResult {
     if (quest.rewards.currencies) {
       for (const cur of Object.keys(quest.rewards.currencies)) {
         if (!currencyIds.has(cur)) err(`quests.${quest.id}`, `奖励货币不存在：${cur}`);
+      }
+    }
+    if (quest.rewards.items) {
+      for (const item of quest.rewards.items) {
+        if (!itemIds.has(item.itemId)) err(`quests.${quest.id}`, `奖励物品不存在：${item.itemId}`);
       }
     }
   }

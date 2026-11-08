@@ -1,18 +1,25 @@
 <script setup lang="ts">
+import { ref, toRef } from "vue";
 import { X, Keyboard } from "@lucide/vue";
+import { useFocusTrap } from "@/app/composables/useFocusTrap";
 
-defineProps<{
+const props = defineProps<{
   visible: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: "close"): void;
 }>();
+
+const modalCardRef = ref<HTMLElement | null>(null);
+useFocusTrap(modalCardRef, toRef(props, "visible"), {
+  onEscape: () => emit("close"),
+});
 </script>
 
 <template>
   <div v-if="visible" class="modal-overlay" role="dialog" aria-modal="true" aria-label="快捷键帮助" @click.self="emit('close')">
-    <div class="modal-card panel">
+    <div ref="modalCardRef" class="modal-card panel">
       <header class="modal-header">
         <h3><Keyboard :size="16" /> 全局键盘快捷键指南</h3>
         <button class="btn btn-ghost btn-sm" aria-label="关闭指南" @click="emit('close')">

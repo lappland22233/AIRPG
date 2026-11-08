@@ -15,6 +15,7 @@ import type {
   LocationDefinition,
   LocationRuntime,
   PromiseRecord,
+  QuestDefinition,
   QuestState,
   WorldDefinition,
   WorldId,
@@ -51,6 +52,8 @@ export interface GameState {
   dynamicConnections: LocationConnection[];
   /** 运行时由 AI（`ITEM_ADDED`）新增的物品定义：与 world.items 双写，叠加层随快照持久化 */
   dynamicItems: ItemDefinition[];
+  /** 运行时由 AI（`QUEST_ADDED`）新增的任务定义：与 world.quests 双写，叠加层随快照持久化 */
+  dynamicQuests: QuestDefinition[];
   /**
    * 队伍成员（角色 id，按加入顺序）。队伍成员会随玩家移动、参与战斗、可被召唤到身边。
    * 加入与离队一律经 `COMPANION_RECRUITED` / `COMPANION_DISMISSED` 事件归约写入。
@@ -69,6 +72,12 @@ export interface GameState {
   currentEndingId?: EntityId;
   /** 最近一次刷新周任务的周序号（WEEKLY_QUESTS_ROLLED 归约结果；缺省 = 尚未刷新） */
   weeklyWeekIndex?: number;
+  /** 开局世界基因种子（确定性多周目初态与演化基准） */
+  genesisSeed?: string;
+  /** 开局宏观环境变故标签（干旱、庆典、兽潮等） */
+  environmentConditions?: string[];
+  /** 进行中的阵营战争 */
+  activeWars?: Array<{ factionAId: string; factionBId: string; declaredAt: number }>;
 }
 
 export function createEmptyState(world: WorldDefinition, timelineId: TimelineId): GameState {
@@ -97,6 +106,7 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     dynamicLocations: [],
     dynamicConnections: [],
     dynamicItems: [],
+    dynamicQuests: [],
     party: [],
     pendingLoot: new Map(),
     factionRelations,
@@ -105,6 +115,8 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     turnCount: 0,
     lastEventSeq: 0,
     rulesetVersion: world.ruleset.version,
+    genesisSeed: undefined,
+    environmentConditions: [],
   };
 }
 
@@ -119,6 +131,7 @@ export function serializeState(state: GameState): SerializedGameState {
     addedLocations: state.dynamicLocations.map((l) => deepClone(l)),
     addedConnections: state.dynamicConnections.map((c) => deepClone(c)),
     addedItems: state.dynamicItems.map((i) => deepClone(i)),
+    addedQuests: state.dynamicQuests.map((q) => deepClone(q)),
     party: [...state.party],
     pendingLoot: [...state.pendingLoot.values()].map((drop) => deepClone(drop)),
     combatSession: state.combatSession ? deepClone(state.combatSession) : undefined,
@@ -131,6 +144,9 @@ export function serializeState(state: GameState): SerializedGameState {
     promises: state.promises.map((p) => deepClone(p)),
     currentEndingId: state.currentEndingId,
     weeklyWeekIndex: state.weeklyWeekIndex,
+    genesisSeed: state.genesisSeed,
+    environmentConditions: state.environmentConditions ? [...state.environmentConditions] : [],
+    activeWars: state.activeWars ? state.activeWars.map((w) => ({ ...w })) : [],
   };
 }
 
@@ -178,6 +194,16 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
     };
     state.dynamicItems = addedItems;
   }
+  // 动态新增任务：叠加回世界（去重：世界文档若已含同 id 则只补叠加层）
+  const addedQuests = serialized.addedQuests ?? [];
+  if (addedQuests.length > 0) {
+    const knownQuests = new Set(state.world.quests.map((q) => q.id));
+    state.world = {
+      ...state.world,
+      quests: [...state.world.quests, ...addedQuests.filter((q) => !knownQuests.has(q.id))],
+    };
+    state.dynamicQuests = addedQuests;
+  }
   state.party = [...(serialized.party ?? [])];
   for (const drop of serialized.pendingLoot ?? []) {
     if (!isLootDrop(drop) || state.pendingLoot.has(drop.id)) throw new Error("存档中的待领取战利品格式非法或标识重复");
@@ -195,6 +221,9 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
   state.rulesetVersion = serialized.rulesetVersion;
   state.currentEndingId = serialized.currentEndingId;
   state.weeklyWeekIndex = serialized.weeklyWeekIndex;
+  state.genesisSeed = serialized.genesisSeed;
+  state.environmentConditions = serialized.environmentConditions ? [...serialized.environmentConditions] : [];
+  state.activeWars = serialized.activeWars ? serialized.activeWars.map((w) => ({ ...w })) : [];
   return state;
 }
 
@@ -230,6 +259,7 @@ export function cloneGameState(state: GameState): GameState {
     dynamicLocations: [...state.dynamicLocations],
     dynamicConnections: [...state.dynamicConnections],
     dynamicItems: [...state.dynamicItems],
+    dynamicQuests: [...state.dynamicQuests],
     party: [...state.party],
     pendingLoot: new Map([...state.pendingLoot].map(([id, drop]) => [id, deepClone(drop)])),
     combatSession: state.combatSession ? deepClone(state.combatSession) : undefined,
@@ -242,6 +272,9 @@ export function cloneGameState(state: GameState): GameState {
     rulesetVersion: state.rulesetVersion,
     currentEndingId: state.currentEndingId,
     weeklyWeekIndex: state.weeklyWeekIndex,
+    genesisSeed: state.genesisSeed,
+    environmentConditions: state.environmentConditions ? [...state.environmentConditions] : [],
+    activeWars: state.activeWars ? state.activeWars.map((w) => ({ ...w })) : [],
   };
 }
 

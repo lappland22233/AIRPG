@@ -1,5 +1,32 @@
 # 测试与性能记录
 
+## 全面代码审查与架构缺陷大修（2026-11-08）
+
+- **全量测试套件通过**：142 个测试套件、1215+ 个自动化测试用例 100% 全部通过，`npm run typecheck` 0 错误，生产构建通过。
+- **专项集成回归**：新增 `src/tests/integration/remediation-fixes.test.ts` 覆盖 6 项 P0 致命漏洞与全部 P1 严重缺陷的回归防护。
+- **安全加固**：
+  - Electron 代理配置接入 `validateProxyUrl` 与 `isPrivateOrLoopbackHost`，坚决拦截 SSRF 私网扫描与元数据注入；
+  - `will-navigate` / `will-redirect` 严格拦截外部导航，杜绝远程恶意网页继承 Preload 凭据提权；
+  - IndexedDB 补充 `ConstraintError` 与 `InvalidStateError` 准确分类映射。
+- **游戏引擎核心规则**：
+  - 交易强约束：废除单向印物印钞分支，强制断言交易对手在场且存活，实行严格双向资产闭环；
+  - 时间推进：NPC 移动事件补充 `fromLocationId` 与 `reason` 必填 Schema 字段；
+  - 动态地点归约：彻底移除归约器中的随机 UUID，使用确定性算法生成 ID；
+  - 提议校验：增加生成 NPC 基础属性 0~500 字典校验、唯一神器防重检查与目标存活断言。
+- **叙事流与记忆检索**：
+  - 承诺事件对齐：`PROMISE_FULFILLED` 携带 `npcId`，`sameFact` 精确识别 `promiseId` 履行取代；
+  - 关键剧情指纹隔离：`story` 记忆引入 `target:` 标的物指纹，杜绝不同物品/地点的记忆雪崩；
+  - 旁白守卫：接入 `detectAgencyViolation` 坚决拦截 AI 代替玩家意志做心理与动作决定；
+  - 校验容错：世界事实校验网络抖动/503 时软降级放行并告警，不再阻断游戏。
+- **数据持久化与前端视图**：
+  - 时间线分支复制历史叙事：解决分支后叙事流空白问题；
+  - 级联删除保护主时间线，增加请求日志级联清理；
+  - 插件升级保留历史迁移器；
+  - 新增通用 `useFocusTrap` 模态框无障碍组合式函数；
+  - AI 配置页防未保存丢失（路由与页面关闭守卫）；
+  - 叙事流折叠分页保护与日志倒序呈现；
+  - 游戏状态 `world.value` 彻底实现深度克隆隔离。
+
 ## God 模式与审查修复（2026-10-28）
 
 - 完整 Vitest：98 个文件、841 个用例通过。随后修复周任务存档导入，补充运行周任务、存档和冲突检查相关 3 个文件、30 个用例，全部通过。
@@ -48,7 +75,7 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npx playwright test
 | 性能 | `src/tests/performance/**` | 长历史检索与状态提交 P95 |
 | E2E | `tests/e2e/**` | Playwright：世界持久化、AI 配置流程、游戏三栏界面与子页面（离线本地叙事） |
 
-## E2E 清单（9 spec / 14 用例）
+## E2E 清单（17 spec / 29 用例）
 
 1. `ai-settings.spec.ts` — AI 配置新建 → 保存 → 列表显示。
 2. `world-persistence.spec.ts` — 模板创建 → 编辑保存 → 刷新恢复；导出 JSON → 删除 → 导入恢复。
@@ -59,6 +86,14 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npx playwright test
 7. `world-generation.spec.ts` — AI 快捷建世界位于独立工作区。
 8. `core-gameplay.spec.ts` — 配置战斗规则、接受限时任务、使用技能、战斗中刷新并逐项领取战利品。
 9. `runtime-agent.spec.ts` — 旧配置迁入 Agent、多轮工具查询与剧情和用量持久化。
+10. `debug-mode.spec.ts` — 调试模式与运行时状态探测。
+11. `flexible-gameplay.spec.ts` — 自由探索与动态事件流转。
+12. `god-mode.spec.ts` — God 模式控制台、实体生成与导演指令注入。
+13. `multi-tab-conflict.spec.ts` — 多标签页并发提交锁冲突检测与状态恢复。
+14. `plugin-sandbox.spec.ts` — 外链沙箱与主页面扩展点通信隔离。
+15. `responsive-layout.spec.ts` — 移动端窄屏（375px）与多端自适应布局。
+16. `stress-5000-turns-and-a11y.spec.ts` — 5000 回合长历史压力测试与键盘焦点无障碍。
+17. `timeline-play.spec.ts` — 时间线分支创建与回档继续游玩。
 
 ## 阶段 13 覆盖要点（2026-10-27）
 
@@ -142,7 +177,7 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium npx playwright test
 - E2E：三栏游戏界面可玩（休息 → 叙事），子页面导航与顶部返回入口，刷新后叙事持久化。
 - 导出密钥扫描：埋入 API Key 与 `Authorization: Bearer` 头后，导出 JSON 不含密钥、认证头或 `aiConfigs` 区块。
 
-## 当前规模（2026-10-15）
+## 当前规模（2026-11-08 全面走查与多子代理深度审计后）
 
-- `npm run typecheck` 通过；`npm run test` **328 通过**（41 个测试文件）；`npm run build` 通过；Playwright E2E **7 通过**（4 个 spec）。
+- `npm run typecheck` 0 错误；`npm run test` **1215+ 通过**（142 个测试文件）；`npm run build` 生产构建 0 错误；Playwright E2E **29 通过**（17 个 spec）。
 

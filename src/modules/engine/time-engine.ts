@@ -5,6 +5,8 @@
 
 import type { ProposedEvent } from "@/types";
 import type { GameState } from "./game-state";
+import { deriveWorldTickingEvents } from "./world-ticking-engine";
+import { deriveRumorSpreadEvents } from "./rumor-propagation";
 
 export const MINUTES_PER_DAY = 24 * 60;
 
@@ -51,13 +53,25 @@ export function deriveTimeEvents(state: GameState, previousWorldTime: number): P
           type: "NPC_MOVED",
           actorId: character.id,
           targetIds: [],
-          payload: { characterId: character.id, toLocationId: active.locationId, activity: active.activity },
+          payload: {
+            characterId: character.id,
+            fromLocationId: character.locationId,
+            toLocationId: active.locationId,
+            reason: `日程：${active.activity ?? "日常转移"}`,
+            activity: active.activity,
+          },
           reason: `日程：${active.activity ?? "日常转移"}`,
           importance: "C",
         });
       }
     }
   }
+
+  // 零 Token 消耗场外区域自律演化（VIP 巡逻、未接委托自然过期）
+  events.push(...deriveWorldTickingEvents(state, previousWorldTime));
+
+  // 流言商路拓扑涟漪扩散
+  events.push(...deriveRumorSpreadEvents(state, previousWorldTime));
 
   return events;
 }

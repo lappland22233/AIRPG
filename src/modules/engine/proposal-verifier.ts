@@ -14,9 +14,15 @@
  * 失败隔离：复核失败只剔除单条（或超出上限的尾部）提议，绝不回滚玩家回合与叙事。
  */
 
-import type { ProposedEvent, TurnId } from "@/types";
-import { isSystemOnlyEvent } from "./event-catalog";
+import type { EventPermissionTier, ProposedEvent, TurnId } from "@/types";
+import { isSystemOnlyEvent, eventTierOf } from "./event-catalog";
 import { sha256Hex } from "@/db/checksum";
+
+export const PROPOSAL_PERMISSION_TIERS: readonly EventPermissionTier[] = ["auto", "conditional", "confirm", "restricted"] as const;
+
+export function classifyProposalTier(event: ProposedEvent): EventPermissionTier {
+  return eventTierOf(event);
+}
 /**
  * 载荷领域引用键（按事件类型选取，避免同名字段在无关事件里被误判）：
  * - item：物品定义；instance：物品实例（装备/消耗必须指向真实实例，防「凭空造物」）；
@@ -55,9 +61,9 @@ export function checkReferences(event: ProposedEvent, state: GameState): string 
       return `载荷引用了不存在的对象（${key}）：${value}`;
     }
   }
-  // 任务引用
+  // 任务引用（QUEST_ADDED 动态新增任务本身除外）
   const questId = event.payload.questId;
-  if (typeof questId === "string" && questId && !state.quests.has(questId)) {
+  if (event.type !== "QUEST_ADDED" && typeof questId === "string" && questId && !state.quests.has(questId)) {
     return `载荷引用了不存在的任务：${questId}`;
   }
   // 领域引用（按事件类型）
@@ -173,6 +179,8 @@ const MAX_ADDED_NPC_DESCRIPTION_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_
 const MAX_ADDED_NPC_PERSONALITY_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_NPC_PERSONALITY;
 const MAX_ADDED_ITEM_NAME_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_ITEM_NAME;
 const MAX_ADDED_ITEM_DESCRIPTION_LENGTH = ENGINE_CONSTANTS.STRUCTURAL_LIMITS.MAX_ITEM_DESCRIPTION;
+const MAX_ADDED_QUEST_TITLE_LENGTH = 60;
+const MAX_ADDED_QUEST_DESCRIPTION_LENGTH = 1000;
 const ITEM_RARITIES: ReadonlySet<string> = new Set(["common", "uncommon", "rare", "epic", "legendary", "unique"]);
 /** 召唤队友的最长集结时间（分钟） */
 const MAX_SUMMON_MINUTES = 240;
@@ -301,6 +309,15 @@ function verifySpawnSnapshot(event: ProposedEvent, state: GameState): VerifyResu
       return fail(`生成角色的 ${key} 非法：${String(spawned[key])}`);
     }
   }
+  const baseAttrs = spawned.baseAttributes;
+  if (baseAttrs && typeof baseAttrs === "object") {
+    for (const [attr, val] of Object.entries(baseAttrs as Record<string, unknown>)) {
+      const num = Number(val);
+      if (!Number.isFinite(num) || num < 0 || num > 500) {
+        return fail(`生成角色的基础属性 ${attr} 越界（${String(val)}，允许 0~500）`);
+      }
+    }
+  }
   const currencies = spawned.currencies;
   if (currencies && typeof currencies === "object") {
     for (const [currencyId, value] of Object.entries(currencies as Record<string, unknown>)) {
@@ -327,6 +344,13 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (!Number.isFinite(quantity) || quantity <= 0) return fail(`物品数量非法：${String(p.quantity)}`);
       const maxStack = def.maxStack ?? 99;
       if (quantity > maxStack) return fail(`物品数量超过堆叠上限（${quantity} > ${maxStack}）：${itemId}`);
+      if (event.type === "ITEM_ACQUIRED" && def.unique) {
+        for (const char of state.characters.values()) {
+          if (char.inventory.some((s) => s.itemId === itemId) || Object.values(char.equipment).includes(itemId)) {
+            return fail(`唯一物品已存在，不能重复生成：${def.name}（${itemId}）`);
+          }
+        }
+      }
       return OK;
     }
     case "NPC_LEARNED_FACT": {
@@ -388,6 +412,37 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       }
       const rarity = String(p.rarity ?? "");
       if (rarity && !ITEM_RARITIES.has(rarity)) return fail(`新物品稀有度非法：${rarity}`);
+      return OK;
+    }
+    case "QUEST_ADDED": {
+      const questId = String(p.questId ?? "");
+      if (!LOCATION_ID_RE.test(questId)) return fail(`新任务 id 非法：${questId || "(空)"}`);
+      if (state.quests.has(questId) || state.world.quests.some((q) => q.id === questId)) {
+        return fail(`任务已存在：${questId}`);
+      }
+      const title = String(p.title ?? "").trim();
+      if (!title) return fail("新任务缺少标题");
+      if (title.length > MAX_ADDED_QUEST_TITLE_LENGTH) {
+        return fail(`新任务标题过长（>${MAX_ADDED_QUEST_TITLE_LENGTH} 字）`);
+      }
+      const description = String(p.description ?? "").trim();
+      if (!description) return fail(`新任务「${title}」缺少描述`);
+      if (description.length > MAX_ADDED_QUEST_DESCRIPTION_LENGTH) {
+        return fail(`新任务「${title}」描述过长（>${MAX_ADDED_QUEST_DESCRIPTION_LENGTH} 字）`);
+      }
+      if (p.issuerNpcId && !state.characters.has(String(p.issuerNpcId))) {
+        return fail(`发布任务的 NPC 不存在：${String(p.issuerNpcId)}`);
+      }
+      const rewards = (p.rewards ?? {}) as Record<string, unknown>;
+      const exp = Number(rewards.exp ?? 0);
+      if (exp > 500) return fail(`新任务经验报酬超出上限（${exp} > 500）`);
+      const gold = Number(rewards.gold ?? 0);
+      if (gold > 1000) return fail(`新任务金币报酬超出上限（${gold} > 1000）`);
+      const items = Array.isArray(rewards.itemTemplateIds) ? rewards.itemTemplateIds : [];
+      if (items.length > 3) return fail("新任务奖励物品数量超出上限（>3）");
+      for (const itemId of items) {
+        if (!state.world.items.some((i) => i.id === itemId)) return fail(`奖励物品不存在：${itemId}`);
+      }
       return OK;
     }
     case "COMPANION_RECRUITED": {
@@ -681,7 +736,22 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       if (String(p.subjectId) === String(p.targetId)) {
         return fail("关系变动不允许指向自己（subjectId 与 targetId 相同）");
       }
+      const targetChar = state.characters.get(String(p.targetId));
+      if (targetChar && !targetChar.alive) {
+        return fail(`不能对已死亡角色调整关系：${targetChar.name}`);
+      }
       // 宽进严出：超限钳制到单条上限（返回副本，不修改入参）
+      if (Math.abs(delta) > MAX_RELATION_DELTA) {
+        return patched(event, { delta: Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta)) });
+      }
+      return OK;
+    }
+    case "NPC_OPINION_SHIFTED": {
+      const delta = Number(p.delta);
+      if (!Number.isFinite(delta)) return fail(`评价变动数值非法：${String(p.delta)}`);
+      if (String(p.fromNpcId) === String(p.toTargetId)) {
+        return fail("评价变动不允许指向自己（fromNpcId 与 toTargetId 相同）");
+      }
       if (Math.abs(delta) > MAX_RELATION_DELTA) {
         return patched(event, { delta: Math.max(-MAX_RELATION_DELTA, Math.min(MAX_RELATION_DELTA, delta)) });
       }
@@ -694,6 +764,10 @@ function verifyTypeGuard(event: ProposedEvent, state: GameState): VerifyResult {
       // 禁自关系：好感度必须指向另一个角色
       if (String(p.subjectId) === String(p.targetId)) {
         return fail("好感度变动不允许指向自己（subjectId 与 targetId 相同）");
+      }
+      const targetChar = state.characters.get(String(p.targetId));
+      if (targetChar && !targetChar.alive) {
+        return fail(`不能对已死亡角色调整好感度：${targetChar.name}`);
       }
       // 宽进严出：超限钳制到单条上限（返回副本，不修改入参）
       if (Math.abs(delta) > MAX_RELATION_DELTA) {
@@ -806,6 +880,11 @@ export function verifyProposalEvent(event: ProposedEvent, state: GameState): Ver
   // 0. 阶段六：系统专属内部事件禁令（AI 绝不得直接提议规则变更、系统结算等）
   if (isSystemOnlyEvent(event.type)) {
     return fail(`事件类型 ${event.type} 为系统专属内部事件，系统事件不可由 AI 提议`);
+  }
+  // 0.1 权限层级判定：restricted 级别事件一律拦截
+  const tier = eventTierOf(event);
+  if (tier === "restricted") {
+    return fail(`事件类型 ${event.type} 属于受限级别（restricted），禁止 AI 提议`);
   }
   // 1. 引用再校验：以落地时刻状态为准，AI 响应时的引用可能已失效
   const refError = checkReferences(event, state);

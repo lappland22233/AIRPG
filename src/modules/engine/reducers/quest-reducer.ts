@@ -1,7 +1,8 @@
-import type { GameEvent, QuestDefinition } from "@/types";
+import type { GameEvent, ObjectiveDefinition, ObjectiveType, QuestDefinition, QuestStageDefinition } from "@/types";
 import { canTransition } from "../quest-transitions";
 import { objectivesOf } from "../quest-engine";
 import type { GameState } from "../game-state";
+import { uuid } from "@/db/uuid";
 
 export function applyQuestEvent(state: GameState, event: GameEvent): boolean {
   const p = event.payload;
@@ -94,9 +95,10 @@ export function applyQuestEvent(state: GameState, event: GameEvent): boolean {
     case "QUEST_FAILED": {
       const quest = state.quests.get(String(p.questId));
       if (quest) {
+        const fromStatus = quest.status;
         quest.status = "failed";
         quest.updatedAt = state.worldTime;
-        quest.history.push({ from: "active", to: "failed", at: state.worldTime, eventId: event.id, note: String(p.reason ?? "") });
+        quest.history.push({ from: fromStatus, to: "failed", at: state.worldTime, eventId: event.id, note: String(p.reason ?? "") });
       }
       return true;
     }
@@ -107,6 +109,115 @@ export function applyQuestEvent(state: GameState, event: GameEvent): boolean {
         quest.updatedAt = state.worldTime;
         quest.history.push({ from: "active", to: "abandoned", at: state.worldTime, eventId: event.id });
       }
+      return true;
+    }
+    case "QUEST_ADDED": {
+      const questId = String(p.questId);
+      if (!questId || state.quests.has(questId)) return true;
+      const title = String(p.title ?? "未命名任务");
+      const description = String(p.description ?? "");
+      const category = (p.category ?? "side") as "side" | "emergent" | "bounty";
+      const issuerNpcId = p.issuerNpcId ? String(p.issuerNpcId) : undefined;
+      const targetLocationId = p.targetLocationId ? String(p.targetLocationId) : undefined;
+      const stagesRaw = Array.isArray(p.stages) ? p.stages : [];
+      const objectivesRaw = Array.isArray(p.objectives) ? p.objectives : [];
+      const rewardsRaw = (p.rewards ?? {}) as Record<string, unknown>;
+
+      const stages: QuestStageDefinition[] = stagesRaw.length > 0
+        ? stagesRaw.map((s: any, idx: number) => ({
+            stageIndex: typeof s.stageIndex === "number" ? s.stageIndex : typeof s.stage === "number" ? s.stage : idx,
+            title: String(s.title ?? `阶段 ${idx + 1}`),
+            description: String(s.description ?? `阶段 ${idx}`),
+            objectives: Array.isArray(s.objectives) ? s.objectives.map((o: any, oIdx: number) => ({
+              objectiveId: String(o.objectiveId ?? o.id ?? `${event.id}:s${idx}:obj:${oIdx}`),
+              description: String(o.description ?? ""),
+              type: (o.type ?? o.kind ?? "custom") as ObjectiveType,
+              targetId: o.targetId ?? o.target,
+              required: Number(o.required ?? o.count ?? 1),
+            })) : [],
+          }))
+        : [{
+            stageIndex: 0,
+            title: title,
+            description,
+            objectives: objectivesRaw.map((o: any, oIdx: number) => ({
+              objectiveId: String(o.objectiveId ?? o.id ?? `${event.id}:obj:${oIdx}`),
+              description: String(o.description ?? ""),
+              type: (o.type ?? o.kind ?? "custom") as ObjectiveType,
+              targetId: o.targetId ?? o.target,
+              required: Number(o.required ?? o.count ?? 1),
+            })),
+          }];
+
+      const allObjectives: ObjectiveDefinition[] = stages.flatMap((s) => s.objectives);
+
+      const definition: QuestDefinition = (p.definition as QuestDefinition) ?? {
+        id: questId,
+        title,
+        description,
+        type: "side",
+        category,
+        issuerNpcId,
+        repeatable: false,
+        prerequisites: [],
+        stages,
+        objectives: allObjectives,
+        successConditions: (p.successConditions as any) ?? [
+          { kind: "questObjectivesCompleted", questId } as any,
+        ],
+        failureConditions: (p.failureConditions as any) ?? [],
+        rewards: {
+          exp: Number(rewardsRaw.exp ?? 50),
+          currencies: rewardsRaw.gold ? { gold: Number(rewardsRaw.gold) } : {},
+          items: Array.isArray(rewardsRaw.itemTemplateIds)
+            ? rewardsRaw.itemTemplateIds.map((itemId) => ({ itemId: String(itemId), quantity: 1 }))
+            : [],
+        },
+        relatedCharacters: issuerNpcId ? [issuerNpcId] : [],
+        relatedLocations: targetLocationId ? [targetLocationId] : [],
+      };
+
+      // 双写机制：更新 dynamicQuests 与 world.quests
+      if (!state.world.quests.some((q) => q.id === questId)) {
+        state.world = {
+          ...state.world,
+          quests: [...state.world.quests, definition],
+        };
+      }
+      if (!state.dynamicQuests.some((q) => q.id === questId)) {
+        state.dynamicQuests.push(definition);
+      }
+
+      // 初始化 QuestState（状态为 available，等待玩家接取或已自动确认）
+      const at = state.worldTime;
+      const initialStatus = p.autoAccept === true ? "active" : "available";
+      state.quests.set(questId, {
+        id: questId,
+        definitionId: questId,
+        worldId: state.worldId,
+        timelineId: state.timelineId,
+        title,
+        type: "side",
+        status: initialStatus,
+        stage: 0,
+        objectives: allObjectives.map((o) => ({
+          objectiveId: o.objectiveId,
+          description: o.description,
+          type: o.type,
+          targetId: o.targetId,
+          required: o.required,
+          current: 0,
+          completed: false,
+        })),
+        createdAt: at,
+        updatedAt: at,
+        history: [{ from: null, to: initialStatus, at, eventId: event.id, note: "AI 动态任务生成" }],
+        relatedCharacters: definition.relatedCharacters,
+        relatedLocations: definition.relatedLocations,
+        repeatCount: 0,
+        rewardsClaimed: false,
+      });
+
       return true;
     }
     case "WEEKLY_QUEST_ASSIGNED": {

@@ -15,7 +15,9 @@ export type ConflictKind =
   | "character_not_at_location"
   | "time_not_allowed"
   | "promise_unfulfilled"
-  | "irreversible_conflict";
+  | "irreversible_conflict"
+  | "geopolitical_conflict"
+  | "location_state_conflict";
 
 export interface Conflict {
   kind: ConflictKind;
@@ -227,6 +229,55 @@ export function checkConflicts(response: AIStoryResponse, state: GameState): Con
       conflicts.push({
         kind: "promise_unfulfilled",
         detail: `承诺「${promise.description.slice(0, 30)}」仍待履行，叙述却声称已完成`,
+        action: "revise",
+      });
+    }
+  }
+
+  // 9. 地缘阵营交战状态检查：若两阵营处于 activeWars，叙述或连续性声明不得违背事实声称二者和平修好或结盟
+  if (state.activeWars && state.activeWars.length > 0) {
+    const fullText = [
+      response.narration,
+      ...(response.dialogue ?? []).map((d) => d.text),
+      ...(response.continuityNotes ?? []).map((n) => n.claim),
+    ].join(" ");
+
+    const peaceClaimRegex = /(?<!(?:未|没|尚未|无法|绝不|没有|并非|打破|结束)\s*)(和平共处|世代交好|结盟友好|停战和解|友好结盟|永结同好|亲密无间)/;
+
+    for (const war of state.activeWars) {
+      const factionA = state.world.factions.find((f) => f.id === war.factionAId);
+      const factionB = state.world.factions.find((f) => f.id === war.factionBId);
+      const nameA = factionA?.name ?? war.factionAId;
+      const nameB = factionB?.name ?? war.factionBId;
+
+      const mentionsA = fullText.includes(nameA) || fullText.includes(war.factionAId);
+      const mentionsB = fullText.includes(nameB) || fullText.includes(war.factionBId);
+
+      if (mentionsA && mentionsB && peaceClaimRegex.test(fullText)) {
+        conflicts.push({
+          kind: "geopolitical_conflict",
+          detail: `阵营「${nameA}」与「${nameB}」当前处于正式战争状态（activeWars），叙述声称双方和平共处或结盟`,
+          action: "revise",
+        });
+      }
+    }
+  }
+
+  // 10. 地点宏观状态冲突检查：封锁/围城状态下，不得声称城镇城门大开通行无阻或平安祥和
+  const playerLocRuntime = player?.locationId ? state.locationRuntime.get(player.locationId) : undefined;
+  if (playerLocRuntime && (playerLocRuntime.status === "quarantined" || playerLocRuntime.status === "besieged")) {
+    const fullText = [
+      response.narration,
+      ...(response.dialogue ?? []).map((d) => d.text),
+      ...(response.continuityNotes ?? []).map((n) => n.claim),
+    ].join(" ");
+
+    const openNormalClaimRegex = /(?<!(?:未|没|并非|绝非|难以)\s*)(城门大开|自由出入|商路畅通无阻|平安祥和没有任何战乱|安宁繁荣毫无戒备)/;
+    if (openNormalClaimRegex.test(fullText)) {
+      const statusDesc = playerLocRuntime.status === "quarantined" ? "封锁隔离 (quarantined)" : "重兵围城 (besieged)";
+      conflicts.push({
+        kind: "location_state_conflict",
+        detail: `当前地点「${location?.name ?? player?.locationId}」处于${statusDesc}状态，叙述声称城门大开或平安无事`,
         action: "revise",
       });
     }

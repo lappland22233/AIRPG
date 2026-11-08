@@ -175,10 +175,18 @@ describe("GameRuntime 回合管道", () => {
     const player = runtime.getPlayer()!;
     player.currencies[gold] = 10;
     const potion = world.items.find((i) => i.name === "治疗药水")!;
+    const merchant = createNpcCharacter(world, runtime.timelineId, {
+      id: "merchant-1",
+      name: "商人",
+      locationId: world.locations[0].id,
+    });
+    merchant.inventory.push({ itemId: potion.id, quantity: 10 });
+    runtime.getState().characters.set(merchant.id, merchant);
     await expect(
       runtime.submit({
         type: "trade",
         actorId: playerId,
+        targetIds: [merchant.id],
         parameters: { giveGold: 999, receiveItems: [{ itemId: potion.id, quantity: 1 }] },
       }),
     ).rejects.toThrow(/货币不足/);
@@ -191,14 +199,22 @@ describe("GameRuntime 回合管道", () => {
   it("交易成功：金币与物品同时变更", async () => {
     const gold = world.currencies[0].id;
     const potion = world.items.find((i) => i.name === "治疗药水")!;
+    const merchant = createNpcCharacter(world, runtime.timelineId, {
+      id: "merchant-1",
+      name: "商人",
+      locationId: world.locations[0].id,
+    });
+    merchant.inventory.push({ itemId: potion.id, quantity: 10 });
+    runtime.getState().characters.set(merchant.id, merchant);
     const result = await runtime.submit({
       type: "trade",
       actorId: playerId,
+      targetIds: [merchant.id],
       parameters: { giveGold: 25, receiveItems: [{ itemId: potion.id, quantity: 2 }] },
     });
     expect(result.committed).toBe(true);
     const player = runtime.getPlayer()!;
-    expect(player.currencies[gold]).toBe(75);
+    expect(player.currencies[gold]).toBe(50);
     expect(countInInventory(player, potion.id)).toBe(2);
   });
 

@@ -68,11 +68,16 @@ export class AgentBudget {
     return step;
   }
   account(usage: TokenUsage | undefined, estimate: number): void {
-    // C14：供应商**完整**报告用量时多退少补——actual<estimate 退还预扣差额，actual>estimate 补扣。
-    // 用量缺失（含只报 prompt 或只报 completion 一半）时保守保留预扣，避免低估预算导致超额请求。
+    // 完整报告用量（含 promptTokens 与 completionTokens）时多退少补；缺 completionTokens 则保守保留
     if (usage?.promptTokens === undefined || usage?.completionTokens === undefined) return;
     const actual = usage.promptTokens + usage.completionTokens;
     this.tokens += actual - estimate;
+  }
+  remainingTokens(): number {
+    return Math.max(0, this.limits.maxTotalTokens - this.tokens);
+  }
+  refund(tokens: number): void {
+    this.tokens = Math.max(0, this.tokens - tokens);
   }
   claimTool(signal?: AbortSignal): void {
     this.check(signal);
@@ -225,9 +230,15 @@ export async function runAgent(input: {
     budget.check(input.signal);
     if (error) {
       if (native && error.type === "unsupported_param") {
-        nativeCapabilities.set(capabilityKey, false); native = false; setMessages(); continue;
+        nativeCapabilities.set(capabilityKey, false); native = false; setMessages();
+        if (!usage) budget.refund(inputTokens + maxTokens);
+        continue;
       }
-      if (["http_429", "http_5xx", "network", "timeout"].includes(error.type) && networkRetries++ < 1) continue;
+      if (["http_429", "http_5xx", "network", "timeout"].includes(error.type) && networkRetries++ < 1) {
+        if (!usage) budget.refund(inputTokens + maxTokens);
+        continue;
+      }
+      if (!usage) budget.refund(inputTokens + maxTokens);
       throw error;
     }
     if (native) nativeCapabilities.set(capabilityKey, true);

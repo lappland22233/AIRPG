@@ -78,7 +78,7 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
       state.dynamicLocations = [...state.dynamicLocations, location];
       state.dynamicConnections = [...state.dynamicConnections, connection];
       state.locationRuntime.set(id, {
-        id: uuid(), worldId: state.worldId, timelineId: state.timelineId, locationId: id,
+        id: `loc-rt-${id}`, worldId: state.worldId, timelineId: state.timelineId, locationId: id,
         discovered: true, visitedCount: 1, lastVisitedAt: state.worldTime, occurredEventIds: [event.id],
       });
       player.locationId = id;
@@ -136,7 +136,7 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
       state.dynamicLocations = [...state.dynamicLocations, location];
       state.dynamicConnections = [...state.dynamicConnections, connection];
       state.locationRuntime.set(location.id, {
-        id: uuid(),
+        id: `loc-rt-${location.id}`,
         worldId: state.worldId,
         timelineId: state.timelineId,
         locationId: location.id,
@@ -237,6 +237,29 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
       }
       return true;
     }
+    case "POI_INTERACTED": {
+      const locationId = String(p.locationId);
+      const poiId = String(p.poiId);
+      const location = state.world.locations.find((l) => l.id === locationId);
+      if (location && location.pointsOfInterest) {
+        const poi = location.pointsOfInterest.find((item) => item.id === poiId);
+        if (poi && p.result === "success") {
+          poi.isDepleted = true;
+        }
+      }
+      const rt = state.locationRuntime.get(locationId);
+      if (rt && p.result === "success") {
+        if (!rt.depletedPoiIds) rt.depletedPoiIds = [];
+        if (!rt.depletedPoiIds.includes(poiId)) {
+          rt.depletedPoiIds.push(poiId);
+        }
+        rt.occurredEventIds.push(event.id);
+      }
+      return true;
+    }
+    case "TRAVEL_ENCOUNTER_TRIGGERED": {
+      return true;
+    }
     case "PLAYER_INTENT_DECLARED":
     case "CHARACTER_TALKED":
       // 无状态变化（叙事类事件；任务目标推导见 quest-engine）
@@ -247,6 +270,74 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
     }
     case "ENDING_TRIGGERED": {
       state.currentEndingId = String(p.endingId);
+      return true;
+    }
+    case "FACTION_WAR_DECLARED": {
+      const factionAId = String(p.factionAId);
+      const factionBId = String(p.factionBId);
+      state.activeWars = [
+        ...(state.activeWars ?? []),
+        { factionAId, factionBId, declaredAt: state.worldTime },
+      ];
+      if (p.battlegroundLocationId) {
+        const bgId = String(p.battlegroundLocationId);
+        const bgRt = state.locationRuntime.get(bgId);
+        if (bgRt) {
+          bgRt.status = "besieged";
+          bgRt.travelTimeMultiplier = 2;
+        }
+      }
+      return true;
+    }
+    case "LOCATION_STATE_CHANGED": {
+      const locationId = String(p.locationId);
+      const rt = state.locationRuntime.get(locationId);
+      if (rt) {
+        rt.status = p.newState as any;
+        if (p.priceMultiplier !== undefined) rt.priceMultiplier = Number(p.priceMultiplier);
+        if (p.travelTimeMultiplier !== undefined) rt.travelTimeMultiplier = Number(p.travelTimeMultiplier);
+      }
+      return true;
+    }
+    case "NPC_RELOCATED": {
+      const characterId = String(p.characterId);
+      const toLocationId = String(p.toLocationId);
+      const npc = state.characters.get(characterId);
+      if (npc && npc.kind === "npc") {
+        npc.locationId = toLocationId;
+        const rt = state.locationRuntime.get(toLocationId);
+        if (rt) {
+          rt.visitedCount += 1;
+          rt.occurredEventIds.push(event.id);
+        }
+      }
+      return true;
+    }
+    case "RUMOR_SPREAD": {
+      const factId = String(p.factId);
+      const toLocId = String(p.toLocationId);
+      const sourceEventId = String(p.sourceEventId ?? event.id);
+      const rt = state.locationRuntime.get(toLocId);
+      if (rt) {
+        rt.occurredEventIds.push(event.id);
+        if (!rt.activeRumors) {
+          rt.activeRumors = [factId];
+        } else if (!rt.activeRumors.includes(factId)) {
+          rt.activeRumors.push(factId);
+        }
+      }
+      for (const char of state.characters.values()) {
+        if (char.kind === "npc" && char.alive && char.locationId === toLocId) {
+          if (!char.knowledge.some((k) => k.factId === factId)) {
+            char.knowledge.push({
+              factId,
+              sourceEventId,
+              knowledgeKind: "rumor",
+              learnedAt: state.worldTime,
+            });
+          }
+        }
+      }
       return true;
     }
     default:

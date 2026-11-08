@@ -65,10 +65,25 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
       type: "PROMISE_FULFILLED",
       actorId: player.id,
       targetIds: promise.npcId ? [promise.npcId] : [],
-      payload: { promiseId: promise.id, rewardGranted: true },
+      payload: { promiseId: promise.id, npcId: promise.npcId, rewardGranted: true },
       reason: "约定的条件已达成",
       importance: "B",
     });
+    // 若条件是收集类任务，达成时必须将对应数量的物品从玩家背包扣除交付
+    if (trigger.kind === "collect" && trigger.targetId) {
+      derived.push({
+        type: "ITEM_REMOVED",
+        actorId: player.id,
+        targetIds: promise.npcId ? [promise.npcId] : [],
+        payload: {
+          itemId: trigger.targetId,
+          quantity: trigger.required ?? 1,
+          reason: "履行承诺交付物品",
+        },
+        reason: "交付约定的任务物品",
+        importance: "A",
+      });
+    }
     for (const reward of promise.rewardItems ?? []) {
       derived.push({
         type: "ITEM_ACQUIRED",

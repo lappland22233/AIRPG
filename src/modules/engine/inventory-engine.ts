@@ -281,13 +281,16 @@ export function buildTradeEvents(
   options?: { useQuotedPrices?: boolean },
 ): ProposedEvent[] {
   const c = characterOf(state, characterId);
-  const other = counterparty ? state.characters.get(counterparty) : undefined;
-  if (other?.id === characterId) throw new EngineRuleError("不能与自己交易");
+  if (!counterparty) throw new EngineRuleError("交易缺少目标对象");
+  const other = state.characters.get(counterparty);
+  if (!other) throw new EngineRuleError(`交易对象不存在：${counterparty}`);
+  if (!other.alive) throw new EngineRuleError(`不能与已死亡的角色交易：${other.name}`);
+  if (other.locationId !== c.locationId) throw new EngineRuleError(`交易对象不在当前地点：${other.name}`);
+  if (other.id === characterId) throw new EngineRuleError("不能与自己交易");
   const currencyId = currencyIdOf(state);
   const events: ProposedEvent[] = [];
-  // counterparty 传角色 id 时展示角色名（找不到则原样展示，向后兼容直接传名字的调用方）
-  const counterpartyLabel = counterparty ? (state.characters.get(counterparty)?.name ?? counterparty) : undefined;
-  const reason = counterpartyLabel ? `与 ${counterpartyLabel} 交易` : "交易";
+  const counterpartyLabel = other.name ?? counterparty;
+  const reason = `与 ${counterpartyLabel} 交易`;
 
   // ---- 定价接管（economy/pricing）：覆写 giveGold / receiveGold，reason 注明折扣文案 ----
   const priced = options?.useQuotedPrices ? null : priceTradeTerms(state, characterId, counterparty, terms);
@@ -353,8 +356,7 @@ export function buildTradeEvents(
       importance: "B",
     });
   }
-  if (other) transferItems(c, other, terms.giveItems ?? []);
-  else for (const item of terms.giveItems ?? []) events.push(...buildRemoveEvents(state, characterId, item.itemId, item.quantity, tradeReason));
+  transferItems(c, other, terms.giveItems ?? []);
   if (receiveGold > 0) {
     events.push({
       type: "GOLD_CHANGED",
@@ -364,12 +366,9 @@ export function buildTradeEvents(
       importance: "B",
     });
   }
-  if (other) transferItems(other, c, terms.receiveItems ?? []);
-  else for (const item of terms.receiveItems ?? []) events.push(...buildAcquireEvents(state, characterId, item.itemId, item.quantity, tradeReason));
-  if (other) {
-    if (giveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: giveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold }, reason: tradeReason, importance: "B" });
-    if (receiveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: -receiveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold - receiveGold }, reason: tradeReason, importance: "B" });
-  }
+  transferItems(other, c, terms.receiveItems ?? []);
+  if (giveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: giveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold }, reason: tradeReason, importance: "B" });
+  if (receiveGold > 0) events.push({ type: "GOLD_CHANGED", actorId: other.id, payload: { currencyId, delta: -receiveGold, reason: tradeReason, balanceAfter: (other.currencies[currencyId] ?? 0) + giveGold - receiveGold }, reason: tradeReason, importance: "B" });
   return events;
 }
 

@@ -17,6 +17,14 @@ export class RequestLogsRepository extends BaseRepository<RequestLog> {
     return logs.sort((a, b) => b.createdAt - a.createdAt).slice(0, limit);
   }
 
+  async byWorld(worldId: string): Promise<RequestLog[]> {
+    return this.byIndex("worldId_createdAt", IDBKeyRange.bound([worldId, -Infinity], [worldId, Infinity]));
+  }
+
+  async byTimeline(timelineId: string): Promise<RequestLog[]> {
+    return this.byIndex("timelineId", timelineId);
+  }
+
   async pruneToByteLimit(
     maxBytes: number,
     sizeOf: (log: RequestLog) => number,

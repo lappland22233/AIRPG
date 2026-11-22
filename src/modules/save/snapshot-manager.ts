@@ -1,3 +1,4 @@
+import { assertTimelineWrite, TIMELINE_WRITE_STORES, TimelineConflictError } from "@/db/timeline-write-fence";
 /**
  * 快照管理器：按策略（每 25 回合 / 重大事件 / 手动）创建权威状态快照。
  * 快照用于加速加载（快照 + 增量事件回放）与回档恢复。
@@ -11,11 +12,10 @@
 import { uuid } from "@/db/uuid";
 import { checksumOf, inferChecksumAlgorithm } from "@/db/checksum";
 import { deepClone } from "@/db/clone";
-import { isQuotaError, runInTransaction } from "@/db/indexed-db";
+import { isQuotaError, requestToPromise, runInTransaction } from "@/db/indexed-db";
 import type { GameEvent } from "@/types/events";
-import type { GameStateHead, Snapshot, TimelineId } from "@/types/save";
+import type { Snapshot, TimelineId } from "@/types/save";
 import { snapshotsRepository, type SnapshotMetadata } from "@/db/repositories/snapshots-repository";
-import { GameStatesRepository } from "@/db/repositories/game-states-repository";
 import { memoryService } from "@/modules/memory/memory-service";
 import type { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { notifyStorageWarning } from "./storage-events";
@@ -59,10 +59,8 @@ export async function createSnapshot(runtime: GameRuntime, trigger: Snapshot["tr
   const seq = state.lastEventSeq;
   if (seq <= 0) return null;
 
-  const latest = await snapshotsRepository.latest(runtime.timelineId);
-  // 同一 seq 的重复快照跳过（显式手动快照除外）
-  if (latest && latest.seq >= seq && trigger !== "manual") return latest;
-
+  const fence = runtime.committedFence;
+  if (fence.seq !== seq || !fence.eventId) throw new TimelineConflictError();
   const serialized = runtime.serialize();
   // 摘要必须在事务外算：`crypto.subtle.digest` 是普通 Promise，
   // 事务内 await 它会让 IndexedDB 提前提交（写入不再属于该事务）。
@@ -72,6 +70,7 @@ export async function createSnapshot(runtime: GameRuntime, trigger: Snapshot["tr
     worldId: runtime.worldId,
     timelineId: runtime.timelineId,
     seq,
+    sourceEventId: fence.eventId,
     turnCount: state.turnCount,
     rulesetVersion: state.rulesetVersion,
     memoryIndexVersion: memoryService.index.Version,
@@ -82,18 +81,20 @@ export async function createSnapshot(runtime: GameRuntime, trigger: Snapshot["tr
     trigger,
   };
 
-  // 快照 put + 状态头读改写合并：单事务提交，且头合并遵循 transaction-engine 的
-  // 事务内合并模式 —— 另一个标签页刚写入的 turnCount/lastEventSeq 不会被整体覆盖。
-  const headId = GameStatesRepository.headId(runtime.worldId, runtime.timelineId);
-  await runInTransaction(["snapshots", "gameStates"], "readwrite", (tx) => {
-    tx.objectStore("snapshots").put(deepClone(snapshot));
-    const headStore = tx.objectStore("gameStates");
-    const headRequest = headStore.get(headId) as IDBRequest<GameStateHead | undefined>;
-    headRequest.onsuccess = () => {
-      const existing = headRequest.result;
-      if (!existing) return;
-      headStore.put({ ...existing, lastSnapshotId: snapshot.id, updatedAt: Date.now() });
-    };
+  const saved = await runInTransaction([...TIMELINE_WRITE_STORES, "snapshots"], "readwrite", async tx => {
+    const head = await assertTimelineWrite(tx, snapshot.worldId, snapshot.timelineId, fence);
+    if (!head || head.lastEventSeq !== seq) throw new TimelineConflictError();
+    const store = tx.objectStore("snapshots");
+    if (trigger !== "manual") {
+      const existing = await requestToPromise(store.index("timelineId_seq").getAll(
+        IDBKeyRange.only([snapshot.timelineId, seq]),
+      ) as IDBRequest<Snapshot[]>);
+      const sameEvent = existing.find(candidate => candidate.sourceEventId === snapshot.sourceEventId && candidate.checksum === checksum);
+      if (sameEvent) return sameEvent;
+    }
+    store.put(deepClone(snapshot));
+    tx.objectStore("gameStates").put({ ...head, lastSnapshotId: snapshot.id, updatedAt: Date.now() });
+    return snapshot;
   });
 
   // 裁剪放在事务外：它自己是一次读 + 一次批量删，且失败不应回滚刚写入的快照。
@@ -102,7 +103,7 @@ export async function createSnapshot(runtime: GameRuntime, trigger: Snapshot["tr
   } catch (error) {
     console.warn("[worldloom] 快照裁剪失败（已保留新快照）：", error);
   }
-  return snapshot;
+  return saved;
 }
 
 /** 快照裁剪参数 */

@@ -4,7 +4,6 @@
  */
 
 import { deepClone } from "@/db/clone";
-import { uuid } from "@/db/uuid";
 import type {
   CharacterState,
   EntityId,
@@ -83,15 +82,7 @@ export interface GameState {
 export function createEmptyState(world: WorldDefinition, timelineId: TimelineId): GameState {
   const locationRuntime = new Map<string, LocationRuntime>();
   for (const loc of world.locations) {
-    locationRuntime.set(loc.id, {
-      id: uuid(),
-      worldId: world.id,
-      timelineId,
-      locationId: loc.id,
-      discovered: loc.discoveredByDefault,
-      visitedCount: 0,
-      occurredEventIds: [],
-    });
+    locationRuntime.set(loc.id, defaultLocationRuntime(loc, world.id, timelineId));
   }
   const factionRelations: Record<string, number> = {};
   for (const faction of world.factions) factionRelations[faction.id] = faction.defaultRelation;
@@ -118,6 +109,43 @@ export function createEmptyState(world: WorldDefinition, timelineId: TimelineId)
     genesisSeed: undefined,
     environmentConditions: [],
   };
+}
+
+function defaultLocationRuntime(location: LocationDefinition, worldId: WorldId, timelineId: TimelineId): LocationRuntime {
+  return {
+    id: `loc-rt-${location.id}`,
+    worldId,
+    timelineId,
+    locationId: location.id,
+    discovered: location.discoveredByDefault,
+    visitedCount: 0,
+    occurredEventIds: [],
+  };
+}
+
+/** Preserve a legacy projection ID when no snapshot supplied the static location's identity. */
+export function adoptCachedStaticLocationIds(
+  state: GameState,
+  world: Pick<WorldDefinition, "locations">,
+  cached: readonly Pick<LocationRuntime, "id" | "locationId">[],
+  snapshotLocations: readonly Pick<LocationRuntime, "locationId">[] = [],
+): void {
+  const fromSnapshot = new Set(snapshotLocations.map((location) => location.locationId));
+  const cachedIds = new Map<string, string | undefined>();
+  for (const { id, locationId } of cached) {
+    if (!id || fromSnapshot.has(locationId)) continue;
+    // More than one candidate does not establish the previous identity.
+    cachedIds.set(locationId, cachedIds.has(locationId) ? undefined : id);
+  }
+  const occupied = new Set([...state.locationRuntime.values()].map((location) => location.id));
+  for (const { id: locationId } of world.locations) {
+    const location = state.locationRuntime.get(locationId);
+    const cachedId = cachedIds.get(locationId);
+    if (!location || !cachedId || occupied.has(cachedId)) continue;
+    occupied.delete(location.id);
+    occupied.add(cachedId);
+    location.id = cachedId;
+  }
 }
 
 /** 序列化（快照/导出用） */
@@ -173,15 +201,7 @@ export function deserializeState(serialized: SerializedGameState, world: WorldDe
   state.locationRuntime = new Map(serialized.locations.map((l) => [l.locationId, l]));
   for (const loc of state.world.locations) {
     if (!state.locationRuntime.has(loc.id)) {
-      state.locationRuntime.set(loc.id, {
-        id: uuid(),
-        worldId: world.id,
-        timelineId,
-        locationId: loc.id,
-        discovered: loc.discoveredByDefault,
-        visitedCount: 0,
-        occurredEventIds: [],
-      });
+      state.locationRuntime.set(loc.id, defaultLocationRuntime(loc, world.id, timelineId));
     }
   }
   // 动态新增物品：叠加回世界（去重：世界文档若已含同 id 则只补叠加层）

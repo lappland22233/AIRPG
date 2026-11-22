@@ -5,10 +5,25 @@
 import type { NarrativeEntry, TimelineId } from "@/types/save";
 import type { TurnId } from "@/types/common";
 import { BaseRepository } from "./base-repository";
+import { runInTransaction } from "../indexed-db";
+import { deepClone } from "../clone";
+import { assertTimelineWrite, hasTimelineSourceEvents, TIMELINE_WRITE_STORES, TimelineConflictError, type TimelineWriteFence } from "../timeline-write-fence";
 
 export class NarrativeHistoryRepository extends BaseRepository<NarrativeEntry> {
   constructor() {
     super("narrativeHistory");
+  }
+
+  override async put(entry: NarrativeEntry, guard?: { fence: TimelineWriteFence; signal?: AbortSignal }): Promise<void> {
+    if (!guard) return super.put(entry);
+    await runInTransaction([...TIMELINE_WRITE_STORES, "narrativeHistory"], "readwrite", async (tx) => {
+      await assertTimelineWrite(tx, entry.worldId, entry.timelineId, guard.fence);
+      if (entry.eventIds.length && !await hasTimelineSourceEvents(tx, entry.timelineId, entry.eventIds)) {
+        throw new TimelineConflictError();
+      }
+      guard.signal?.throwIfAborted();
+      tx.objectStore("narrativeHistory").put(deepClone(entry));
+    });
   }
 
   async byTimeline(timelineId: TimelineId): Promise<NarrativeEntry[]> {

@@ -1,4 +1,6 @@
 import { app, BrowserWindow, shell, ipcMain, session, safeStorage, net } from "electron";
+import type { IpcMainInvokeEvent } from "electron";
+import type { ProxyFetchRequest, ProxyFetchResponse, StreamEvent } from "./preload";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
@@ -87,15 +89,27 @@ function setupCSP(): void {
   });
 }
 
-// ─── AI 请求代理（主进程 net.fetch，支持流式 SSE） ───
-interface ProxyFetchRequest {
-  id: string;
-  url: string;
-  method: string;
-  headers: Record<string, string>;
-  body?: string;
+function isAppEntryUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+    if (devServerUrl) {
+      const entry = new URL(devServerUrl);
+      return url.origin === entry.origin && url.pathname === entry.pathname;
+    }
+    return url.protocol === "file:" && path.relative(path.join(__dirname, "../dist/index.html"), fileURLToPath(url)) === "";
+  } catch {
+    return false;
+  }
 }
 
+function isTrustedAppFrame(event: IpcMainInvokeEvent): boolean {
+  const frame = event.senderFrame;
+  return !!frame && event.sender === mainWindow?.webContents &&
+    frame === event.sender.mainFrame && isAppEntryUrl(frame.url);
+}
+
+// ─── AI 请求代理（主进程 net.fetch，支持流式 SSE） ───
 function parseHexIpv4(hexStr: string): string | null {
   const parts = hexStr.split(":");
   if (parts.length === 2) {
@@ -150,103 +164,111 @@ function validateProxyUrl(url: string): boolean {
 }
 
 function setupFetchProxy(): void {
-  // 非流式请求：invoke 直接返回结果
-  ipcMain.handle("ai:fetch", async (_event, request: ProxyFetchRequest) => {
-    if (!validateProxyUrl(request.url)) {
-      return { ok: false, error: "URL 协议不合法，仅允许 http/https" };
-    }
-    try {
-      const response = await net.fetch(request.url, {
-        method: request.method,
-        headers: request.headers,
-        body: request.body,
-        redirect: "error", // 拦截一切 30x 跳转，杜绝重定向逃逸至私网
-      });
-      const body = await response.text();
-      const responseHeaders: Record<string, string> = {};
-      response.headers.forEach((value, key) => { responseHeaders[key] = value; });
-      return { ok: true, status: response.status, statusText: response.statusText, headers: responseHeaders, body };
-    } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    }
-  });
+  const activeRequests = new Map<string, AbortController>();
+  const defaultTimeoutMs = 120_000;
+  const requestKey = (event: IpcMainInvokeEvent, id: string) =>
+    `${event.sender.id}:${event.senderFrame?.processId}:${event.senderFrame?.routingId}:${id}`;
 
-  // 中止流式请求控制器表
-  const abortControllers = new Map<string, AbortController>();
-
-  // 流式请求：通过 webContents.send 分片推送 SSE 数据
-  ipcMain.handle("ai:fetchStream", async (event, request: ProxyFetchRequest) => {
-    if (!validateProxyUrl(request.url)) {
-      return { ok: false, error: "URL 协议不合法，仅允许 http/https" };
+  async function handleFetch(event: IpcMainInvokeEvent, request: ProxyFetchRequest, stream: boolean): Promise<ProxyFetchResponse> {
+    const frame = event.senderFrame;
+    if (!frame || !isTrustedAppFrame(event) || !request?.id || !validateProxyUrl(request.url)) {
+      return { ok: false, error: "AI 请求或服务地址无效" };
     }
-    const sender = event.sender;
-    const channelId = `ai:stream:${request.id}`;
+    const key = requestKey(event, request.id);
+    if (activeRequests.has(key)) return { ok: false, error: "AI 请求已在执行" };
+
     const controller = new AbortController();
-    abortControllers.set(request.id, controller);
+    activeRequests.set(key, controller);
+    const { signal } = controller;
+    const sender = event.sender;
+    const onSenderGone = () => controller.abort();
+    sender.once("destroyed", onSenderGone);
+    sender.once("render-process-gone", onSenderGone);
+    const timeoutMs = request.timeoutMs && Number.isSafeInteger(request.timeoutMs) &&
+      request.timeoutMs > 0 && request.timeoutMs <= 2_147_483_647 ? request.timeoutMs : defaultTimeoutMs;
+    const timeout = setTimeout(() => controller.abort(new DOMException("AI 请求超时", "TimeoutError")), timeoutMs);
+    const channel = `ai:stream:${request.id}`;
+    const send = (data: StreamEvent) => {
+      if (!frame.isDestroyed()) frame.send(channel, data);
+    };
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let complete = false;
+    let started = false;
 
     try {
       const response = await net.fetch(request.url, {
         method: request.method,
         headers: request.headers,
         body: request.body,
-        signal: controller.signal,
-        redirect: "error", // 拦截一切 30x 跳转，杜绝重定向逃逸至私网
+        signal,
+        redirect: "error",
       });
-      if (!response.ok) {
-        const text = await response.text();
-        const responseHeaders: Record<string, string> = {};
-        response.headers.forEach((value, key) => { responseHeaders[key] = value; });
-        return { ok: false, status: response.status, statusText: response.statusText, headers: responseHeaders, body: text };
+      const metadata = {
+        status: response.status,
+        statusText: response.statusText,
+        headers: Object.fromEntries(response.headers),
+      };
+      if (!stream || !response.ok || !response.body) {
+        const body = await response.text();
+        signal.throwIfAborted();
+        return { ok: response.ok, ...metadata, body };
       }
-      if (!response.body) {
-        return { ok: false, error: "响应无 body" };
-      }
-      // 通知渲染层流式传输开始
-      sender.send(channelId, { type: "start", status: response.status });
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      while (true) {
-        if (controller.signal.aborted) break;
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        sender.send(channelId, { type: "chunk", data: chunk });
-      }
-      // flush 剩余
-      if (!controller.signal.aborted) {
-        const remaining = decoder.decode();
-        if (remaining) sender.send(channelId, { type: "chunk", data: remaining });
-        sender.send(channelId, { type: "end" });
-      }
-      return { ok: true, status: response.status };
-    } catch (error) {
-      if (controller.signal.aborted) {
-        return { ok: false, error: "流式请求已由客户端中止" };
-      }
-      sender.send(channelId, { type: "error", error: error instanceof Error ? error.message : String(error) });
-      return { ok: false, error: error instanceof Error ? error.message : String(error) };
-    } finally {
-      abortControllers.delete(request.id);
-    }
-  });
 
-  // 中止流式请求
-  ipcMain.handle("ai:abortStream", async (_event, id: string) => {
-    abortControllers.get(id)?.abort();
-    abortControllers.delete(id);
+      reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      send({ type: "start", ...metadata });
+      started = true;
+      for (;;) {
+        const { done, value } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        const data = decoder.decode(value, { stream: true });
+        if (data) send({ type: "chunk", data });
+      }
+      complete = true;
+      const remaining = decoder.decode();
+      if (remaining) send({ type: "chunk", data: remaining });
+      send({ type: "end" });
+      return { ok: true, ...metadata };
+    } catch (error) {
+      const errorName = signal.aborted
+        ? signal.reason?.name === "TimeoutError" ? "TimeoutError" : "AbortError"
+        : undefined;
+      const message = signal.aborted ? signal.reason?.message : (error as Error)?.message;
+      const failure = { ok: false, error: message ?? "AI 请求失败", errorName } as const;
+      if (started) send({ type: "error", error: failure.error, errorName });
+      return failure;
+    } finally {
+      if (reader) {
+        if (!complete) void reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+      clearTimeout(timeout);
+      sender.off("destroyed", onSenderGone);
+      sender.off("render-process-gone", onSenderGone);
+      activeRequests.delete(key);
+    }
+  }
+
+  ipcMain.handle("ai:fetch", (event, request: ProxyFetchRequest) => handleFetch(event, request, false));
+  ipcMain.handle("ai:fetchStream", (event, request: ProxyFetchRequest) => handleFetch(event, request, true));
+  ipcMain.handle("ai:cancel", (event, id: string) => {
+    if (isTrustedAppFrame(event)) activeRequests.get(requestKey(event, id))?.abort();
   });
 }
 
 // ─── safeStorage 加密/解密 IPC ───
 function setupSafeStorage(): void {
-  ipcMain.handle("secureStorage:encrypt", (_event, plaintext: string): string | null => {
-    if (!safeStorage.isEncryptionAvailable()) return null;
+  const canEncrypt = () => safeStorage.isEncryptionAvailable() &&
+    (process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text");
+  ipcMain.handle("secureStorage:encrypt", (event, plaintext: string): string | null => {
+    if (!isTrustedAppFrame(event) || !canEncrypt()) return null;
     const encrypted = safeStorage.encryptString(plaintext);
     return encrypted.toString("base64");
   });
 
-  ipcMain.handle("secureStorage:decrypt", (_event, ciphertext: string): string | null => {
-    if (!safeStorage.isEncryptionAvailable()) return null;
+  ipcMain.handle("secureStorage:decrypt", (event, ciphertext: string): string | null => {
+    if (!isTrustedAppFrame(event) || !safeStorage.isEncryptionAvailable()) return null;
     try {
       const buffer = Buffer.from(ciphertext, "base64");
       return safeStorage.decryptString(buffer);
@@ -255,9 +277,7 @@ function setupSafeStorage(): void {
     }
   });
 
-  ipcMain.handle("secureStorage:isAvailable", (): boolean => {
-    return safeStorage.isEncryptionAvailable();
-  });
+  ipcMain.handle("secureStorage:isAvailable", (event) => isTrustedAppFrame(event) && canEncrypt());
 }
 
 function createWindow(): void {
@@ -301,24 +321,9 @@ function createWindow(): void {
     return { action: "deny" };
   });
 
-  function isAllowedAppNavigation(urlStr: string): boolean {
-    try {
-      const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-      if (devServerUrl) {
-        return new URL(urlStr).origin === new URL(devServerUrl).origin;
-      }
-      if (!urlStr.startsWith("file://")) return false;
-      const appDistPath = path.resolve(__dirname, "../dist").replace(/\\/g, "/");
-      const targetPath = fileURLToPath(urlStr).replace(/\\/g, "/");
-      return targetPath.startsWith(appDistPath);
-    } catch {
-      return false;
-    }
-  }
-
   // 拦截窗口内跳转与重定向，防止恶意网页继承 Preload 凭据
   mainWindow.webContents.on("will-navigate", (event, url) => {
-    if (!isAllowedAppNavigation(url)) {
+    if (!isAppEntryUrl(url)) {
       event.preventDefault();
       if (isAllowedExternalUrl(url) && !isRateLimited()) {
         void shell.openExternal(url);
@@ -327,7 +332,7 @@ function createWindow(): void {
   });
 
   mainWindow.webContents.on("will-redirect", (event, url) => {
-    if (!isAllowedAppNavigation(url)) {
+    if (!isAppEntryUrl(url)) {
       event.preventDefault();
       if (isAllowedExternalUrl(url) && !isRateLimited()) {
         void shell.openExternal(url);

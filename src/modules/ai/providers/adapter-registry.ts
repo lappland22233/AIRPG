@@ -3,13 +3,14 @@
  */
 
 import type { AiConfig, AiProviderAdapter } from "@/types/ai";
+import { isEncryptedKey } from "../secure-config";
 import { OpenAICompatibleAdapter } from "./openai-compatible";
 
 type AdapterFactory = (config: AiConfig) => AiProviderAdapter;
 
 const factories = new Map<string, AdapterFactory>();
 
-factories.set("openai-compatible", (config) => new OpenAICompatibleAdapter({ baseUrl: config.apiBaseUrl, apiKey: config.apiKey ?? "" }));
+factories.set("openai-compatible", (config) => new OpenAICompatibleAdapter({ baseUrl: config.apiBaseUrl, apiKey: isEncryptedKey(config.apiKey) ? "" : config.apiKey ?? "" }));
 
 /** 注册适配器（插件需 aiProvider:register 权限，阶段 7 接入权限校验） */
 export function registerAdapter(id: string, factory: AdapterFactory): void {

@@ -237,18 +237,19 @@ export async function repairTimeline(
     );
   }
 
-  let removedSnapshots = plan.staleSnapshotIds.length;
-  for (const snapshotId of plan.staleSnapshotIds) {
-    await snapshotsRepository.delete(snapshotId);
-  }
-
+  let removedSnapshots = 0;
   let removedEvents = 0;
   let removedMemories = 0;
   if (lastValid < maxSeq) {
-    const result = await rollbackTimeline(worldId, timelineId, lastValid, { repairDamagedLog: true });
+    const result = await rollbackTimeline(worldId, timelineId, lastValid, {
+      repairDamagedLog: true, discardSnapshotIds: plan.staleSnapshotIds,
+    });
     removedEvents = result.removedEvents;
     removedMemories = result.removedMemories;
-    removedSnapshots += result.removedSnapshots;
+    removedSnapshots = result.removedSnapshots;
+  } else if (plan.staleSnapshotIds.length) {
+    await snapshotsRepository.deleteMany(plan.staleSnapshotIds);
+    removedSnapshots = plan.staleSnapshotIds.length;
   }
 
   const after = await checkTimelineIntegrity(worldId, timelineId);

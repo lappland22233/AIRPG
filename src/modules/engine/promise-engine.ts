@@ -28,6 +28,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
   const player = [...state.characters.values()].find((c) => c.kind === "player");
   if (!player) return derived;
 
+  const reservedItems = new Map<string, number>();
   for (const promise of state.promises) {
     if (promise.status !== "pending" || !promise.trigger) continue;
     const trigger = promise.trigger;
@@ -54,7 +55,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
         );
         break;
       case "collect":
-        satisfied = !!trigger.targetId && countItem(state, player.id, trigger.targetId) >= (trigger.required ?? 1);
+        satisfied = !!trigger.targetId && countItem(state, player.id, trigger.targetId) - (reservedItems.get(trigger.targetId) ?? 0) >= (trigger.required ?? 1);
         break;
       default:
         break;
@@ -71,6 +72,7 @@ export function derivePromiseEvents(state: GameState, triggerEvents: GameEvent[]
     });
     // 若条件是收集类任务，达成时必须将对应数量的物品从玩家背包扣除交付
     if (trigger.kind === "collect" && trigger.targetId) {
+      reservedItems.set(trigger.targetId, (reservedItems.get(trigger.targetId) ?? 0) + (trigger.required ?? 1));
       derived.push({
         type: "ITEM_REMOVED",
         actorId: player.id,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, watch } from "vue";
 import { useRoute } from "vue-router";
 import { Users, Flag } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -9,7 +9,9 @@ const route = useRoute();
 const game = useGameStore();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
+watch([worldId, () => route.query.timeline], ([id]) => {
+  if (id) void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 
 const relationships = computed(() =>
   Object.entries(game.player?.relationships ?? {}).map(([targetId, rel]) => ({

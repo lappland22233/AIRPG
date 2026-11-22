@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+import { isElectronEnvironment } from "@/modules/ai/electron-fetch-proxy";
 import { onBeforeRouteLeave } from "vue-router";
 import { Plus, Trash2, Key, ShieldAlert, CheckCircle2, XCircle, Eye, EyeOff } from "@lucide/vue";
 import { useAiConfigStore, type ConnectionTestResult } from "@/app/stores/ai-config";
@@ -51,6 +52,8 @@ const agentLimitFields: Array<{ key: keyof AgentLimits; label: string }> = [
 const isDirty = computed(() => {
   return editing.value !== null || keyInput.value.length > 0;
 });
+
+const isDesktop = isElectronEnvironment();
 
 function handleBeforeUnload(event: BeforeUnloadEvent): void {
   if (isDirty.value) {
@@ -223,7 +226,8 @@ async function confirmDelete(): Promise<void> {
       <h2><ShieldAlert :size="18" /> 密钥安全</h2>
       <ul>
         <li>浏览器内的 API Key <strong>无法对使用者本人保密</strong>，请勿在共享设备上保存。</li>
-        <li>密钥默认仅保存在当前会话内存中（刷新页面即失效）；只有勾选"本地保存"才会<strong>以明文写入浏览器 IndexedDB</strong>（随 AI 配置文件同库保存，不写 localStorage），"清空所有本地数据"会一并清除。</li>
+        <li v-if="isDesktop">密钥默认仅保存在当前会话。勾选本地保存时，客户端使用系统密钥存储加密；无法加密时会提示改用会话保存。</li>
+        <li v-else>密钥默认仅保存在当前会话内存中（刷新页面即失效）；只有勾选"本地保存"才会<strong>以明文写入浏览器 IndexedDB</strong>（随 AI 配置文件同库保存，不写 localStorage），"清空所有本地数据"会一并清除。</li>
         <li>密钥不会写入源码、日志或导出的存档文件；供应商错误信息会脱敏。</li>
         <li>部分服务商限制浏览器跨域（CORS）调用，连接测试会明确提示。</li>
       </ul>
@@ -291,7 +295,7 @@ async function confirmDelete(): Promise<void> {
               <Eye v-if="!showKey" :size="16" /><EyeOff v-else :size="16" />
             </button>
           </div>
-          <label class="check"><input v-model="storeLocally" type="checkbox" /> 本地保存（以明文写入浏览器 IndexedDB；不推荐共享设备使用）</label>
+          <label class="check"><input v-model="storeLocally" type="checkbox" /> {{ isDesktop ? "本地保存（由系统密钥存储加密）" : "本地保存（以明文写入浏览器 IndexedDB；不推荐共享设备使用）" }}</label>
         </div>
         <div class="field">
           <label class="label" for="cfg-timeout">请求超时（毫秒）</label>

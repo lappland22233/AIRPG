@@ -112,6 +112,8 @@ export interface Snapshot {
   checksum: string;
   /** 摘要算法；缺省视为 `sha256`（旧快照兼容） */
   checksumAlg?: ChecksumAlgorithm;
+  /** Event identity at seq, absent in older snapshots. */
+  sourceEventId?: string;
   createdAt: number;
   trigger: "periodic" | "quest_major" | "character_death" | "ruleset_change" | "faction_change" | "manual";
 }
@@ -139,6 +141,10 @@ export interface GameStateHead {
   timelineId: TimelineId;
   turnCount: number;
   lastEventSeq: number;
+  /** Rotated on each authoritative commit or history rewrite. */
+  revision?: string;
+  /** Version of the reconstructed entity projections. Absent in older databases. */
+  entityCacheVersion?: 6;
   lastSnapshotId?: string;
   worldTime: number;
   rulesetVersion: number;

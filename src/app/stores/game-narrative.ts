@@ -3,12 +3,10 @@
  * 负责与 AI 叙事模型交互、本地叙事草稿降级、流式生成预览维护、叙事历史检索及重试中断控制。
  */
 
-import { ref, type Ref } from "vue";
+import { computed, ref, shallowRef, type Ref } from "vue";
 import type {
-  AIStoryResponse,
   AiActionChoice,
   AiConfig,
-  CharacterState,
   DialogueLine,
   GameAction,
   GameEvent,
@@ -33,21 +31,27 @@ import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-
 import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { uuid } from "@/db/uuid";
+import { deepClone } from "@/db/clone";
 import { useToast } from "@/app/composables/useToast";
 
+interface NarrativeTurn {
+  runtime: GameRuntime;
+  turnId: TurnId;
+  events: GameEvent[];
+  action: Pick<GameAction, "type" | "parameters" | "targetIds"> | null;
+  entry?: NarrativeEntry;
+  stored?: boolean;
+}
+
 export interface GameNarrativeContext {
-  worldId: Ref<string | null>;
-  timelineId: Ref<string | null>;
   world: Ref<WorldDefinition | null>;
-  player: Ref<CharacterState | null>;
   entries: Ref<NarrativeEntry[]>;
   revision: Ref<number>;
   submitting: Ref<boolean>;
   lastAction: Ref<{ type: string; parameters: Record<string, unknown>; targetIds: string[] } | null>;
-  getLastEvents: () => GameEvent[];
   getRuntime: () => GameRuntime | null;
   getAiConfig: () => AiConfig | null;
-  applySnapshot: () => void;
+  getSessionSignal: () => AbortSignal;
   refreshUsage: () => Promise<void>;
   correctRuntimeFailures: (
     turnId: string | undefined,
@@ -59,7 +63,7 @@ export interface GameNarrativeContext {
     turnId: TurnId,
     proposal: ValidatedProposal,
     failures: RuntimeFailureIssue[],
-    options?: { preparedId?: string; expectedSeq?: number },
+    options?: { preparedId?: string; expectedSeq?: number; signal?: AbortSignal },
   ) => Promise<GameEvent[]>;
   maybeCreateSummary: (turnId: string) => Promise<void>;
 }
@@ -67,7 +71,9 @@ export interface GameNarrativeContext {
 export function useGameNarrative(ctx: GameNarrativeContext) {
   const generating = ref(false);
   const generationPreview = ref<{ narration: string; dialogue: DialogueLine[]; suggestedChoices: AiActionChoice[] } | null>(null);
-  let abortController: AbortController | null = null;
+  const latestTurn = shallowRef<NarrativeTurn>();
+  const canRetryNarration = computed(() => !!latestTurn.value);
+  let activeController: AbortController | undefined;
 
   async function generateNarration(
     events: GameEvent[],
@@ -75,23 +81,72 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
     options: { landProposals?: boolean } = {},
   ): Promise<NarrativeEntry> {
     const runtime = ctx.getRuntime();
-    const landProposalsEnabled = options.landProposals !== false;
+    if (!runtime) throw new Error("游戏尚未就绪");
+    const turn: NarrativeTurn = {
+      runtime,
+      turnId,
+      events: [...events],
+      action: ctx.lastAction.value && deepClone(ctx.lastAction.value),
+    };
+    latestTurn.value = turn;
+    return runNarration(turn, options.landProposals !== false);
+  }
+
+  async function runNarration(turn: NarrativeTurn, landProposalsEnabled: boolean): Promise<NarrativeEntry> {
+    const controller = new AbortController();
+    activeController = controller;
+    const current = () => activeController === controller && ctx.getRuntime() === turn.runtime;
+    const requireCurrent = () => {
+      if (!current()) throw new DOMException("游戏会话已切换", "AbortError");
+    };
+    const preparedIds = new Set<string>();
+    try {
+      return await buildNarration(turn, landProposalsEnabled, controller.signal, current, requireCurrent, preparedIds);
+    } finally {
+      for (const id of preparedIds) turn.runtime.discardPreparedProposals(id);
+      if (current()) {
+        activeController = undefined;
+        generating.value = false;
+        generationPreview.value = null;
+      }
+    }
+  }
+
+  async function buildNarration(
+    turn: NarrativeTurn,
+    landProposalsEnabled: boolean,
+    signal: AbortSignal,
+    current: () => boolean,
+    requireCurrent: () => void,
+    preparedIds: Set<string>,
+  ): Promise<NarrativeEntry> {
+    const { runtime, turnId, events, action: actionSnapshot, entry: priorEntry } = turn;
+    const state = runtime.getState();
+    const writeSignal = ctx.getSessionSignal();
+    let fence = runtime.committedFence;
+    const aiConfig = ctx.getAiConfig();
+    const playerId = runtime.getPlayer()?.id ?? "";
     const narrativeEvents = events;
-    const state = runtime!.getState();
     const [latestWorld, timelineMeta] = await Promise.all([
       worldsRepository.get(state.worldId),
       timelinesRepository.get(state.timelineId),
     ]);
+    requireCurrent();
     if (latestWorld) {
       state.world.memoryConfig = latestWorld.memoryConfig;
       if (ctx.world.value?.id === latestWorld.id) ctx.world.value.memoryConfig = latestWorld.memoryConfig;
     }
-    const aiConfig = ctx.getAiConfig();
     const memoryPreset = resolveMemoryPreset(state.world.memoryConfig, aiConfig?.modelProfile.contextWindow);
-    const entry = buildNarrativeEntry(ctx.worldId.value!, ctx.timelineId.value!, turnId, narrativeEvents, state);
+    const entry = buildNarrativeEntry(state.worldId, state.timelineId, turnId, narrativeEvents, state);
+    if (priorEntry) {
+      entry.id = priorEntry.id;
+      entry.seq = priorEntry.seq;
+      entry.eventIds = [...priorEntry.eventIds];
+      entry.eventTypes = priorEntry.eventTypes && [...priorEntry.eventTypes];
+      entry.createdAt = priorEntry.createdAt;
+    }
     const runtimeFailures: RuntimeFailureIssue[] = [];
     let aiGenerationSucceeded = false;
-    const actionSnapshot = ctx.lastAction.value;
     const playerText = actionSnapshot?.parameters.message ?? actionSnapshot?.parameters.intent;
     entry.playerMessage = typeof playerText === "string" && playerText.trim() ? playerText.trim().slice(0, 1000) : undefined;
     const targetCharacters = actionSnapshot?.targetIds.filter((id) => state.characters.get(id)?.kind === "npc") ?? [];
@@ -100,16 +155,17 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
     const localDraft = entry.narration;
     // AI 提议（AI 叙事成功后才落地；网络/解析失败 = 保留本地叙事、无提议可落地）
     let validated: ValidatedProposal | null = null;
-    let favorDelta: AIStoryResponse["favorDelta"];
     const generationBudget = aiConfig ? new AgentBudget(aiConfig.agentConfig, aiConfig.maxOutputTokens) : undefined;
-    let generationSignal: AbortSignal | undefined;
     let preparedId: string | undefined;
     let expectedSeq: number | undefined;
     /** AI 旁白是否真正采用（失败/冲突/空转时保持 false，用于补本地对白） */
     let aiApplied = false;
 
     // 历史窗口按世界上下文档位保留，既用于叙事提示也用于连续性检测。
-    const narrativeHistory: NarrativeSample[] = ctx.entries.value.slice(-memoryPreset.recentTurns).map((item) => ({
+    const recentEntries = ctx.entries.value
+      .filter((item) => !priorEntry || item.seq < priorEntry.seq)
+      .slice(-memoryPreset.recentTurns);
+    const narrativeHistory: NarrativeSample[] = recentEntries.map((item) => ({
       turnId: item.turnId,
       narration: item.narration,
       eventTypes: item.eventTypes ?? [],
@@ -122,7 +178,7 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
 
     // 每个 NPC 最近三条台词：让对白通道避免口头禅复读（只取长度 ≥6 的有效台词）
     const recentNpcLines: Record<string, string[]> = {};
-    for (const item of ctx.entries.value.slice(-memoryPreset.recentTurns)) {
+    for (const item of recentEntries) {
       for (const line of item.dialogue ?? []) {
         if (line.text.length < 6) continue;
         (recentNpcLines[line.characterId] ??= []).push(line.text);
@@ -131,31 +187,29 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
     for (const id of Object.keys(recentNpcLines)) recentNpcLines[id] = recentNpcLines[id].slice(-3);
 
     // 可选 AI 叙事（配置存在时覆盖本地草稿；失败则保留本地叙事）
-    if (aiConfig && ctx.lastAction.value) {
+    if (aiConfig && actionSnapshot && !signal.aborted) {
       try {
-        abortController = new AbortController();
-        generationSignal = abortController.signal;
         generating.value = true;
         generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
         const action: GameAction = {
           id: uuid(),
           turnId,
-          type: ctx.lastAction.value.type,
-          actorId: ctx.player.value?.id ?? "",
-          targetIds: ctx.lastAction.value.targetIds,
-          parameters: ctx.lastAction.value.parameters,
+          ...actionSnapshot,
+          actorId: playerId,
           source: "player",
           createdAt: Date.now(),
           rulesetVersion: state.rulesetVersion,
         };
         // 插件叙事钩子（扩展点 narrativeHook）
         const hookPayload = {
-          worldId: ctx.worldId.value!,
-          timelineId: ctx.timelineId.value!,
+          worldId: state.worldId,
+          timelineId: state.timelineId,
           turnId,
           action: { type: action.type, actorId: action.actorId, parameters: action.parameters },
         };
         const beforeHook = await runNarrativeHooks("before_generate", hookPayload);
+        requireCurrent();
+        signal.throwIfAborted();
         if (beforeHook.failures) {
           for (const f of beforeHook.failures) {
             runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `before_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
@@ -165,16 +219,26 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
           state,
           action,
           config: aiConfig,
-          signal: abortController.signal,
+          signal,
           budget: generationBudget,
           events: narrativeEvents,
           allowProposals: landProposalsEnabled,
           prepareProposals: landProposalsEnabled
-            ? (events) => runtime!.prepareProposals({ actionId: `ai-prop-${turnId}`, turnId, events, expectedSeq: state.lastEventSeq })
+            ? (events) => {
+                requireCurrent();
+                signal.throwIfAborted();
+                const prepared = runtime.prepareProposals({ actionId: `ai-prop-${turnId}`, turnId, events, expectedSeq: state.lastEventSeq });
+                preparedIds.add(prepared.id);
+                return prepared;
+              }
             : undefined,
-          discardPreparedProposals: (id) => runtime?.discardPreparedProposals(id),
+          discardPreparedProposals: (id) => runtime.discardPreparedProposals(id),
           transformNarration: async (text) => {
+            requireCurrent();
+            signal.throwIfAborted();
             const afterHook = await runNarrativeHooks("after_generate", { ...hookPayload, narrationDraft: text });
+            requireCurrent();
+            signal.throwIfAborted();
             if (afterHook.failures) {
               for (const f of afterHook.failures) {
                 runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `after_generate 钩子 ${f.hookId} 失败: ${f.reason}` });
@@ -189,10 +253,12 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
           eventTypes: narrativeEvents.map((event) => event.type),
           recentNpcLines,
           onDelta: (delta) => {
+            if (!current() || signal.aborted) return;
             if (generationPreview.value) generationPreview.value.narration += delta;
             ctx.revision.value += 1;
           },
           onDialogueReady: (partial) => {
+            if (!current() || signal.aborted) return;
             if (generationPreview.value) {
               generationPreview.value.dialogue = partial.lines;
               generationPreview.value.suggestedChoices = partial.suggestedChoices;
@@ -200,11 +266,15 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
             ctx.revision.value += 1;
           },
           onValidationRetry: () => {
+            if (!current() || signal.aborted) return;
             if (generationPreview.value) generationPreview.value = { narration: "", dialogue: [], suggestedChoices: [] };
             ctx.revision.value += 1;
           },
         });
 
+        if (result.preparedId) preparedIds.add(result.preparedId);
+        requireCurrent();
+        signal.throwIfAborted();
         aiGenerationSucceeded = true;
         preparedId = result.preparedId;
         expectedSeq = result.expectedSeq;
@@ -243,12 +313,10 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
             : buildLocalDialogue(events, state);
           if (entry.suggestedChoices) delete entry.suggestedChoices;
           validated = null;
-          favorDelta = undefined;
           useToast().show(`AI 旁白信息不足，已改用本地叙事：${hardIssue?.detail ?? "旁白为空"}`, "warning");
         } else {
           entry.narration = result.response.narration;
           entry.dialogue = result.response.dialogue ?? [];
-          favorDelta = result.response.favorDelta;
           validated = result.validated;
           aiApplied = true;
           if (result.dialogueFallback) {
@@ -268,7 +336,6 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
             entry.dialogue = buildLocalDialogue(events, state);
             if (entry.suggestedChoices) delete entry.suggestedChoices;
             validated = null;
-            favorDelta = undefined;
             aiApplied = false;
             useToast().show(`AI 叙事与权威事实冲突，已改用本地叙事：${blocking[0].detail}`, "warning");
           } else {
@@ -283,7 +350,6 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
           entry.dialogue = buildLocalDialogue(events, state);
           delete entry.suggestedChoices;
           validated = null;
-          favorDelta = undefined;
           aiApplied = false;
           useToast().show("校验 Agent 重写后仍发现事实冲突，已回退本地叙事并丢弃 AI 提议", "warning");
         }
@@ -292,6 +358,8 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
             ...hookPayload,
             repetitionReport: { qualityRetries: result.qualityRetries },
           });
+          requireCurrent();
+          signal.throwIfAborted();
           if (repHook.failures) {
             for (const f of repHook.failures) {
               runtimeFailures.push({ scope: "game", channel: "narrative-hook", summary: `on_repetition 钩子 ${f.hookId} 失败: ${f.reason}` });
@@ -300,11 +368,16 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
         }
         if (aiApplied && result.response?.suggestedChoices?.length) {
           entry.suggestedChoices = result.response.suggestedChoices.slice(0, 4).map((c) => {
-            const a = suggestionToAction(c, ctx.player.value?.id ?? "");
+            const a = suggestionToAction(c, playerId);
             return { id: c.id, text: c.text, actionType: a.type, parameters: a.parameters, targetIds: a.targetIds };
           });
         }
       } catch (e) {
+        requireCurrent();
+        if (priorEntry && turn.stored) throw e;
+        aiApplied = false;
+        validated = null;
+        delete entry.suggestedChoices;
         entry.narration = localDraft;
         entry.dialogue = buildLocalDialogue(events, state);
         if ((e as Error).name !== "AbortError") {
@@ -325,10 +398,18 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
           }
         }
       } finally {
-        generating.value = false;
-        abortController = null;
-        await ctx.refreshUsage();
+        if (current()) await ctx.refreshUsage();
       }
+    }
+
+    requireCurrent();
+    if (signal.aborted) {
+      if (priorEntry && turn.stored) signal.throwIfAborted();
+      aiApplied = false;
+      validated = null;
+      delete entry.suggestedChoices;
+      entry.narration = localDraft;
+      entry.dialogue = buildLocalDialogue(events, state);
     }
 
     if (!aiApplied && (!entry.dialogue || entry.dialogue.length === 0)) {
@@ -346,63 +427,91 @@ export function useGameNarrative(ctx: GameNarrativeContext) {
 
     if (landProposalsEnabled && validated && aiApplied) {
       try {
-        const committed = await ctx.landProposals(turnId as TurnId, validated, runtimeFailures, { preparedId, expectedSeq });
+        const committed = await ctx.landProposals(turnId, validated, runtimeFailures, { preparedId, expectedSeq, signal });
+        requireCurrent();
         const added = committed.filter((event) => !entry.eventIds.includes(event.id));
+        if (added.length) fence = runtime.committedFence;
+        turn.events.push(...added);
         entry.eventIds.push(...added.map((e) => e.id));
         entry.eventTypes = [...(entry.eventTypes ?? []), ...added.map((e) => e.type)];
-        entry.seq = runtime!.getState().lastEventSeq;
+        entry.seq = runtime.getState().lastEventSeq;
       } catch (e) {
+        requireCurrent();
         entry.narration = localDraft;
-        entry.dialogue = buildLocalDialogue(events, runtime!.getState());
+        entry.dialogue = buildLocalDialogue(events, runtime.getState());
         delete entry.suggestedChoices;
         useToast().show("世界草稿未提交，已改用本地叙事", "warning");
         runtimeFailures.push({ scope: "game", channel: "event-landing", summary: (e as Error).message });
       }
     }
-    if (preparedId) runtime?.discardPreparedProposals(preparedId);
-    await narrativeHistoryRepository.put(entry);
-    ctx.entries.value = [...ctx.entries.value, entry];
-    generationPreview.value = null;
-    if (runtimeFailures.length > 0) {
-      await ctx.correctRuntimeFailures(turnId, runtimeFailures, generationBudget, generationSignal);
-    } else if (aiGenerationSucceeded && timelineMeta?.contextCorrections?.length) {
+    requireCurrent();
+    if (!turn.stored) turn.entry = entry;
+    // Reuse the original ID so a failed write leaves the previous entry intact.
+    await narrativeHistoryRepository.put(entry, { fence, signal: writeSignal });
+    requireCurrent();
+    turn.entry = entry;
+    const replacing = turn.stored;
+    turn.stored = true;
+    ctx.entries.value = replacing
+      ? ctx.entries.value.map((item) => item.id === entry.id ? entry : item)
+      : [...ctx.entries.value, entry];
+    if (!priorEntry && runtimeFailures.length > 0 && !signal.aborted) {
+      await ctx.correctRuntimeFailures(turnId, runtimeFailures, generationBudget, signal);
+    } else if (!priorEntry && !signal.aborted && aiGenerationSucceeded && timelineMeta?.contextCorrections?.length) {
       try {
         await clearTimelineContextCorrections(state.timelineId, "game");
       } catch (error) {
         console.warn("[worldloom] 已通过的游戏上下文纠错未能清除：", (error as Error).message);
       }
     }
-    if (landProposalsEnabled) {
+    if (landProposalsEnabled && current() && !signal.aborted) {
       void ctx.maybeCreateSummary(turnId).catch((error) => console.warn("[worldloom] 定期摘要未完成：", (error as Error).message));
     }
     return entry;
   }
 
   async function retryNarration(): Promise<void> {
-    const runtime = ctx.getRuntime();
-    if (!ctx.entries.value.length || !ctx.lastAction.value || !runtime) return;
+    const turn = latestTurn.value;
+    if (!turn || ctx.getRuntime() !== turn.runtime) return;
     if (ctx.submitting.value) {
       useToast().show("上一行动仍在结算中，请稍候", "warning");
       return;
     }
-    const last = ctx.entries.value[ctx.entries.value.length - 1];
-    ctx.entries.value = ctx.entries.value.slice(0, -1);
-    await narrativeHistoryRepository.delete(last.id);
-    await generateNarration(ctx.getLastEvents(), last.turnId, { landProposals: false });
-    ctx.applySnapshot();
-    useToast().show("已重写叙事文本；本回合的状态变化以首次落地为准（不会重复落地）", "info");
+    ctx.submitting.value = true;
+    try {
+      await runNarration(turn, false);
+      if (ctx.getRuntime() === turn.runtime) {
+        useToast().show("已重写叙事文本；本回合的状态变化以首次落地为准（不会重复落地）", "info");
+      }
+    } catch (error) {
+      if (ctx.getRuntime() === turn.runtime && (error as Error).name !== "AbortError") {
+        useToast().show("叙事重写失败，当前记录已保留", "warning");
+      }
+    } finally {
+      if (ctx.getRuntime() === turn.runtime) ctx.submitting.value = false;
+    }
   }
 
   function stopGeneration(): void {
-    abortController?.abort(new DOMException("用户中止", "AbortError"));
+    activeController?.abort(new DOMException("用户中止", "AbortError"));
+  }
+
+  function resetNarration(): void {
+    stopGeneration();
+    activeController = undefined;
+    latestTurn.value = undefined;
+    generating.value = false;
+    generationPreview.value = null;
   }
 
   return {
     generating,
     generationPreview,
+    canRetryNarration,
     generateNarration,
     retryNarration,
     stopGeneration,
+    resetNarration,
   };
 }
 

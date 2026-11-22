@@ -9,7 +9,7 @@
 
 import type { AiConfig, AiTask, AiTextTask } from "@/types/ai";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
-import { resolveApiKey } from "./secure-config";
+import { resolveApiKey, resolveApiKeyAsync } from "./secure-config";
 import { isValidAgentLimit } from "./agent-limits";
 
 const REASONING_EFFORTS = new Set(["low", "medium", "high"]);
@@ -144,17 +144,27 @@ function sortedConfigs(configs: AiConfig[]): AiConfig[] {
   return [...configs].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0) || a.id.localeCompare(b.id));
 }
 
+async function preferredConfig(configs: AiConfig[]): Promise<AiConfig | undefined> {
+  for (const config of configs) {
+    if (await resolveApiKeyAsync(config)) return config;
+  }
+  return configs[0];
+}
+
 /** 世界专属优先；全局选定后即使密钥暂不可用也不静默换到其他配置。 */
 export async function resolveAiConfigForWorld(worldId?: string): Promise<AiConfig | null> {
   const scoped = sortedConfigs(worldId ? await aiConfigsRepository.listForWorld(worldId) : []);
-  if (scoped.length) return normalizeAiConfig(scoped.find((config) => !!resolveApiKey(config)) ?? scoped[0]);
+  const worldConfig = await preferredConfig(scoped);
+  if (worldConfig) return normalizeAiConfig(worldConfig);
   const globals = sortedConfigs(await aiConfigsRepository.globalConfigs());
   const selectedId = activeGlobalConfigId();
   if (selectedId) {
     const selected = globals.find((config) => config.id === selectedId);
-    return selected ? normalizeAiConfig(selected) : null;
+    if (!selected) return null;
+    await resolveApiKeyAsync(selected);
+    return normalizeAiConfig(selected);
   }
-  const initial = globals.find((config) => !!resolveApiKey(config)) ?? globals[0];
+  const initial = await preferredConfig(globals);
   if (!initial) return null;
   setActiveGlobalConfigId(initial.id);
   return normalizeAiConfig(initial);

@@ -155,18 +155,14 @@ describe("阶段九与阶段十功能特性：战斗持续状态结算规则与�
     const { ref } = await import("vue");
 
     const narrative = useGameNarrative({
-      worldId: ref("w-1"),
-      timelineId: ref("tl-1"),
       world: ref(null),
-      player: ref(null),
       entries: ref([]),
       revision: ref(0),
       submitting: ref(false),
       lastAction: ref(null),
-      getLastEvents: () => [],
       getRuntime: () => null,
       getAiConfig: () => null,
-      applySnapshot: () => {},
+      getSessionSignal: () => new AbortController().signal,
       refreshUsage: async () => {},
       correctRuntimeFailures: async () => {},
       landProposals: async () => [],

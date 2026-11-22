@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { Swords, Shield, Heart, Backpack, Flag, ArrowLeft } from '@lucide/vue';
 import { useGameStore } from '@/app/stores/game';
@@ -26,10 +26,14 @@ const outcome = computed(() => ({ won: '战斗胜利', lost: '战斗失利', fle
 const remainingAp = computed(() => game.combat?.participants.find(p => p.characterId === game.player?.id)?.actionPoints ?? 0);
 const isSparring = computed(() => game.combat?.mode === 'sparring' || (!game.combat?.mode && game.world?.ruleset.combat.deathEnabled === false));
 watch(() => game.combatEnemies.map(e => e.id), ids => { if (!ids.includes(selectedTarget.value)) selectedTarget.value = ids[0] ?? ''; }, { immediate: true });
-onMounted(() => game.ensureGame(String(route.params.worldId), routeTimeline(route, String(route.params.worldId))));
+watch([() => route.params.worldId, () => route.query.timeline], ([id]) => {
+  if (typeof id === 'string') void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 async function act(kind: 'attack' | 'precise_attack' | 'power_attack' | 'wait' | 'defend' | 'item' | 'flee' | 'surrender', payload: { targetId?: string; itemId?: string } = {}) {
   if (!canAct.value) return;
+  const runtime = game.getRuntime();
   const result = await game.combatAct(kind, payload);
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? '行动失败');
 }
 function onTabKey(event: KeyboardEvent) {

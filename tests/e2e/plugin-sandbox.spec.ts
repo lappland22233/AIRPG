@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 test("外链沙箱可启动且信任弹窗支持键盘操作", async ({ page }) => {
-  await page.route("https://plugins.example.com/test.js", route => route.fulfill({
+  await page.route("https://plugins.example.com/test.js*", route => route.fulfill({
     status: 200,
     headers: { "access-control-allow-origin": "*", "content-type": "application/javascript" },
     body: `export default { async setup(api) { await api.registerNarrativeHook({ id: "audit-hook", phase: "before_generate", handler: async () => ({}) }); } };`,

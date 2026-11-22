@@ -92,7 +92,7 @@ describe("记忆索引与版本化", () => {
     ]))[0];
     index.add(sMemory);
     const result = retrieve(index, {
-      worldId: "w", timelineId: "main", entityIds: [], keywords: ["完全无关"] , questIds: [], locationIds: [], currentSeq: 100, topK: 5,
+      worldId: sMemory.worldId, timelineId: "main", entityIds: [], keywords: ["完全无关"] , questIds: [], locationIds: [], currentSeq: 100, topK: 5,
     });
     expect(result.hits.some((h) => h.memory.id === sMemory.id)).toBe(true);
   });

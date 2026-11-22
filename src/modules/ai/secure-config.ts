@@ -13,6 +13,7 @@
  */
 
 import type { AiConfig } from "@/types/ai";
+import { isElectronEnvironment } from "./electron-fetch-proxy";
 
 /** 加密密钥前缀标记 */
 const ENCRYPTED_PREFIX = "enc:";
@@ -38,17 +39,13 @@ export async function isSecureStorageAvailable(): Promise<boolean> {
   }
 }
 
-/** 加密密钥（Electron 下经 safeStorage，浏览器模式返回原文） */
+/** 桌面端仅保存加密密钥。Web 仍按设置页说明保存明文。 */
 export async function encryptApiKey(plaintext: string): Promise<string> {
   const api = getElectronAPI();
-  if (!api) return plaintext;
-  try {
-    const encrypted = await api.encryptSecret(plaintext);
-    if (encrypted) return ENCRYPTED_PREFIX + encrypted;
-    return plaintext; // safeStorage 不可用时回退明文
-  } catch {
-    return plaintext;
-  }
+  if (!api && !isElectronEnvironment()) return plaintext;
+  const encrypted = await api?.encryptSecret(plaintext).catch(() => null);
+  if (encrypted) return ENCRYPTED_PREFIX + encrypted;
+  throw new Error("系统密钥存储不可用，无法加密保存 API Key。请取消本地保存，使用当前会话密钥。");
 }
 
 /** 解密密钥（Electron 下经 safeStorage，浏览器模式或明文直接返回） */
@@ -72,18 +69,24 @@ export async function decryptApiKey(stored: string): Promise<string> {
 const LEGACY_KEY_PREFIXES = ["worldloom:ai-key:", "lappland:ai-key:"];
 
 /** 会话内存密钥表（刷新即失效） */
-const memoryKeys = new Map<string, string>();
+const memoryKeys = new Map<string, { key: string; encryptedSource?: string }>();
+let cacheGeneration = 0;
 
 export function getMemoryKey(configId: string): string | undefined {
-  return memoryKeys.get(configId);
+  return memoryKeys.get(configId)?.key;
 }
 
-export function setMemoryKey(configId: string, key: string): void {
-  memoryKeys.set(configId, key);
+export function setMemoryKey(configId: string, key: string, encryptedSource?: string): void {
+  if (key && !isEncryptedKey(key)) memoryKeys.set(configId, { key, encryptedSource });
 }
 
 export function clearMemoryKey(configId: string): void {
   memoryKeys.delete(configId);
+}
+
+export function clearAllMemoryKeys(): void {
+  cacheGeneration++;
+  memoryKeys.clear();
 }
 
 /**
@@ -121,33 +124,26 @@ export function clearKeyEverywhere(configId: string): void {
  * 注意：若 apiKey 为加密格式（enc:），同步版本无法解密，需使用 resolveApiKeyAsync。
  */
 export function resolveApiKey(config: AiConfig): string {
-  if (config.apiKeyStorage === "local") {
-    const stored = config.apiKey ?? getMemoryKey(config.id) ?? "";
-    // 加密密钥无法同步解密，回退到内存密钥
-    if (isEncryptedKey(stored)) return getMemoryKey(config.id) ?? "";
-    return stored;
+  const cached = memoryKeys.get(config.id);
+  if (config.apiKeyStorage === "local" && config.apiKey) {
+    if (!isEncryptedKey(config.apiKey)) return config.apiKey;
+    return !cached?.encryptedSource || cached.encryptedSource === config.apiKey ? cached?.key ?? "" : "";
   }
-  return getMemoryKey(config.id) ?? "";
+  return !cached?.encryptedSource ? cached?.key ?? "" : "";
 }
 
-/**
- * 解析生效密钥（异步版本，支持 Electron safeStorage 解密）。
- * 解密成功后将明文缓存到会话内存，后续请求无需重复解密。
- */
+/** 解密持久密钥并按原始密文标记缓存，供同一配置的同步请求使用。 */
 export async function resolveApiKeyAsync(config: AiConfig): Promise<string> {
-  if (config.apiKeyStorage === "local") {
-    const memoryKey = getMemoryKey(config.id);
-    if (memoryKey) return memoryKey;
-    const stored = config.apiKey ?? "";
-    if (!stored) return "";
-    if (isEncryptedKey(stored)) {
-      const decrypted = await decryptApiKey(stored);
-      if (decrypted) setMemoryKey(config.id, decrypted);
-      return decrypted;
-    }
-    return stored;
+  const cached = resolveApiKey(config);
+  if (cached || config.apiKeyStorage !== "local" || !config.apiKey || !isEncryptedKey(config.apiKey)) return cached;
+  const generation = cacheGeneration;
+  const decrypted = await decryptApiKey(config.apiKey);
+  if (generation !== cacheGeneration) return "";
+  if (decrypted && !isEncryptedKey(decrypted)) {
+    setMemoryKey(config.id, decrypted, config.apiKey);
+    return decrypted;
   }
-  return getMemoryKey(config.id) ?? "";
+  return "";
 }
 
 /** 展示用掩码 */

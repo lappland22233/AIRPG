@@ -953,10 +953,10 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 | `timelines` | id | worldId | 时间线元数据 |
 | `gameStates` | id | worldId, timelineId | 当前权威状态头（指向 lastEventSeq 与快照） |
 | `saveSlots` | id | worldId, slotType, lastPlayedAt | 存档槽元数据（自动/手动，删除需确认） |
-| `characters` | id | worldId, timelineId, locationId, alive | 角色/NPC 状态 |
-| `locations` | id | worldId, timelineId | 地点运行时状态（已发现、已发生事件） |
-| `items` | id | worldId, timelineId, ownerId, itemId | 物品实例（背包/装备/地面） |
-| `quests` | id | worldId, timelineId, status | 任务状态 |
+| `characters` | [worldId, timelineId, id] | worldId, timelineId, worldId+timelineId, id, locationId, alive | 角色/NPC 状态 |
+| `locations` | [worldId, timelineId, id] | worldId, timelineId, worldId+timelineId, id, locationId | 地点运行时状态（已发现、已发生事件） |
+| `items` | [worldId, timelineId, id] | worldId, timelineId, worldId+timelineId, id, ownerId, itemId | 物品实例（背包/装备/地面） |
+| `quests` | [worldId, timelineId, id] | worldId, timelineId, worldId+timelineId, id, status | 任务状态 |
 | `events` | id | timelineId+seq（唯一）, timelineId+type, actorId, worldId | 事件日志（增量追加） |
 | `memories` | id | timelineId+status, timelineId+category, importanceLevel | 结构化记忆 |
 | `summaries` | id | timelineId+fromSeq | 摘要 |
@@ -977,8 +977,8 @@ interface SaveMigratorDefinition { id: string; fromVersion: number; toVersion: n
 
 ## 11. 版本与迁移
 
-- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前；当前 IndexedDB 版本为 5，v3→v4 为世界级插件数据索引/命名空间支持，v4→v5 移除空的 `relationships` 仓库（关系数据内嵌于 `CharacterState.relationships`），旧全局数据不自动分配世界。
-- `formatVersion`（SaveFile）：导出格式版本。
+- `schemaVersion`（全局，schemaVersions 仓库记录）：数据库结构版本，升级只向前；当前 IndexedDB 版本为 6。v3→v4 新增世界级插件数据命名空间，旧全局数据可显式复制。v4→v5 移除空的 `relationships` 仓库。v5→v6 在同一事务中迁移四类实体缓存主键。打开旧时间线时，完整的权威日志可补齐此前被其他时间线覆盖的缓存。
+- `formatVersion`（SaveFile）：导出格式版本，实体缓存主键迁移后仍为 4。
 - 世界数据 `schemaVersion`：世界定义结构版本，导入旧版本世界走 world-serializer 的迁移链。
 - 规则集 `version`：游戏内规则版本，变更产生 RULESET_CHANGED 事件；历史事件保留其发生时段的 rulesetVersion。
 - 所有迁移函数登记在 migration-manager，测试覆盖"升级不丢数据、迁移失败可恢复"。

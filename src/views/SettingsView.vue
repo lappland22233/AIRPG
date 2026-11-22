@@ -2,12 +2,14 @@
 import { computed, onMounted, ref } from "vue";
 import { Moon, Sun, HardDrive, Trash2, RefreshCw, Download, FolderOpen } from "@lucide/vue";
 import { useSettingsStore } from "@/app/stores/settings";
+import { useGameStore } from "@/app/stores/game";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
 import { describeStorageUsage, resetAllLocalData } from "@/modules/save/maintenance-service";
 
 const settings = useSettingsStore();
 const worldStore = useWorldStore();
+const game = useGameStore();
 const { showError, showSuccess } = useToast();
 
 const storageText = ref("—");
@@ -52,6 +54,7 @@ async function clearAllData(): Promise<void> {
   try {
     // P2-15：事务与仓库名单收在维护服务里，视图只调用服务
     const result = await resetAllLocalData();
+    game.reset();
     await worldStore.loadWorlds();
     await refreshStorage();
     showSuccess(

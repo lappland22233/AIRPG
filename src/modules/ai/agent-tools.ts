@@ -7,6 +7,7 @@ import { verifyProposalEvent } from "@/modules/engine/proposal-verifier";
 import { validateProposals, type ValidatedProposal } from "./output-validator";
 import { validateAgainstSchema } from "@/modules/engine/schema-validator";
 import { memoryService } from "@/modules/memory/memory-service";
+import { memoryVisibilityIssue } from "@/modules/memory/retrieval-engine";
 import { resolveMemoryPreset, type EffectiveMemoryPreset } from "@/modules/memory/memory-settings";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { agentQueryCache } from "./agent-cache";
@@ -134,8 +135,9 @@ export function createWorldTools(input: {
   const reservations = input.reservedIds ?? new Map<string, string>();
   const snapshotHash = fnv1a32Hex(stableStringify(serializeState(state)));
   const scope = `${state.worldId}|${state.timelineId}|${state.lastEventSeq}|${state.rulesetVersion}|${state.world.updatedAt}|${memoryService.index.Version}|${role}|${(input.characterIds ?? []).slice().sort().join(",")}|${snapshotHash}|${input.config?.aiEmbeddings ? `${input.config.apiBaseUrl}:${modelNameForTask(input.config, "embedding")}` : "lexical"}`;
-  const visibleMemory = (m: MemoryRecord) => m.worldId === state.worldId && m.timelineId === state.timelineId
-    && m.status === "active" && (!restricted || knownFactIds.has(m.id) || m.sourceEventIds.some(id => knownEventIds.has(id)));
+  const memoryScope = { worldId: state.worldId, timelineId: state.timelineId, currentSeq: state.lastEventSeq, currentWorldTime: state.worldTime };
+  const visibleMemory = (m: MemoryRecord) => !memoryVisibilityIssue(m, memoryScope)
+    && (!restricted || knownFactIds.has(m.id) || m.sourceEventIds.some(id => knownEventIds.has(id)));
   const visibleCharacter = (id: string) => !restricted || actors.some(actor => actor.id === id || (actor.locationId === state.characters.get(id)?.locationId));
   // The player's discovered map is not evidence of what another character knows.
   // A knowledge record can name an entity directly, or point to an active,
@@ -145,8 +147,7 @@ export function createWorldTools(input: {
     if (knowledge.knowledgeKind !== "certain") return false;
     if (knowledge.factId === id) return true;
     const memory = memoryService.index.get(knowledge.factId);
-    return !!memory && memory.worldId === state.worldId && memory.timelineId === state.timelineId && memory.status === "active"
-      && memory.factKind === "certain"
+    return !!memory && visibleMemory(memory) && memory.factKind === "certain"
       && (memory.subjectIds.includes(id) || memory.relatedEntityIds.includes(id));
   }));
   const visibleLocation = (id: string) => !restricted || actors.some(actor => actor.locationId === id) || actorKnowsEntity(id);

@@ -11,6 +11,7 @@ import type {
   PluginModule,
   PluginPermission,
   PluginStatus,
+  PluginStorage,
   PluginDataMigrationStep,
   PluginSaveRedactor,
 } from "@/types";
@@ -24,8 +25,10 @@ import { ENGINE_VERSION } from "@/modules/save/save-format";
 import { findExtensionConflicts, extensionsOf, releaseExtensions, type ExtensionClaim } from "./extension-registry";
 import { listAllowedHosts } from "./host-whitelist";
 import { SandboxPluginModule } from "./sandbox-module";
+import { stagePluginSetupStorage } from "./plugin-storage";
+import { stableStringify } from "@/utils/stable-stringify";
 import {
-  executePluginDataMigration,
+  preparePluginDataMigration,
   registerPluginDataMigrator,
   registerPluginSaveRedactor,
   getPluginSaveRedactor,
@@ -68,8 +71,8 @@ export class PluginManager {
   private readonly saveRedactors = new Map<string, PluginSaveRedactor>();
   /** persisted status='enabled' is an intent; registrations are process-local. */
   private readonly activePlugins = new Set<string>();
-  /** per-plugin enable 互斥锁，防止并发 setup */
-  private readonly enableLocks = new Map<string, Promise<void>>();
+  private readonly storageGuards = new Map<string, { writable: boolean }>();
+  private readonly lifecycleLocks = new Map<string, Promise<unknown>>();
   private loaded = false;
 
   /** 从仓库加载已安装插件（应用启动时调用） */
@@ -143,7 +146,8 @@ export class PluginManager {
   private async resolveModule(instance: PluginInstance): Promise<PluginModule | undefined> {
     const entry = instance.manifest.entry;
     if (entry.startsWith("builtin:")) {
-      return BUILTIN_PLUGIN_MODULES[entry.slice("builtin:".length)];
+      const candidate = BUILTIN_PLUGIN_MODULES[entry.slice("builtin:".length)];
+      return candidate?.manifest.id === instance.id && candidate.manifest.version === instance.manifest.version ? candidate : undefined;
     }
     if (instance.executionMode === "trusted-main") {
       const approval = instance.trustedApproval;
@@ -162,13 +166,9 @@ export class PluginManager {
       }
       return candidate as unknown as PluginModule;
     }
-    const existing = this.sandboxModules.get(instance.id);
-    if (existing) return existing;
-    const module = new SandboxPluginModule(instance, this.logFor(instance.id), (error, context) =>
+    return new SandboxPluginModule(instance, this.logFor(instance.id), (error, context) =>
       this.recordFailure(instance.id, error, context),
     );
-    this.sandboxModules.set(instance.id, module);
-    return module;
   }
 
   /** 安装（内置或显式 manifest）。外链插件必须显式 `trusted: true`。 */
@@ -219,22 +219,24 @@ export class PluginManager {
         ? { entry: manifest.entry, version: manifest.version, approvedAt: Date.now() }
         : undefined,
     };
+    await pluginInstancesRepository.addMany([instance]);
     this.instances.set(instance.id, instance);
-    await pluginInstancesRepository.put(instance);
     return instance;
   }
 
-  /** 启用：执行 setup()，注册扩展点。并发调用经 Promise 锁序列化。 */
+  /** 启用：执行 setup()，注册扩展点。 */
   async enable(id: string, options: { silent?: boolean } = {}): Promise<void> {
-    // per-plugin 互斥锁：防止并发 setup 造成重复注册
-    const existing = this.enableLocks.get(id);
-    if (existing) await existing.catch(() => {});
-    const lock = this.doEnable(id, options);
-    this.enableLocks.set(id, lock);
+    return this.withLifecycleLock(id, () => this.doEnable(id, options));
+  }
+
+  private async withLifecycleLock<T>(id: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.lifecycleLocks.get(id);
+    const pending = previous ? previous.catch(() => {}).then(operation) : operation();
+    this.lifecycleLocks.set(id, pending);
     try {
-      await lock;
+      return await pending;
     } finally {
-      if (this.enableLocks.get(id) === lock) this.enableLocks.delete(id);
+      if (this.lifecycleLocks.get(id) === pending) this.lifecycleLocks.delete(id);
     }
   }
 
@@ -247,15 +249,37 @@ export class PluginManager {
       await this.setStatus(instance, "isolated");
       throw new Error(`插件 ${id} 连续失败达阈值，已隔离`);
     }
-    // 扩展点冲突预检（P2-14）：与已启用插件占用同一 kind+target 时直接拒绝，避免 setup 到一半失败
-    const conflicts = findExtensionConflicts(id, instance.manifest.extensionPoints);
-    if (conflicts.length > 0) {
-      const detail = conflicts.map((c) => `${c.kind}:${c.target}（已被 ${c.owner} 占用）`).join("；");
-      throw new Error(`扩展点冲突，无法启用插件 ${id}：${detail}`);
-    }
+    this.assertExtensionAvailability(instance);
     const module = await this.resolveModule(instance);
     if (!module) throw new Error(`无法解析插件入口：${instance.manifest.entry}`);
+    try {
+      await this.activateRuntime(instance, module);
+    } catch (error) {
+      this.recordFailure(id, error, "setup");
+      await this.setStatus(instance, (this.failures.get(id) ?? 0) >= FAILURE_THRESHOLD ? "isolated" : "error");
+      throw error;
+    }
+    try {
+      await this.setStatus(instance, "enabled");
+    } catch (error) {
+      await this.deactivateRuntime(id, true);
+      throw error;
+    }
+    if (!options.silent) this.logFor(id).info(`已启用，注册扩展点 ${this.disposables.get(id)?.length ?? 0} 个`);
+  }
 
+  private assertExtensionAvailability(instance: PluginInstance): void {
+    const conflicts = findExtensionConflicts(instance.id, instance.manifest.extensionPoints);
+    if (conflicts.length > 0) {
+      const detail = conflicts.map((c) => `${c.kind}:${c.target}（已被 ${c.owner} 占用）`).join("；");
+      throw new Error(`扩展点冲突，无法启用插件 ${instance.id}：${detail}`);
+    }
+  }
+
+  private async activateRuntime(
+    instance: PluginInstance, module: PluginModule, storage?: PluginStorage, guard = { writable: true },
+  ): Promise<void> {
+    const id = instance.id;
     const disposables: Disposable[] = [];
     const api = createPluginApi(
       id,
@@ -264,33 +288,49 @@ export class PluginManager {
       (d) => disposables.push(d),
       (error, context) => this.recordFailure(id, error, context),
       {
-        getDataSchemaVersion: () => this.instances.get(id)?.manifest.dataSchemaVersion ?? 1,
+        getDataSchemaVersion: () => instance.manifest.dataSchemaVersion ?? 1,
+        storageOwner: instance.manifest,
+        storageCanWrite: () => guard.writable,
+        storage,
         onRegisterDataMigrator: (step) => registerPluginDataMigrator(id, step),
         onRegisterSaveRedactor: (redactor) => registerPluginSaveRedactor(id, redactor),
-      }
+      },
     );
+    this.storageGuards.set(id, guard);
+    if (module instanceof SandboxPluginModule) this.sandboxModules.set(id, module);
     try {
       await module.setup(api);
     } catch (error) {
+      guard.writable = false;
+      this.storageGuards.delete(id);
       this.disposeAll(id, disposables);
+      this.disposables.delete(id);
       releaseExtensions(id);
       this.sandboxModules.get(id)?.dispose();
-      this.recordFailure(id, error, "setup");
-      await this.setStatus(instance, (this.failures.get(id) ?? 0) >= FAILURE_THRESHOLD ? "isolated" : "error");
+      this.sandboxModules.delete(id);
       throw error;
     }
     this.disposables.set(id, disposables);
     this.loadedModules.set(id, module);
     this.activePlugins.add(id);
-    await this.setStatus(instance, "enabled");
-    if (!options.silent) this.logFor(id).info(`已启用，注册扩展点 ${disposables.length} 个`);
   }
 
   /** 停用：反注册全部扩展点，保留数据 */
   async disable(id: string): Promise<void> {
+    return this.withLifecycleLock(id, () => this.doDisable(id));
+  }
+
+  private async doDisable(id: string): Promise<void> {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
+    await this.setStatus(instance, "disabled");
+    await this.deactivateRuntime(id);
+  }
+
+  private async deactivateRuntime(id: string, suspendWrites = false): Promise<void> {
+    const storageGuard = this.storageGuards.get(id);
+    if (suspendWrites && storageGuard) storageGuard.writable = false;
     const module = this.loadedModules.get(id) ?? this.sandboxModules.get(id);
     this.disposeAll(id, this.disposables.get(id) ?? []);
     this.disposables.delete(id);
@@ -298,101 +338,148 @@ export class PluginManager {
     try {
       await module?.teardown?.();
     } catch (error) {
-      this.recordFailure(id, error, "teardown");
+      this.logFor(id).warn(`teardown: ${(error as Error).message}`);
     } finally {
+      if (storageGuard) storageGuard.writable = false;
+      this.storageGuards.delete(id);
       this.sandboxModules.get(id)?.dispose();
       releaseExtensions(id);
       this.sandboxModules.delete(id);
       this.loadedModules.delete(id);
     }
-    await this.setStatus(instance, "disabled");
   }
 
   /** 卸载：停用 + 删除插件数据 + 移除实例 */
   async uninstall(id: string): Promise<void> {
+    return this.withLifecycleLock(id, () => this.doUninstall(id));
+  }
+
+  private async doUninstall(id: string): Promise<void> {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) return;
-    this.disposeAll(id, this.disposables.get(id) ?? []);
-    this.disposables.delete(id);
-    this.activePlugins.delete(id);
-    releaseExtensions(id);
-    try {
-      await (this.loadedModules.get(id) ?? this.sandboxModules.get(id))?.teardown?.();
-    } catch (error) {
-      this.recordFailure(id, error, "teardown");
-    }
-    this.sandboxModules.get(id)?.dispose();
-    this.sandboxModules.delete(id);
-    this.loadedModules.delete(id);
-    const data = await pluginDataRepository.byPlugin(id);
-    if (data.length > 0) await pluginDataRepository.deleteMany(data.map((d) => d.id));
+    await pluginInstancesRepository.deleteIfCurrent(instance);
+    await this.deactivateRuntime(id, true);
     this.instances.delete(id);
     this.failures.delete(id);
     this.logs.delete(id);
     this.dataMigrators.delete(id);
     this.saveRedactors.delete(id);
-    await pluginInstancesRepository.delete(id);
   }
 
-  /** 升级：同 id 替换 manifest；若原为启用则重新 setup */
+  /** Prepare all namespaces before atomically upgrading persisted data and manifest. */
   async upgrade(input: PluginManifest | unknown, options: InstallOptions = {}): Promise<PluginInstance> {
     await this.init();
     const raw = input as Record<string, unknown>;
     const id = typeof raw?.id === "string" ? raw.id : "";
-    const existing = this.instances.get(id);
-    const executionMode = options.executionMode ?? existing?.executionMode ?? "sandbox";
-    const parsed = parseManifest(input as unknown, ENGINE_VERSION, { allowedHosts: listAllowedHosts(), executionMode });
-    if (!parsed.ok || !parsed.manifest) throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
-    const manifest = parsed.manifest;
-    if (manifest.entry.startsWith("https://") && !options.trusted) {
-      throw new Error(`外链插件 ${manifest.id} 升级同样需要重新确认执行模式与来源`);
-    }
-    const current = this.instances.get(manifest.id);
-    if (!current) throw new Error(`插件未安装，无法升级：${manifest.id}`);
-    const wasEnabled = current.status === "enabled";
-    const existingMigrators = [
-      ...getPluginDataMigrators(manifest.id),
-      ...(this.dataMigrators.get(manifest.id) ?? []),
-      ...(this.loadedModules.get(manifest.id)?.dataMigrators ?? []),
-    ];
-    if (wasEnabled) await this.disable(manifest.id);
-    const granted = manifest.permissions.filter((p) => !SENSITIVE_PERMISSIONS.has(p));
-    const upgraded: PluginInstance = {
-      ...current,
-      manifest,
-      executionMode: manifest.entry.startsWith("https://") ? executionMode : undefined,
-      trustedApproval: manifest.entry.startsWith("https://") && options.trusted
-        ? { entry: manifest.entry, version: manifest.version, approvedAt: Date.now() }
-        : undefined,
-      grantedPermissions: granted,
-      status: "installed",
-      updatedAt: Date.now(),
-    };
-    this.instances.set(manifest.id, upgraded);
-    await pluginInstancesRepository.put(upgraded);
+    return this.withLifecycleLock(id, async () => {
+      const existing = this.instances.get(id);
+      const executionMode = options.executionMode ?? existing?.executionMode ?? "sandbox";
+      const parsed = parseManifest(input, ENGINE_VERSION, { allowedHosts: listAllowedHosts(), executionMode });
+      if (!parsed.ok || !parsed.manifest) throw new Error(`manifest 校验失败：${parsed.errors.join("；")}`);
+      const manifest = parsed.manifest;
+      const isExternal = manifest.entry.startsWith("https://");
+      if (isExternal && !options.trusted) {
+        throw new Error(`外链插件 ${manifest.id} 升级同样需要重新确认执行模式与来源`);
+      }
+      const current = this.instances.get(manifest.id);
+      if (!current) throw new Error(`插件未安装，无法升级：${manifest.id}`);
 
-    // 数据版本迁移检查（若 targetDataVersion > currentDataVersion 则执行迁移通道）
-    const currentDataVersion = current.manifest.dataSchemaVersion ?? 1;
-    const nextDataVersion = manifest.dataSchemaVersion ?? 1;
-    if (nextDataVersion > currentDataVersion) {
-      const nextModule = await this.resolveModule(upgraded);
-      const steps = [
-        ...existingMigrators,
-        ...(this.dataMigrators.get(manifest.id) ?? []),
-        ...(nextModule?.dataMigrators ?? []),
+      const [baseline, baselineData] = await Promise.all([
+        pluginInstancesRepository.get(manifest.id),
+        pluginDataRepository.byPlugin(manifest.id),
+      ]);
+      // Runtime errors can add diagnostics to the local copy without changing the persisted instance.
+      const { errorInfo: _runtimeError, ...currentVersion } = current;
+      const { errorInfo: _storedError, ...storedVersion } = baseline ?? {};
+      if (!baseline || stableStringify(currentVersion) !== stableStringify(storedVersion)) {
+        throw new Error("该插件已由其他会话修改，请刷新后重新升级。");
+      }
+
+      const wasEnabled = current.status === "enabled";
+      const oldRuntime = this.loadedModules.get(manifest.id);
+      const previousFailures = this.failures.get(manifest.id);
+      const upgraded: PluginInstance = {
+        ...baseline,
+        manifest,
+        executionMode: isExternal ? executionMode : undefined,
+        source: isExternal ? "external" : "builtin",
+        trustedApproval: isExternal ? { entry: manifest.entry, version: manifest.version, approvedAt: Date.now() } : undefined,
+        // Sensitive grants are version-specific and require a fresh confirmation.
+        grantedPermissions: manifest.permissions.filter((permission) => !SENSITIVE_PERMISSIONS.has(permission)),
+        status: wasEnabled ? "enabled" : current.status === "disabled" ? "disabled" : "installed",
+        errorInfo: undefined,
+        updatedAt: Date.now(),
+      };
+      const from = current.manifest.dataSchemaVersion ?? 1;
+      const to = manifest.dataSchemaVersion ?? 1;
+      if (wasEnabled) this.assertExtensionAvailability(upgraded);
+      const candidate = wasEnabled || to > from ? await this.resolveModule(upgraded) : undefined;
+      if (!candidate && (wasEnabled || to > from)) throw new Error(`无法解析插件入口：${manifest.entry}`);
+      const migrations = await preparePluginDataMigration(manifest.id, baselineData, from, to, [
+        ...(candidate?.dataMigrators ?? []),
+        ...getPluginDataMigrators(manifest.id),
+        ...(oldRuntime?.dataMigrators ?? []),
+      ], candidate?.migrateData);
+      const replacedIds = new Set(migrations.flatMap((group) => group.before.map((record) => record.id)));
+      const upgradedData = [
+        ...baselineData.filter((record) => !replacedIds.has(record.id)),
+        ...migrations.flatMap((group) => group.after),
       ];
-      await executePluginDataMigration(
-        manifest.id,
-        currentDataVersion,
-        nextDataVersion,
-        steps,
-        nextModule?.migrateData,
-      );
-      this.logFor(manifest.id).info(`数据架构版本成功迁移：v${currentDataVersion} -> v${nextDataVersion}`);
-    }
-    if (wasEnabled) await this.enable(manifest.id);
-    return this.instances.get(manifest.id)!;
+      if (!wasEnabled || !candidate) {
+        await pluginInstancesRepository.commitUpgrade(baseline, upgraded, baselineData, migrations);
+        this.instances.set(manifest.id, upgraded);
+        this.failures.delete(manifest.id);
+        return upgraded;
+      }
+
+      // Setup can see the migrated values while its supported storage writes are staged.
+      // Only pause the old extensions after every namespace has been prepared.
+      const guard = { writable: true };
+      const staged = stagePluginSetupStorage(manifest.id, manifest, upgradedData, () => guard.writable);
+      await this.deactivateRuntime(manifest.id, true);
+      try {
+        await this.activateRuntime(upgraded, candidate, staged.storage, guard);
+        const afterSetup = staged.changes();
+        const changedWorlds = new Set(afterSetup.map((group) => group.worldId));
+        const replacements = [
+          ...migrations.filter((group) => group.worldId === undefined || !changedWorlds.has(group.worldId)),
+          ...afterSetup.map(({ worldId, after }) => ({ before: baselineData.filter((record) => record.worldId === worldId), after })),
+        ];
+        await pluginInstancesRepository.commitUpgrade(baseline, upgraded, baselineData, replacements);
+        this.instances.set(manifest.id, upgraded);
+        this.failures.delete(manifest.id);
+        staged.activate();
+      } catch (error) {
+        staged.discard();
+        await this.deactivateRuntime(manifest.id, true);
+        const latest = await pluginInstancesRepository.get(manifest.id);
+        if (latest) this.instances.set(manifest.id, latest);
+        else this.instances.delete(manifest.id);
+        if (previousFailures === undefined) this.failures.delete(manifest.id);
+        else this.failures.set(manifest.id, previousFailures);
+        // Do not reactivate a stale module if another tab committed a different version.
+        if (oldRuntime && latest?.status === "enabled" &&
+            latest.manifest.version === current.manifest.version && latest.manifest.entry === current.manifest.entry &&
+            latest.manifest.dataSchemaVersion === current.manifest.dataSchemaVersion && latest.executionMode === current.executionMode) {
+          const restoreGuard = { writable: true };
+          const restoreStorage = stagePluginSetupStorage(manifest.id, latest.manifest,
+            await pluginDataRepository.byPlugin(manifest.id), () => restoreGuard.writable);
+          try {
+            await this.activateRuntime(latest, oldRuntime, restoreStorage.storage, restoreGuard);
+            // Re-register the old capabilities without applying setup writes a second time.
+            restoreStorage.activate();
+          } catch (restoreError) {
+            restoreStorage.discard();
+            this.logFor(manifest.id).error(`旧版本未改动，但恢复扩展失败：${(restoreError as Error).message}`);
+            throw new Error("数据和清单未被升级，但旧版本暂时无法重新启用。", { cause: restoreError });
+          }
+        }
+        throw error;
+      }
+      if (migrations.length > 0) this.logFor(manifest.id).info(`数据架构版本成功迁移：v${from} -> v${to}`);
+      return upgraded;
+    });
   }
 
   /** 获取插件注册或导出的数据迁移规则列表 */
@@ -409,6 +496,10 @@ export class PluginManager {
 
   /** 授权/撤销敏感权限；启用状态下重新 setup 以生效。敏感权限授权需显式确认。 */
   async setPermission(id: string, permission: PluginPermission, granted: boolean, options?: { confirmed?: boolean }): Promise<void> {
+    return this.withLifecycleLock(id, () => this.doSetPermission(id, permission, granted, options));
+  }
+
+  private async doSetPermission(id: string, permission: PluginPermission, granted: boolean, options?: { confirmed?: boolean }): Promise<void> {
     await this.init();
     const instance = this.instances.get(id);
     if (!instance) throw new Error(`插件未安装：${id}`);
@@ -418,23 +509,24 @@ export class PluginManager {
     const set = new Set(instance.grantedPermissions);
     if (granted) set.add(permission);
     else set.delete(permission);
-    instance.grantedPermissions = [...set];
-    instance.updatedAt = Date.now();
-    await pluginInstancesRepository.put(instance);
-    if (instance.status === "enabled") {
-      await this.disable(id);
-      await this.enable(id, { silent: true });
+    const updated = { ...instance, grantedPermissions: [...set], updatedAt: Date.now() };
+    await pluginInstancesRepository.updateIfCurrent(instance, updated);
+    this.instances.set(id, updated);
+    if (updated.status === "enabled") {
+      await this.deactivateRuntime(id);
+      await this.doEnable(id, { silent: true });
     }
   }
 
   /** 手动恢复被隔离的插件 */
   async restore(id: string): Promise<void> {
-    await this.init();
-    const instance = this.instances.get(id);
-    if (!instance) throw new Error(`插件未安装：${id}`);
-    this.failures.set(id, 0);
-    if (instance.errorInfo) instance.errorInfo = undefined;
-    await this.setStatus(instance, "disabled");
+    return this.withLifecycleLock(id, async () => {
+      await this.init();
+      const instance = this.instances.get(id);
+      if (!instance) throw new Error(`插件未安装：${id}`);
+      await this.setStatus({ ...instance, errorInfo: undefined }, "disabled");
+      this.failures.set(id, 0);
+    });
   }
 
   private disposeAll(id: string, disposables: Disposable[]): void {
@@ -449,10 +541,9 @@ export class PluginManager {
   }
 
   private async setStatus(instance: PluginInstance, status: PluginStatus): Promise<void> {
-    instance.status = status;
-    instance.updatedAt = Date.now();
-    this.instances.set(instance.id, instance);
-    await pluginInstancesRepository.put(instance);
+    const next = { ...instance, status, updatedAt: Date.now() };
+    await pluginInstancesRepository.updateIfCurrent(instance, next);
+    this.instances.set(instance.id, next);
   }
 
   private recordFailure(id: string, error: unknown, context = "runtime"): void {
@@ -464,7 +555,11 @@ export class PluginManager {
       instance.errorInfo = { message, at: Date.now(), failures: count };
       this.logFor(id).error(`${context}: ${message}（失败 ${count}/${FAILURE_THRESHOLD}）`);
       if (count >= FAILURE_THRESHOLD) {
-        void this.isolate(id);
+        void this.withLifecycleLock(id, async () => {
+          if (this.instances.get(id) === instance && (this.failures.get(id) ?? 0) >= FAILURE_THRESHOLD) {
+            await this.isolate(id);
+          }
+        }).catch((error) => this.logFor(id).warn((error as Error).message));
       }
     }
   }
@@ -472,14 +567,11 @@ export class PluginManager {
   private async isolate(id: string): Promise<void> {
     const instance = this.instances.get(id);
     if (!instance || instance.status === "isolated") return;
-    this.disposeAll(id, this.disposables.get(id) ?? []);
-    this.disposables.delete(id);
-    this.activePlugins.delete(id);
-    releaseExtensions(id);
-    this.sandboxModules.get(id)?.dispose();
-    this.sandboxModules.delete(id);
-    this.loadedModules.delete(id);
-    await this.setStatus(instance, "isolated");
+    try {
+      await this.setStatus(instance, "isolated");
+    } finally {
+      await this.deactivateRuntime(id, true);
+    }
   }
 }
 

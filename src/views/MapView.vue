@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { Footprints, MapPin, Navigation } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -12,14 +12,18 @@ const game = useGameStore();
 const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
+watch([worldId, () => route.query.timeline], ([id]) => {
+  if (id) void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 
 const dynamicIds = computed(() => new Set(game.dynamicLocationIds));
 
 const isReachable = (id: string) => game.reachableLocations.some((l) => l.id === id);
 
 async function moveTo(locId: string): Promise<void> {
+  const runtime = game.getRuntime();
   const result = await game.submitAction("move", { toLocationId: locId });
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "无法前往该地点");
   else await router.push({ name: "game", params: { worldId: worldId.value } });
 }

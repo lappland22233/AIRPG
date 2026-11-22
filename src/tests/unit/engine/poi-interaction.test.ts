@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { createSnapshot } from "@/modules/save/snapshot-manager";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import type { LocationDefinition } from "@/types";
@@ -10,10 +11,11 @@ describe("M1.1: POI 交互与路途遭遇引擎", () => {
 
   beforeEach(async () => {
     await resetDatabase();
-    const world = testWorld();
+    const world = { ...testWorld(), id: "poi-encounter-fixture" };
 
     const startLoc = world.locations.find((l) => l.discoveredByDefault) ?? world.locations[0];
     startLocationId = startLoc.id;
+    startLoc.dangerLevel = 0;
 
     const locWithPoi: LocationDefinition = {
       id: "loc_poi_chamber",
@@ -106,7 +108,8 @@ describe("M1.1: POI 交互与路途遭遇引擎", () => {
     // 验证 POI 已标记消耗
     const chamber = state.world.locations.find((l) => l.id === "loc_poi_chamber")!;
     const chest = chamber.pointsOfInterest!.find((p) => p.id === "poi_ancient_chest")!;
-    expect(chest.isDepleted).toBe(true);
+    expect(chest.isDepleted).toBeUndefined();
+    expect(state.locationRuntime.get(chamber.id)?.depletedPoiIds).toContain(chest.id);
 
     // 再次交互应当抛出异常被拒绝
     await expect(
@@ -119,6 +122,30 @@ describe("M1.1: POI 交互与路途遭遇引擎", () => {
         },
       }),
     ).rejects.toThrow("该兴趣点已被耗尽或已开启");
+  });
+
+  it("写入失败不会耗尽兴趣点，快照读档仍保留真正的消耗", async () => {
+    await runtime.submit({ type: "move", actorId: playerId, parameters: { toLocationId: "loc_poi_chamber" } });
+    runtime.getPlayer()!.finalAttributes.agility = 20;
+    const interact = (game: GameRuntime) => game.submit({
+      type: "interact_poi", actorId: playerId,
+      parameters: { poiId: "poi_ancient_chest", actionId: "unlock_chest" },
+    });
+    const original = IDBObjectStore.prototype.add;
+    const fail = vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === "events" && value.type === "POI_INTERACTED") throw new Error("模拟写入失败");
+      return original.call(this, value, key);
+    });
+    try {
+      await expect(interact(runtime)).rejects.toThrow("模拟写入失败");
+    } finally {
+      fail.mockRestore();
+    }
+    expect(runtime.getState().locationRuntime.get("loc_poi_chamber")?.depletedPoiIds).toBeUndefined();
+    expect((await interact(runtime)).committed).toBe(true);
+    await createSnapshot(runtime, "manual");
+    const restored = (await GameRuntime.load(runtime.worldId))!;
+    await expect(interact(restored)).rejects.toThrow("该兴趣点已被耗尽");
   });
 
   it("当在具有危险度的连接移动时能派生 TRAVEL_ENCOUNTER_TRIGGERED 事件", async () => {

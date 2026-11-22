@@ -1,12 +1,15 @@
 /**
- * 存档服务：全量 SaveFile 收集/导出、八步校验导入（分块写入）、
+ * 存档服务：全量 SaveFile 收集/导出、校验与原子导入、
  * 手动快照、回档、分支、完整性诊断的统一门面。
  */
 
 import { uuid } from "@/db/uuid";
+import { ENTITY_CACHE_STORES, ENTITY_CACHE_VERSION } from "@/db/entity-cache-key";
+import { addEntityCache } from "@/modules/engine/entity-cache";
+import type { GameState } from "@/modules/engine/game-state";
 import { deepClone } from "@/db/clone";
 import { checksumOf, inferChecksumAlgorithm } from "@/db/checksum";
-import { runInTransaction } from "@/db/indexed-db";
+import { requestToPromise, runInTransaction } from "@/db/indexed-db";
 import type { StoreName } from "@/db/schema";
 import type { GameEvent } from "@/types/events";
 import type {
@@ -20,42 +23,26 @@ import type {
   SaveFile,
   SaveImportResult,
   Snapshot,
-  SerializedGameState,
   TimelineMeta,
   WorldId,
   TimelineId,
 } from "@/types/save";
 import type { MemoryRecord, SummaryRecord } from "@/types/memory";
-import type { CombatState } from "@/types/combat-session";
 import type { WorldDefinition } from "@/types/world";
 import type { PluginDataRecord, PluginInstance } from "@/types/plugin";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { normalizeWorldDefinition } from "@/modules/world/world-serializer";
 import { timelinesRepository, mainTimelineId } from "@/db/repositories/timelines-repository";
-import { eventsRepository } from "@/db/repositories/events-repository";
-import { memoriesRepository } from "@/db/repositories/memories-repository";
-import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
-import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
-import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
-import { pluginDataRepository, pluginDataId } from "@/db/repositories/plugin-data-repository";
-import { pluginInstancesRepository } from "@/db/repositories/plugin-instances-repository";
-import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
-import { charactersRepository } from "@/db/repositories/characters-repository";
-import { locationsRepository } from "@/db/repositories/locations-repository";
-import { itemsRepository } from "@/db/repositories/items-repository";
-import { questsRepository } from "@/db/repositories/quests-repository";
-import { applyEvents, createEmptyState, deserializeState, serializeState, type GameState } from "@/modules/engine/game-state";
-import { instantiateQuests } from "@/modules/engine/quest-engine";
-import { backfillQuestDeadlines } from "@/modules/engine/quest-deadline";
-import { countPlayerTurns } from "@/modules/engine/turn-count";
-import { verifyEventChain } from "@/modules/engine/event-store";
-import { SeedableRandom } from "@/modules/engine/random-source";
+import { pluginDataId } from "@/db/repositories/plugin-data-repository";
+import { GameStatesRepository } from "@/db/repositories/game-states-repository";
+import { serializeState } from "@/modules/engine/game-state";
+import { restoreSnapshotState, restoreTimelineState, snapshotMatchesEvent } from "@/modules/engine/timeline-recovery";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
 import { computeSaveChecksum, validateSaveFile } from "./save-validator";
 import { ENGINE_VERSION, SAVE_FORMAT_VERSION } from "./save-format";
 import { createSnapshot } from "./snapshot-manager";
-import { createBranch, deriveTurnCount, persistState, rollbackTimeline } from "./timeline-manager";
+import { createBranch, rollbackTimeline } from "./timeline-manager";
 import { checkTimelineIntegrity, planRepair, repairTimeline, type RepairPlan } from "./integrity-service";
 import { remapEventReferences, remapSnapshotState } from "./event-reference-remap";
 import { PLUGIN_DATA_LIMITS, pluginDataSize } from "@/modules/plugin/storage-limits";
@@ -270,86 +257,6 @@ function collectExportData(worldId: WorldId): Promise<ExportCollection> {
   );
 }
 
-/**
- * 用事务内预取的数据在内存里重建权威状态（P0-1）。
- *
- * `GameRuntime.load` 自己会开事务读库，无法在导出事务内调用；引擎不在本任务的
- * 可改范围内，因此这里按 `load()` 的口径逐行对齐重建：快照选取（摘要不符则跳过）、
- * 回合数的权威来源（完整事件链 > 状态头）、任务截止时间回填、战斗会话从事件流恢复。
- * 差异：不做 `assertConditionsRegistered`（引擎侧私有静态方法）——导出不应因插件未启用而失败。
- */
-async function rebuildSerializedState(
-  world: WorldDefinition,
-  timelineId: TimelineId,
-  events: GameEvent[],
-  snapshots: Snapshot[],
-  head: GameStateHead | undefined,
-): Promise<SerializedGameState | null> {
-  if (events.length === 0 && !head) return null;
-
-  const maxSeq = events.reduce((max, event) => Math.max(max, event.seq), 0);
-  const chain = verifyEventChain(events);
-  const candidates = snapshots.filter((snapshot) => snapshot.seq <= maxSeq).sort((a, b) => b.seq - a.seq);
-
-  let state: GameState | undefined;
-  let snapshotSeq = 0;
-  for (const candidate of candidates) {
-    if ((await checksumOf(candidate.state)) !== candidate.checksum) continue;
-    try {
-      state = deserializeState(candidate.state, world, timelineId);
-      snapshotSeq = candidate.seq;
-      break;
-    } catch {
-      // 与 GameRuntime.load 一致：结构不合法的快照跳过，退化为事件回放
-    }
-  }
-  if (state) {
-    applyEvents(state, events.filter((event) => event.seq > snapshotSeq));
-  } else {
-    state = createEmptyState(world, timelineId);
-    instantiateQuests(state);
-    applyEvents(state, events);
-  }
-
-  state.lastEventSeq = Math.max(maxSeq, head?.lastEventSeq ?? 0, state.lastEventSeq);
-  // 完整事件链是回合数的权威来源；损坏或不完整时保留状态头以便诊断。
-  const completeLog = chain.ok && events.length > 0 && (!head || head.lastEventSeq === maxSeq);
-  state.turnCount = completeLog ? countPlayerTurns(events) : (head?.turnCount ?? countPlayerTurns(events));
-  state = backfillQuestDeadlines(state, events, completeLog);
-
-  // 战斗会话从完整事件流恢复，不依赖状态快照是否包含战斗字段。
-  let combat: CombatState | undefined = state.combatSession ? deepClone(state.combatSession) : undefined;
-  let random = new SeedableRandom(
-    combat && Number.isFinite(state.combatRandomState) ? (state.combatRandomState as number) : Date.now() >>> 0,
-  );
-  for (const event of events) {
-    if (event.type === "COMBAT_SESSION_UPDATED") {
-      const session = event.payload.session as CombatState | undefined;
-      if (session && typeof session.id === "string" && Array.isArray(session.turnOrder) && Array.isArray(session.participants)) {
-        combat = structuredClone(session);
-        combat.worldId = world.id;
-        combat.timelineId = timelineId;
-        combat.commandSequence ??= 0;
-        const rawSeed = Number(event.payload.randomState);
-        if (!Number.isFinite(rawSeed) || rawSeed < 0) {
-          throw new Error(
-            `战斗检查点 randomState 非法（${String(event.payload.randomState)}）：` +
-            `必须为非负有限数。事件 id=${event.id}，seq=${event.seq}`,
-          );
-        }
-        random = new SeedableRandom(rawSeed);
-      }
-    } else if (event.type === "COMBAT_ENDED" && combat && combat.id === event.payload.combatId) {
-      combat.status = event.payload.outcome as CombatState["status"];
-    }
-  }
-  if (combat) {
-    state.combatSession = deepClone(combat);
-    state.combatRandomState = random.snapshot();
-  }
-  return serializeState(state);
-}
-
 /** 收集世界/时间线的全量存档内容（不含 API 密钥；插件数据按策略处理） */
 export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId): Promise<SaveFile> {
   const collected = await collectExportData(worldId);
@@ -367,19 +274,14 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   // 事务已提交，下面都是纯内存/异步计算（摘要、插件异步脱敏）
   const timelineEvents = events.filter((event) => event.timelineId === timelineId);
   const timelineSnapshots = snapshots.filter((snapshot) => snapshot.timelineId === timelineId);
-  const rebuilt = await rebuildSerializedState(
+  const { state } = await restoreTimelineState({
     world,
     timelineId,
-    timelineEvents,
-    timelineSnapshots,
-    collected.heads.get(timelineId),
-  );
-  const gameState: SerializedGameState = rebuilt
-    ?? (() => {
-      const state = createEmptyState(world, timelineId);
-      instantiateQuests(state);
-      return serializeState(state);
-    })();
+    events: timelineEvents,
+    snapshots: timelineSnapshots,
+    head: collected.heads.get(timelineId),
+  });
+  const gameState = serializeState(state);
 
   const withoutChecksum = {
     formatVersion: SAVE_FORMAT_VERSION,
@@ -407,68 +309,6 @@ export async function exportSaveJson(worldId: WorldId, timelineId: TimelineId): 
   return JSON.stringify(save, null, 2);
 }
 
-async function writeChunks<T>(items: T[], size: number, write: (batch: T[]) => Promise<void>): Promise<void> {
-  const chunk = Math.max(1, size);
-  for (let i = 0; i < items.length; i += chunk) {
-    await write(items.slice(i, i + chunk));
-  }
-}
-
-/** 导入写入的已落库主键（失败时按此清单回滚，P1-2） */
-interface WrittenRecords {
-  worlds: string[];
-  timelines: string[];
-  events: string[];
-  memories: string[];
-  summaries: string[];
-  snapshots: string[];
-  narrative: string[];
-  pluginData: string[];
-  overwrittenPluginData: PluginDataRecord[];
-  heads: string[];
-  slots: string[];
-}
-
-function emptyWritten(): WrittenRecords {
-  return { worlds: [], timelines: [], events: [], memories: [], summaries: [], snapshots: [], narrative: [], pluginData: [], overwrittenPluginData: [], heads: [], slots: [] };
-}
-
-/** 导入失败回滚：按清单删除本次会话写入的记录（倒序：先叶子后主体） */
-async function rollbackWritten(written: WrittenRecords, worldId?: string): Promise<void> {
-  try {
-    await eventsRepository.deleteMany(written.events);
-    await memoriesRepository.deleteMany(written.memories);
-    await summariesRepository.deleteMany(written.summaries);
-    await snapshotsRepository.deleteMany(written.snapshots);
-    await narrativeHistoryRepository.deleteMany(written.narrative);
-    await pluginDataRepository.deleteMany(written.pluginData);
-    if (written.overwrittenPluginData.length > 0) {
-      await pluginDataRepository.putMany(written.overwrittenPluginData);
-    }
-    await gameStatesRepository.deleteMany(written.heads);
-    await saveSlotsRepository.deleteMany(written.slots);
-    await timelinesRepository.deleteMany(written.timelines);
-    await worldsRepository.deleteMany(written.worlds);
-
-    if (worldId) {
-      const [chars, locs, items, quests] = await Promise.all([
-        charactersRepository.byIndex("worldId", worldId),
-        locationsRepository.byIndex("worldId", worldId),
-        itemsRepository.byIndex("worldId", worldId),
-        questsRepository.byIndex("worldId", worldId),
-      ]);
-      await Promise.all([
-        charactersRepository.deleteMany(chars.map((c) => c.id)),
-        locationsRepository.deleteMany(locs.map((l) => l.id)),
-        itemsRepository.deleteMany(items.map((i) => i.id)),
-        questsRepository.deleteMany(quests.map((q) => q.id)),
-      ]);
-    }
-  } catch (error) {
-    console.error("[worldloom] 导入回滚未完成，可能残留部分数据：", error);
-  }
-}
-
 /** 插件数据导入限额（P2-12）：防跨插件覆盖、巨量写入撑爆 IndexedDB */
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
@@ -476,7 +316,7 @@ const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 function collectPluginRecords(
   pluginDataObj: Record<string, Record<string, unknown>>,
   worldId: WorldId,
-): Array<{ id: string; pluginId: string; key: string; value: unknown; updatedAt: number }> {
+): PluginDataRecord[] {
   const pluginIds = Object.keys(pluginDataObj);
   if (pluginIds.length > PLUGIN_DATA_LIMITS.maxPlugins) {
     throw new Error(`插件数据包含 ${pluginIds.length} 个插件命名空间，超过上限 ${PLUGIN_DATA_LIMITS.maxPlugins}`);
@@ -535,29 +375,23 @@ function collectPluginRecords(
   return records;
 }
 
-/** 导入 SaveFile（已通过八步校验）：分块写入并重建权威状态 */
+const IMPORT_STORES: StoreName[] = [
+  ...ENTITY_CACHE_STORES,
+  "worlds", "timelines", "events", "memories", "summaries", "snapshots",
+  "narrativeHistory", "plugins", "pluginData", "gameStates", "saveSlots",
+];
+
+/** 准备和重放数据后，在同一个事务内发布世界及全部时间线。 */
 export async function importSaveFile(input: string | unknown, options: ImportOptions = {}): Promise<SaveImportResult> {
   const { validation, save } = await validateSaveFile(input);
-  if (!validation.ok || !save) {
-    throw new Error(`存档校验失败：${validation.errors.join("；")}`);
-  }
+  if (!validation.ok || !save) throw new Error(`存档校验失败：${validation.errors.join("；")}`);
   const chunkSize = options.chunkSize ?? 500;
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw new Error("导入分块大小必须是正整数");
   const progress = options.onProgress ?? (() => {});
   const warnings = [...validation.warnings];
-
   const originalWorldId = save.world.id;
-  let world = deepClone(save.world);
-  let renamed = false;
-  if (await worldsRepository.get(world.id)) {
-    world = { ...world, id: uuid(), name: `${world.name}（导入副本）`, updatedAt: Date.now() };
-    renamed = true;
-    warnings.push("已存在同 ID 世界，本次导入已作为新副本");
-  }
-  const newWorldId = world.id;
 
-  // 时间线 ID 重映射
-  // Older exports included metadata for every timeline but data only for the
-  // selected timeline. Do not create misleading empty timelines from them.
+  // A v0–v3 file may list timelines whose history it did not export.
   const populatedTimelines = new Set([
     ...save.events, ...save.memories, ...save.summaries, ...save.snapshots, ...save.narrativeHistory,
   ].map((record) => record.timelineId));
@@ -566,203 +400,191 @@ export async function importSaveFile(input: string | unknown, options: ImportOpt
     : save.timelines.filter((timeline) => timeline.id === save.activeTimelineId || populatedTimelines.has(timeline.id));
   const omittedTimelines = save.timelines.length - sourceTimelines.length;
   if (omittedTimelines > 0) warnings.push(`旧版存档未包含 ${omittedTimelines} 条其他时间线的数据，已跳过其空元数据`);
-  const timelineIdMap = new Map<string, string>();
-  for (const t of sourceTimelines) {
-    const newId = t.id.startsWith(`${originalWorldId}:`)
-      ? `${newWorldId}${t.id.slice(originalWorldId.length)}`
-      : `${newWorldId}:${uuid()}`;
-    timelineIdMap.set(t.id, newId);
+
+  const sourceTimelineIds = new Set(sourceTimelines.map((timeline) => timeline.id));
+  const sourceEventsByTimeline = new Map<string, Map<number, GameEvent>>();
+  for (const event of save.events) {
+    const timelineEvents = sourceEventsByTimeline.get(event.timelineId) ?? new Map();
+    timelineEvents.set(event.seq, event);
+    sourceEventsByTimeline.set(event.timelineId, timelineEvents);
   }
-  const mapTimeline = (id: string): string => timelineIdMap.get(id) ?? `${newWorldId}:main`;
-
-  // 事件 ID 重映射（避免重复导入时主键冲突）
-  const eventIdMap = new Map<string, string>(save.events.map((event) => [event.id, uuid()]));
-  const events: GameEvent[] = save.events.map((event) => remapEventReferences(event, newWorldId, mapTimeline(event.timelineId), eventIdMap));
-  const remapEventIds = (ids: string[] | undefined): string[] =>
-    (ids ?? []).map((id) => eventIdMap.get(id)).filter((x): x is string => !!x);
-
-  const timelines: TimelineMeta[] = sourceTimelines.map((t) => ({
-    ...deepClone(t),
-    id: mapTimeline(t.id),
-    worldId: newWorldId,
-    parentTimelineId: t.parentTimelineId ? timelineIdMap.get(t.parentTimelineId) : undefined,
-  }));
-  const memoryIdMap = new Map(save.memories.map((memory) => [memory.id, `mem_${uuid()}`]));
-  const memories = save.memories.map((m) => ({
-    ...deepClone(m),
-    id: memoryIdMap.get(m.id)!,
-    worldId: newWorldId,
-    timelineId: mapTimeline(m.timelineId),
-    sourceEventIds: remapEventIds(m.sourceEventIds),
-    supersededBy: m.supersededBy ? memoryIdMap.get(m.supersededBy) : undefined,
-  }));
-  const summaries = save.summaries.map((s) => ({
-    ...deepClone(s),
-    id: uuid(),
-    worldId: newWorldId,
-    timelineId: mapTimeline(s.timelineId),
-    sourceEventIds: remapEventIds(s.sourceEventIds),
-  }));
-  const remappedSnapshots = await Promise.all(save.snapshots.map(async (snapshot): Promise<Snapshot | undefined> => {
-    try {
-      if (await checksumOf(snapshot.state) !== snapshot.checksum) return undefined;
-      const timelineId = mapTimeline(snapshot.timelineId);
-      const state = remapSnapshotState(snapshot.state, newWorldId, timelineId, eventIdMap);
-      // 与运行时加载使用同一结构检查，不能把摘要正确但无法恢复的快照重新签名。
-      deserializeState(state, world, timelineId);
-      const newChecksum = await checksumOf(state);
-      return {
-        ...deepClone(snapshot),
-        id: `snap_${uuid()}`,
-        worldId: newWorldId,
-        timelineId,
-        state,
-        checksum: newChecksum,
-        checksumAlg: inferChecksumAlgorithm(newChecksum),
-      };
-    } catch {
-      return undefined;
-    }
-  }));
-  const snapshots = remappedSnapshots.filter((snapshot): snapshot is Snapshot => snapshot !== undefined);
-  const skippedSnapshots = remappedSnapshots.length - snapshots.length;
-  if (skippedSnapshots > 0) warnings.push(`已跳过 ${skippedSnapshots} 个损坏的历史快照，将从有效快照或事件日志恢复`);
-  const narrativeHistory = save.narrativeHistory.map((n) => ({
-    ...deepClone(n),
-    id: uuid(),
-    worldId: newWorldId,
-    timelineId: mapTimeline(n.timelineId),
-    eventIds: remapEventIds(n.eventIds),
-  }));
-
-  // 插件数据先校验（P2-12）：非法标识 / 键碰撞 / 超限 → 抛错，此时尚未写入任何内容
-  const pluginDataObj = (save.pluginData ?? {}) as Record<string, Record<string, unknown>>;
-  const pluginRecords = collectPluginRecords(pluginDataObj, newWorldId);
-  // pluginData 仍为旧版全局命名空间时，导入可能覆盖现有键。记录原值，
-  // 失败回滚时恢复它们，而不是把导入前的数据删掉。
-  const overwrittenPluginData: PluginDataRecord[] = [];
-  for (const record of pluginRecords) {
-    const existing = await pluginDataRepository.get(record.id);
-    if (existing) overwrittenPluginData.push(existing);
-  }
-  const overwrittenIds = new Set(overwrittenPluginData.map((record) => record.id));
-
-  const written = emptyWritten();
-  try {
-    await worldsRepository.put(world);
-    written.worlds.push(world.id);
-    progress("world", 1, 1);
-    await timelinesRepository.putMany(timelines);
-    written.timelines.push(...timelines.map((t) => t.id));
-    progress("timelines", timelines.length, timelines.length);
-
-    const totalEvents = events.length;
-    let writtenEvents = 0;
-    await writeChunks(events, chunkSize, async (batch) => {
-      await eventsRepository.putMany(batch);
-      written.events.push(...batch.map((e) => e.id));
-      writtenEvents += batch.length;
-      progress("events", writtenEvents, totalEvents);
-    });
-    await writeChunks(memories, chunkSize, async (batch) => {
-      await memoriesRepository.putMany(batch);
-      written.memories.push(...batch.map((m) => m.id));
-    });
-    await writeChunks(summaries, chunkSize, async (batch) => {
-      await summariesRepository.putMany(batch);
-      written.summaries.push(...batch.map((s) => s.id));
-    });
-    await writeChunks(snapshots, chunkSize, async (batch) => {
-      await snapshotsRepository.putMany(batch);
-      written.snapshots.push(...batch.map((s) => s.id));
-    });
-    await writeChunks(narrativeHistory, chunkSize, async (batch) => {
-      await narrativeHistoryRepository.putMany(batch);
-      written.narrative.push(...batch.map((n) => n.id));
-    });
-
-    // 插件数据：写回命名空间；缺少插件的数据保留并提示
-    await writeChunks(pluginRecords, chunkSize, async (batch) => {
-      await pluginDataRepository.putMany(batch);
-      written.pluginData.push(...batch.map((r) => r.id).filter((id) => !overwrittenIds.has(id)));
-      written.overwrittenPluginData = overwrittenPluginData;
-    });
-  } catch (error) {
-    await rollbackWritten(written);
-    throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`);
-  }
-
-  const installedPlugins = new Set((await pluginInstancesRepository.getAll()).map((i) => i.id));
-  for (const pluginId of Object.keys(pluginDataObj)) {
-    if (!installedPlugins.has(pluginId)) {
-      warnings.push(`缺少插件 ${pluginId}：其数据已保留，安装该插件后可恢复`);
+  const sourceSnapshots: Array<{ snapshot: Snapshot; sourceEvent?: GameEvent }> = [];
+  for (const snapshot of save.snapshots) {
+    const sourceEvent = sourceEventsByTimeline.get(snapshot.timelineId)?.get(snapshot.seq);
+    if (!sourceTimelineIds.has(snapshot.timelineId) || (snapshot.seq !== 0 && !sourceEvent)) continue;
+    if (!snapshotMatchesEvent(snapshot, sourceEvent)) continue;
+    if (await restoreSnapshotState(snapshot, save.world, snapshot.timelineId)) {
+      sourceSnapshots.push({ snapshot, sourceEvent });
     }
   }
-
-  const activeTimelineId = mapTimeline(save.activeTimelineId);
-
-  // 每个时间线的状态头（turnCount 由事件推导）
-  const eventsByTimeline = new Map<string, GameEvent[]>();
-  for (const event of events) {
-    const bucket = eventsByTimeline.get(event.timelineId) ?? [];
-    bucket.push(event);
-    eventsByTimeline.set(event.timelineId, bucket);
+  const skippedSnapshots = save.snapshots.length - sourceSnapshots.length;
+  if (skippedSnapshots > 0) {
+    warnings.push(`已跳过 ${skippedSnapshots} 个损坏的历史快照（或无法验证摘要），将从有效快照或事件日志恢复`);
   }
-  const heads = timelines.map((t) => {
-    const tlEvents = eventsByTimeline.get(t.id) ?? [];
-    const lastSeq = tlEvents.reduce((max, e) => Math.max(max, e.seq), 0);
-    const lastSnapshot = snapshots
-      .filter((s) => s.timelineId === t.id && s.seq <= lastSeq)
-      .sort((a, b) => b.seq - a.seq)[0];
-    const worldTime = t.id === activeTimelineId
-      ? save.gameState.worldTime
-      : (lastSnapshot?.state.worldTime ?? world.ruleset.time.startWorldTime);
-    return {
-      id: GameStatesRepository.headId(newWorldId, t.id),
-      worldId: newWorldId,
-      timelineId: t.id,
-      turnCount: deriveTurnCount(tlEvents),
-      lastEventSeq: lastSeq,
-      worldTime,
-      rulesetVersion: world.ruleset.version,
-      memoryIndexVersion: 0,
-      lastSnapshotId: lastSnapshot?.id,
-      updatedAt: Date.now(),
-    };
-  });
+
+  const pluginData = (save.pluginData ?? {}) as Record<string, Record<string, unknown>>;
+  let world = normalizeWorldDefinition(deepClone(save.world));
+  let renamed = Boolean(await worldsRepository.get(world.id));
+  // The readonly preflight avoids building an unused candidate in the usual
+  // duplicate case. Only the check inside the publishing transaction is authoritative.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (renamed) world = { ...world, id: uuid(), name: `${save.world.name}（导入副本）`, updatedAt: Date.now() };
+    const result = await publishImportedWorld(world, chunkSize, progress, {
+      save, sourceTimelines, sourceSnapshots, pluginData,
+    });
+    if (result) {
+      if (renamed) warnings.push("已存在同 ID 世界，本次导入已作为新副本");
+      for (const id of result.missingPlugins) warnings.push(`缺少插件 ${id}：其数据已保留，安装该插件后可恢复`);
+      return { worldId: world.id, timelineId: result.activeTimelineId, renamed, warnings, preview: validation.preview };
+    }
+    renamed = true;
+  }
+  throw new Error(`导入失败，无法分配存档世界标识：${originalWorldId}`);
+}
+
+async function publishImportedWorld(
+  world: WorldDefinition,
+  chunkSize: number,
+  progress: NonNullable<ImportOptions["onProgress"]>,
+  input: {
+    save: SaveFile;
+    sourceTimelines: TimelineMeta[];
+    sourceSnapshots: Array<{ snapshot: Snapshot; sourceEvent?: GameEvent }>;
+    pluginData: Record<string, Record<string, unknown>>;
+  },
+): Promise<{ activeTimelineId: TimelineId; missingPlugins: string[] } | undefined> {
+  const { save, sourceTimelines, sourceSnapshots, pluginData } = input;
+  const worldId = world.id;
+  const originalWorldId = save.world.id;
+  const timelineIds = new Map(sourceTimelines.map((timeline) => [
+    timeline.id,
+    timeline.id.startsWith(`${originalWorldId}:`)
+      ? `${worldId}${timeline.id.slice(originalWorldId.length)}`
+      : `${worldId}:${uuid()}`,
+  ]));
+  const timelines = sourceTimelines.map((timeline): TimelineMeta => ({
+    ...deepClone(timeline),
+    id: timelineIds.get(timeline.id)!,
+    worldId,
+    parentTimelineId: timeline.parentTimelineId ? timelineIds.get(timeline.parentTimelineId) : undefined,
+  }));
+  const activeTimelineId = timelineIds.get(save.activeTimelineId)!;
+  const eventIds = new Map(save.events.map((event) => [event.id, uuid()]));
+  const remapEventIds = (ids: string[] | undefined): string[] => (ids ?? []).flatMap((id) => eventIds.get(id) ?? []);
+  const events = save.events.map((event) => remapEventReferences(event, worldId, timelineIds.get(event.timelineId)!, eventIds));
+  const memoryIds = new Map(save.memories.map((memory) => [memory.id, `mem_${uuid()}`]));
+  const memories = save.memories.map((memory) => ({
+    ...deepClone(memory),
+    id: memoryIds.get(memory.id)!,
+    worldId,
+    timelineId: timelineIds.get(memory.timelineId) ?? mainTimelineId(worldId),
+    sourceEventIds: remapEventIds(memory.sourceEventIds),
+    supersededBy: memory.supersededBy ? memoryIds.get(memory.supersededBy) : undefined,
+  }));
+  const summaries = save.summaries.map((summary) => ({
+    ...deepClone(summary),
+    id: uuid(),
+    worldId,
+    timelineId: timelineIds.get(summary.timelineId) ?? mainTimelineId(worldId),
+    sourceEventIds: remapEventIds(summary.sourceEventIds),
+  }));
+  const narrative = save.narrativeHistory.map((entry) => ({
+    ...deepClone(entry),
+    id: uuid(),
+    worldId,
+    timelineId: timelineIds.get(entry.timelineId) ?? mainTimelineId(worldId),
+    eventIds: remapEventIds(entry.eventIds),
+  }));
+  const snapshots: Snapshot[] = [];
+  for (const { snapshot, sourceEvent } of sourceSnapshots) {
+    const timelineId = timelineIds.get(snapshot.timelineId)!;
+    const state = remapSnapshotState(snapshot.state, worldId, timelineId, eventIds);
+    const checksum = await checksumOf(state);
+    snapshots.push({
+      ...snapshot,
+      id: `snap_${uuid()}`, worldId, timelineId, state, checksum,
+      checksumAlg: inferChecksumAlgorithm(checksum),
+      sourceEventId: sourceEvent ? eventIds.get(sourceEvent.id) : undefined,
+    });
+  }
+
+  const pluginRecords = collectPluginRecords(pluginData, worldId);
+  const heads: GameStateHead[] = [];
+  const entityStates: GameState[] = [];
+  const now = Date.now();
   const slot = {
-    id: uuid(),
-    worldId: newWorldId,
-    timelineId: activeTimelineId,
+    id: uuid(), worldId, timelineId: activeTimelineId,
     slotType: "manual" as const,
     name: save.meta.slotName ?? `${world.name}（导入）`,
     turnCount: 0,
     currentQuestIds: [] as string[],
-    lastPlayedAt: Date.now(),
-    createdAt: Date.now(),
+    lastPlayedAt: now, createdAt: now,
     integrity: "ok" as const,
   };
-
-  try {
-    await gameStatesRepository.putMany(heads);
-    written.heads.push(...heads.map((h) => h.id));
-
-    const runtime = await GameRuntime.load(newWorldId, activeTimelineId);
-    if (runtime) await persistState(runtime);
-
-    slot.turnCount = runtime?.getState().turnCount ?? 0;
-    slot.currentQuestIds = runtime
-      ? [...runtime.getState().quests.values()].filter((q) => q.status === "active").map((q) => q.id)
-      : [];
-    await saveSlotsRepository.put(slot);
-    written.slots.push(slot.id);
-  } catch (error) {
-    // 收尾失败同样回滚：否则会留下「有事件、无状态头」的合法前缀存档（静默丢尾部）
-    await rollbackWritten(written, newWorldId);
-    throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`);
+  const eventsByTimeline = new Map<string, GameEvent[]>();
+  for (const event of events) {
+    const timelineEvents = eventsByTimeline.get(event.timelineId) ?? [];
+    timelineEvents.push(event);
+    eventsByTimeline.set(event.timelineId, timelineEvents);
+  }
+  for (const timeline of timelines) {
+    const { state, snapshot } = await restoreTimelineState({
+      world,
+      timelineId: timeline.id,
+      events: eventsByTimeline.get(timeline.id) ?? [],
+      snapshots: snapshots.filter((record) => record.timelineId === timeline.id),
+    });
+    entityStates.push(state);
+    heads.push({
+      id: GameStatesRepository.headId(worldId, timeline.id),
+      worldId,
+      timelineId: timeline.id,
+      lastEventSeq: state.lastEventSeq,
+      lastSnapshotId: snapshot?.id,
+      turnCount: state.turnCount,
+      worldTime: state.worldTime,
+      rulesetVersion: state.rulesetVersion,
+      memoryIndexVersion: 0,
+      entityCacheVersion: ENTITY_CACHE_VERSION,
+      revision: uuid(),
+      updatedAt: now,
+    });
+    if (timeline.id === activeTimelineId) {
+      slot.turnCount = state.turnCount;
+      slot.currentQuestIds = [...state.quests.values()].filter((quest) => quest.status === "active").map((quest) => quest.id);
+    }
   }
 
-  return { worldId: newWorldId, timelineId: activeTimelineId, renamed, warnings, preview: validation.preview };
+  try {
+    return await runInTransaction(IMPORT_STORES, "readwrite", async (tx) => {
+      const worldStore = tx.objectStore("worlds");
+      if (await requestToPromise(worldStore.getKey(worldId)) !== undefined) return undefined;
+      const installedIds = new Set(await requestToPromise(tx.objectStore("plugins").getAllKeys()));
+      const missingPlugins = Object.keys(pluginData).filter((id) => !installedIds.has(id));
+
+      await requestToPromise(worldStore.add(world));
+      progress("world", 1, 1);
+      await Promise.all(timelines.map((timeline) => requestToPromise(tx.objectStore("timelines").add(timeline))));
+      progress("timelines", timelines.length, timelines.length);
+
+      for (let offset = 0; offset < events.length; offset += chunkSize) {
+        const batch = events.slice(offset, offset + chunkSize);
+        await Promise.all(batch.map((event) => requestToPromise(tx.objectStore("events").add(event))));
+        progress("events", offset + batch.length, events.length);
+      }
+      for (const [storeName, records] of [
+        ["memories", memories], ["summaries", summaries], ["snapshots", snapshots], ["narrativeHistory", narrative],
+        ["pluginData", pluginRecords], ["gameStates", heads], ["saveSlots", [slot]],
+      ] as const) {
+        const store = tx.objectStore(storeName);
+        for (const record of records) store.add(record);
+      }
+      for (const state of entityStates) addEntityCache(tx, state);
+      return { activeTimelineId, missingPlugins };
+    });
+  } catch (error) {
+    throw new Error(`导入失败，已回滚本次写入：${(error as Error).message}`, { cause: error });
+  }
 }
 
 /** 统一门面 */

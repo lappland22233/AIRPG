@@ -32,6 +32,7 @@ export interface SandboxHostOptions {
   pluginId: string;
   /** 已通过白名单校验的 https 入口 */
   entry: string;
+  version: string;
   /** 授予的权限集合（宿主侧据此拦截 storage 等能力） */
   granted: ReadonlySet<PluginPermission>;
   storage: PluginStorage;
@@ -141,7 +142,7 @@ export class PluginSandboxHost {
 
   /** 在沙箱内执行插件 setup（注册请求经 onRegister 分流到宿主门面） */
   async setup(): Promise<void> {
-    await this.request("setup", { permissions: [...this.options.granted] });
+    await this.request("setup", { permissions: [...this.options.granted], pluginId: this.options.pluginId, version: this.options.version });
   }
 
   async teardown(): Promise<void> {

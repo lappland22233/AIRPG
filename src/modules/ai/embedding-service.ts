@@ -56,7 +56,10 @@ export async function createEmbeddings(options: {
     localParse: "等待向量响应",
   };
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), options.budget ? Math.max(1, Math.min(config.requestTimeoutMs, options.budget.limits.maxDurationMs - (Date.now() - options.budget.startedAt))) : config.requestTimeoutMs);
+  const timeoutMs = options.budget
+    ? Math.max(1, Math.min(config.requestTimeoutMs, options.budget.limits.maxDurationMs - (Date.now() - options.budget.startedAt)))
+    : config.requestTimeoutMs;
+  const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), timeoutMs);
   const abort = (): void => controller.abort(signal?.reason);
   if (signal?.aborted) controller.abort(signal.reason);
   else signal?.addEventListener("abort", abort, { once: true });
@@ -72,6 +75,7 @@ export async function createEmbeddings(options: {
       headers,
       body: JSON.stringify({ model: modelName, input: texts }),
       signal: controller.signal,
+      timeoutMs,
     });
     if (!response.ok) throw new Error(`向量服务返回 HTTP ${response.status}`);
     const raw = await response.json() as unknown;

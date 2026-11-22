@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, watch } from "vue";
 import { useRoute } from "vue-router";
 import { Backpack, Coins, Hand } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -12,7 +12,9 @@ const game = useGameStore();
 const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
+watch([worldId, () => route.query.timeline], ([id]) => {
+  if (id) void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 
 const items = computed(() =>
   (game.player?.inventory ?? []).map((slot) => ({
@@ -30,7 +32,9 @@ const currencies = computed(() =>
 );
 
 async function act(type: string, params: Record<string, unknown>, targetIds: string[] = []): Promise<void> {
+  const runtime = game.getRuntime();
   const result = await game.submitAction(type, params, targetIds);
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "操作失败");
 }
 </script>

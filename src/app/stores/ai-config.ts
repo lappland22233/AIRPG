@@ -71,13 +71,7 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     error.value = null;
     try {
       configs.value = (await aiConfigsRepository.getAll()).map(normalizeAiConfig);
-      // Electron 下预解密加密密钥到会话内存，使后续同步 resolveApiKey 可用
-      for (const config of configs.value) {
-        if (config.apiKeyStorage === "local" && isEncryptedKey(config.apiKey)) {
-          const decrypted = await resolveApiKeyAsync(config);
-          if (decrypted) setMemoryKey(config.id, decrypted);
-        }
-      }
+      await Promise.all(configs.value.map(resolveApiKeyAsync));
     } catch (e) {
       error.value = (e as Error).message;
     } finally {
@@ -162,19 +156,25 @@ export const useAiConfigStore = defineStore("ai-config", () => {
     // 尚未 loadConfigs 的编辑路径中丢失本地密钥。
     const existing = configs.value.find((item) => item.id === config.id)
       ?? (await aiConfigsRepository.get(config.id));
-    const existingKey = existing ? resolveApiKey(existing) : resolveApiKey(config);
-    const effectiveKey = keyInput?.length ? keyInput : existingKey;
+    const stored = existing ?? config;
+    if (isEncryptedKey(keyInput)) throw new Error("请输入服务商提供的 API Key。");
+    const effectiveKey = keyInput || await resolveApiKeyAsync(stored);
     toSave.apiKeyStorage = storeLocally ? "local" : "memory";
     delete toSave.apiKey;
-    if (storeLocally && effectiveKey) {
-      // Electron 下经 safeStorage 加密后存储；浏览器模式保持明文
+    if (!keyInput && stored.apiKeyStorage === "local" && isEncryptedKey(stored.apiKey)) {
+      if (storeLocally) toSave.apiKey = stored.apiKey;
+      else if (!effectiveKey) throw new Error("无法读取保存的 API Key，请重新输入后再切换为会话保存。");
+    } else if (storeLocally && effectiveKey) {
       toSave.apiKey = await encryptApiKey(effectiveKey);
     }
 
     await aiConfigsRepository.put(toSave);
     // 只在持久化成功后迁移会话密钥，写库失败时旧凭证仍然有效。
-    if (storeLocally) clearMemoryKey(config.id);
-    else if (effectiveKey) setMemoryKey(config.id, effectiveKey);
+    if (effectiveKey && (!storeLocally || isEncryptedKey(toSave.apiKey))) {
+      setMemoryKey(config.id, effectiveKey, toSave.apiKey);
+    } else {
+      clearMemoryKey(config.id);
+    }
     const index = configs.value.findIndex((c) => c.id === config.id);
     if (index >= 0) configs.value[index] = toSave;
     else configs.value.push(toSave);
@@ -209,8 +209,8 @@ export const useAiConfigStore = defineStore("ai-config", () => {
       return { ok: false, message: (error as Error).message, latencyMs: 0 };
     }
     try {
-      const key = keyInput || effectiveKey(config);
-      if (!key) return { ok: false, message: "尚未设置 API Key", latencyMs: 0 };
+      const key = keyInput || await effectiveKeyAsync(config);
+      if (!key || isEncryptedKey(key)) return { ok: false, message: "没有可用的 API Key，请重新输入。", latencyMs: 0 };
       const baseUrl = config.apiBaseUrl.trim().replace(/\/+$/, "");
       const adapter = createAdapter({
         ...config,

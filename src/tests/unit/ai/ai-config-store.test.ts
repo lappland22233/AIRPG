@@ -64,6 +64,50 @@ describe("ai-config store", () => {
     expect(await aiConfigsRepository.get(draft.id)).toBeUndefined();
   });
 
+  it("桌面本地加密保存后可立即使用，磁盘只保留密文", async () => {
+    const encryptSecret = vi.fn().mockResolvedValue("native-ciphertext");
+    vi.stubGlobal("window", { electronAPI: { encryptSecret } });
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    await store.saveConfig(draft, "plain-session-key", true);
+
+    const saved = store.getConfig(draft.id)!;
+    expect(saved.apiKey).toBe("enc:native-ciphertext");
+    expect(store.effectiveKey(saved)).toBe("plain-session-key");
+    const { aiConfigsRepository } = await import("@/db/repositories/ai-configs-repository");
+    expect((await aiConfigsRepository.get(draft.id))?.apiKey).toBe("enc:native-ciphertext");
+    expect(encryptSecret).toHaveBeenCalledWith("plain-session-key");
+  });
+
+  it("系统加密不可用时拒绝本地保存，保留既有会话策略", async () => {
+    const encryptSecret = vi.fn().mockResolvedValue(null);
+    vi.stubGlobal("window", { electronAPI: { encryptSecret } });
+    const store = useAiConfigStore();
+    const draft = store.createDraft();
+    await store.saveConfig(draft, "session-key", false);
+    await expect(store.saveConfig(draft, "new-key", true)).rejects.toThrow(/无法加密保存/);
+
+    const { aiConfigsRepository } = await import("@/db/repositories/ai-configs-repository");
+    const saved = (await aiConfigsRepository.get(draft.id))!;
+    expect(saved.apiKeyStorage).toBe("memory");
+    expect(saved.apiKey).toBeUndefined();
+    expect(store.effectiveKey(saved)).toBe("session-key");
+  });
+
+  it("在系统暂时无法解密时保留旧密文，允许编辑其它字段", async () => {
+    const encryptSecret = vi.fn().mockResolvedValue(null);
+    const decryptSecret = vi.fn().mockResolvedValue(null);
+    vi.stubGlobal("window", { electronAPI: { encryptSecret, decryptSecret } });
+    const store = useAiConfigStore();
+    const draft = { ...store.createDraft(), apiKeyStorage: "local" as const, apiKey: "enc:existing" };
+    const { aiConfigsRepository } = await import("@/db/repositories/ai-configs-repository");
+    await aiConfigsRepository.put(draft);
+    await store.saveConfig({ ...draft, modelName: "updated-model" }, undefined, true);
+    expect((await aiConfigsRepository.get(draft.id))?.apiKey).toBe("enc:existing");
+    expect(encryptSecret).not.toHaveBeenCalled();
+    await expect(store.saveConfig(draft, undefined, false)).rejects.toThrow(/无法读取保存/);
+  });
+
   it("编辑配置留空密钥时保留本地密钥", async () => {
     const store = useAiConfigStore();
     const draft = store.createDraft();

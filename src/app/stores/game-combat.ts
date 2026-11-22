@@ -18,7 +18,6 @@ export interface GameCombatContext {
     turnId: string | undefined,
     issues: RuntimeFailureIssue[],
   ) => Promise<void>;
-  setLastEvents: (events: GameEvent[]) => void;
 }
 
 export function useGameCombat(ctx: GameCombatContext) {
@@ -75,23 +74,25 @@ export function useGameCombat(ctx: GameCombatContext) {
     ctx.submitting.value = true;
     try {
       const result = await runtime.startCombat(enemyIds, options);
+      if (ctx.getRuntime() !== runtime) return { ok: true, events: result.events.map((event) => event.type) };
       ctx.applySnapshot();
       ctx.lastAction.value = { type: "start_combat", targetIds: [...enemyIds], parameters: { ...options } };
-      ctx.setLastEvents(result.events);
       try {
         await ctx.generateNarration(result.events, result.events[0]?.turnId ?? "combat-start", { landProposals: false });
       } catch (error) {
         // 开战已提交；叙事失败不能阻止界面进入战斗或诱发重复开战。
-        ctx.lastError.value = `战斗已开始，但叙事生成失败：${(error as Error).message}`;
+        if (ctx.getRuntime() === runtime) ctx.lastError.value = `战斗已开始，但叙事生成失败：${(error as Error).message}`;
       }
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
-      ctx.lastError.value = message;
-      await ctx.correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
+      if (ctx.getRuntime() === runtime) {
+        ctx.lastError.value = message;
+        await ctx.correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
+      }
       return { ok: false, error: message };
     } finally {
-      ctx.submitting.value = false;
+      if (ctx.getRuntime() === runtime) ctx.submitting.value = false;
     }
   }
 
@@ -114,23 +115,25 @@ export function useGameCombat(ctx: GameCombatContext) {
         ...payload,
         expectedSequence: combat.value?.commandSequence ?? 0,
       });
+      if (ctx.getRuntime() !== runtime) return { ok: true, events: result.events.map((event) => event.type) };
       ctx.applySnapshot();
       ctx.lastAction.value = { type: "combat_action", targetIds: payload.targetId ? [payload.targetId] : [], parameters: { kind, ...payload } };
-      ctx.setLastEvents(result.events);
       try {
         await ctx.generateNarration(result.events, result.events[0]?.turnId ?? "combat", { landProposals: false });
       } catch (error) {
         // 战斗指令已提交，提示叙事失败但保留成功结果和当前回合。
-        ctx.lastError.value = `战斗行动已结算，但叙事生成失败：${(error as Error).message}`;
+        if (ctx.getRuntime() === runtime) ctx.lastError.value = `战斗行动已结算，但叙事生成失败：${(error as Error).message}`;
       }
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
-      ctx.lastError.value = message;
-      await ctx.correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
+      if (ctx.getRuntime() === runtime) {
+        ctx.lastError.value = message;
+        await ctx.correctRuntimeFailures(undefined, [{ scope: "game", channel: "action-validation", summary: message }]);
+      }
       return { ok: false, error: message };
     } finally {
-      ctx.submitting.value = false;
+      if (ctx.getRuntime() === runtime) ctx.submitting.value = false;
     }
   }
 

@@ -10,13 +10,14 @@ import { fnv1a32Hex } from "@/utils/hash";
 import { stableStringify } from "@/utils/stable-stringify";
 
 export interface GameTradeContext {
-  worldId: Ref<string | null>;
   player: Ref<CharacterState | null>;
   inCombat: ComputedRef<boolean>;
   submitting: Ref<boolean>;
   lastError: Ref<string | null>;
+  lastAction: Ref<{ type: string; parameters: Record<string, unknown>; targetIds: string[] } | null>;
   getRuntime: () => GameRuntime | null;
   getAiConfig: () => AiConfig | null;
+  getSessionSignal: () => AbortSignal;
   applySnapshot: () => void;
   nextTurnId: () => string;
   generateNarration: (events: GameEvent[], turnId: string) => Promise<NarrativeEntry>;
@@ -41,7 +42,9 @@ export function useGameTrade(ctx: GameTradeContext) {
     if (!runtime || !ctx.player.value) return { ok: false, error: "游戏尚未就绪" };
     if (ctx.inCombat.value) return { ok: false, error: "战斗中无法协商交易" };
 
-    const config = ctx.getAiConfig() ?? (await resolveAiConfigForWorld(ctx.worldId.value ?? undefined));
+    const signal = ctx.getSessionSignal();
+    const config = ctx.getAiConfig() ?? (await resolveAiConfigForWorld(runtime.worldId));
+    if (signal.aborted) return { ok: false, error: "游戏会话已切换" };
     if (!config) {
       if (!runtime.getState().world.godMode?.enabled) {
         return { ok: false, error: "未配置 AI：协商交易需要 AI 扮演 NPC（可先离线用「交易」按钮）" };
@@ -53,9 +56,11 @@ export function useGameTrade(ctx: GameTradeContext) {
       return { ok: true, deal: result.deal, dropped: result.dropped };
     }
     try {
-      const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config });
+      const result = await negotiateTradeWithAi({ state: runtime.getState(), npcId, want, offer, config, signal });
+      if (signal.aborted) return { ok: false, error: "游戏会话已切换" };
       return { ok: true, deal: result.deal, dropped: result.dropped };
     } catch (e) {
+      if (signal.aborted) return { ok: false, error: "游戏会话已切换" };
       await ctx.correctRuntimeFailures(undefined, [
         { scope: "game", channel: "trade-generation", summary: (e as Error).message },
       ]);
@@ -94,23 +99,27 @@ export function useGameTrade(ctx: GameTradeContext) {
         turnId,
         actionId: actionIdOf(turnId, "negotiated_trade", parameters, [npcId]),
       });
+      if (ctx.getRuntime() !== runtime) return { ok: true, events: result.events.map((event) => event.type) };
       ctx.applySnapshot();
+      ctx.lastAction.value = { type: "negotiated_trade", parameters, targetIds: [npcId] };
       try {
         await ctx.generateNarration(result.events, turnId);
       } catch (error) {
         // 交易已提交，叙事失败不能向调用方报告成交失败并诱发重复交易。
-        ctx.lastError.value = `交易已成交，但叙事生成失败：${(error as Error).message}`;
+        if (ctx.getRuntime() === runtime) ctx.lastError.value = `交易已成交，但叙事生成失败：${(error as Error).message}`;
       }
       return { ok: true, events: result.events.map((e) => e.type) };
     } catch (e) {
       const message = (e as Error).message;
-      ctx.lastError.value = message;
-      await ctx.correctRuntimeFailures(turnId, [
-        { scope: "game", channel: "event-landing", summary: message },
-      ]);
+      if (ctx.getRuntime() === runtime) {
+        ctx.lastError.value = message;
+        await ctx.correctRuntimeFailures(turnId, [
+          { scope: "game", channel: "event-landing", summary: message },
+        ]);
+      }
       return { ok: false, error: message };
     } finally {
-      ctx.submitting.value = false;
+      if (ctx.getRuntime() === runtime) ctx.submitting.value = false;
     }
   }
 

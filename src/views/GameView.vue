@@ -72,7 +72,7 @@ const historyGrouping = ref<"timeline" | "character" | "location">("timeline");
 const worldId = computed(() => route.params.worldId as string);
 
 async function keepCombatInDedicatedView(): Promise<void> {
-  if (game.inCombat && route.name !== "combat") {
+  if (game.inCombat && route.name === "game" && game.worldId === worldId.value && game.timelineId === routeTimeline(route, worldId.value)) {
     await router.replace({
       name: "combat",
       params: { worldId: worldId.value },
@@ -116,7 +116,9 @@ async function run(type: string, parameters: Record<string, unknown> = {}, targe
   if (typeof window !== "undefined" && window.innerWidth < 960) {
     activeMobileTab.value = "stream";
   }
+  const runtime = game.getRuntime();
   const result = await game.submitAction(type, parameters, targetIds);
+  if (runtime !== game.getRuntime()) return false;
   if (!result.ok) showError(result.error ?? "行动失败");
   return result.ok;
 }
@@ -239,6 +241,7 @@ async function negotiate(): Promise<void> {
     return;
   }
   const version = tradeVersion;
+  const runtime = game.getRuntime();
   const npcId = tradeNpcId.value;
   tradeNegotiating.value = true;
   try {
@@ -247,7 +250,7 @@ async function negotiate(): Promise<void> {
       items: tradeOfferItemId.value ? [{ itemId: tradeOfferItemId.value, quantity: Math.max(1, tradeOfferItemQty.value || 1) }] : undefined,
       service: tradeService.value.trim() || undefined,
     });
-    if (version !== tradeVersion || !game.npcsHere.some((npc) => npc.id === npcId)) return;
+    if (runtime !== game.getRuntime() || version !== tradeVersion || !game.npcsHere.some((npc) => npc.id === npcId)) return;
     if (!result.ok || !result.deal) {
       tradeError.value = result.error ?? "协商失败";
       return;
@@ -258,7 +261,7 @@ async function negotiate(): Promise<void> {
       tradeError.value = `对方拒绝了：${result.deal.line}${result.deal.reason ? `（${result.deal.reason}）` : ""}`;
     }
   } catch (error) {
-    if (version === tradeVersion) tradeError.value = (error as Error).message || "协商失败";
+    if (runtime === game.getRuntime() && version === tradeVersion) tradeError.value = (error as Error).message || "协商失败";
   } finally {
     tradeNegotiating.value = false;
   }
@@ -266,7 +269,9 @@ async function negotiate(): Promise<void> {
 
 async function acceptTrade(): Promise<void> {
   if (!tradeNpcId.value || !tradeDeal.value || !game.npcsHere.some((npc) => npc.id === tradeNpcId.value)) return;
+  const runtime = game.getRuntime();
   const result = await game.acceptTradeDeal(tradeNpcId.value, tradeDeal.value);
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) tradeError.value = result.error ?? "成交失败";
   else tradeDeal.value = null;
 }
@@ -283,10 +288,12 @@ watch(availableOpponents, (opponents) => {
 /** 开战：明确选择交锋性质、对手及是否带同队友。 */
 async function startFight(enemyIds: string | string[]): Promise<void> {
   if (game.submitting) return;
+  const runtime = game.getRuntime();
   const result = await game.startCombat(Array.isArray(enemyIds) ? enemyIds : [enemyIds], {
     mode: battleMode.value === "world" ? undefined : battleMode.value,
     includeAllies: battleIncludeAllies.value,
   });
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "无法开战");
   else {
     await router.push({
@@ -523,6 +530,7 @@ onBeforeUnmount(() => {
           :generation-preview="game.generationPreview"
           :generating="game.generating"
           :submitting="game.submitting"
+          :can-retry="game.canRetryNarration"
           :ai-enabled="game.aiEnabled"
           :revision="game.revision"
           @select-choice="onRun"

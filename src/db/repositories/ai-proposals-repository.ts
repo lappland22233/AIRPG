@@ -6,10 +6,38 @@
 import type { TimelineId, TurnId, WorldId } from "@/types/common";
 import type { AiProposalRecord } from "@/types/save";
 import { BaseRepository } from "./base-repository";
+import { runInTransaction } from "../indexed-db";
+import { deepClone } from "../clone";
+import { assertTimelineWrite, TIMELINE_WRITE_STORES, type TimelineWriteFence } from "../timeline-write-fence";
+
+interface ProposalWriteGuard {
+  fence: TimelineWriteFence;
+  signal?: AbortSignal;
+}
 
 export class AiProposalsRepository extends BaseRepository<AiProposalRecord> {
   constructor() {
     super("aiProposals");
+  }
+
+  override async put(record: AiProposalRecord, guard?: ProposalWriteGuard): Promise<void> {
+    if (!guard) return super.put(record);
+    await this.putMany([record], guard);
+  }
+
+  override async putMany(records: AiProposalRecord[], guard?: ProposalWriteGuard): Promise<void> {
+    if (!guard) return super.putMany(records);
+    if (!records.length) return;
+    const [{ worldId, timelineId }] = records;
+    if (records.some((record) => record.worldId !== worldId || record.timelineId !== timelineId)) {
+      throw new Error("提议批次必须属于同一时间线");
+    }
+    await runInTransaction([...TIMELINE_WRITE_STORES, "aiProposals"], "readwrite", async (tx) => {
+      await assertTimelineWrite(tx, worldId, timelineId, guard.fence);
+      guard.signal?.throwIfAborted();
+      const store = tx.objectStore("aiProposals");
+      for (const record of records) store.put(deepClone(record));
+    });
   }
 
   async byTimeline(timelineId: TimelineId): Promise<AiProposalRecord[]> {
@@ -34,13 +62,14 @@ export class AiProposalsRepository extends BaseRepository<AiProposalRecord> {
    * 回合失效：把 turnId 严格早于给定回合的 pending 提议标记为 stale。
    * AI 提议是对当时状态的断言，玩家状态前进后落地违反连续性。
    */
-  async markStaleBeforeTurn(timelineId: TimelineId, turnId: TurnId): Promise<number> {
+  async markStaleBeforeTurn(timelineId: TimelineId, turnId: TurnId, guard?: ProposalWriteGuard): Promise<number> {
     const pending = await this.pendingByTimeline(timelineId);
     const stale = pending.filter((p) => p.turnId < turnId);
     if (stale.length === 0) return 0;
     const now = Date.now();
     await this.putMany(
       stale.map((p) => ({ ...p, status: "stale" as const, resolvedAt: now })),
+      guard,
     );
     return stale.length;
   }

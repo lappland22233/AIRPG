@@ -10,8 +10,7 @@ vi.mock("@/modules/ai/embedding-service", () => ({
 
 vi.mock("@/db/repositories/memories-repository", () => ({
   memoriesRepository: {
-    get: vi.fn(),
-    putMany: vi.fn(),
+    updateExisting: vi.fn(),
   },
 }));
 
@@ -20,7 +19,7 @@ vi.mock("@/modules/memory/memory-service", () => ({
     index: {
       add: vi.fn(),
     },
-    indexAddIfActive: vi.fn(),
+    indexUpdateEmbedding: vi.fn(),
   },
 }));
 
@@ -87,8 +86,12 @@ describe("memory-embedding-batch", () => {
       usage: {},
     });
 
-    vi.mocked(memoriesRepository.get).mockImplementation(async (id) =>
-      memories.find((m) => m.id === id),
+    vi.mocked(memoriesRepository.updateExisting).mockImplementation(async (updates, patch) =>
+      updates.flatMap((update) => {
+        const memory = memories.find((m) => m.id === update.id);
+        const next = memory && patch(memory, update);
+        return next ? [next] : [];
+      }),
     );
 
     const progressReports: number[] = [];
@@ -103,7 +106,7 @@ describe("memory-embedding-batch", () => {
     expect(result.succeeded).toBe(2);
     expect(result.failed).toBe(0);
     expect(progressReports).toEqual([2]);
-    expect(memoriesRepository.putMany).toHaveBeenCalledTimes(1);
+    expect(memoriesRepository.updateExisting).toHaveBeenCalledTimes(1);
   });
 
   it("单批次失败时记录错误且不崩溃", async () => {

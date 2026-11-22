@@ -1,227 +1,114 @@
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { purgeWorldCascade } from "@/modules/save/cascade-delete-service";
-import { worldsRepository } from "@/db/repositories/worlds-repository";
-import { timelinesRepository } from "@/db/repositories/timelines-repository";
-import { eventsRepository } from "@/db/repositories/events-repository";
-import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
-import { memoriesRepository } from "@/db/repositories/memories-repository";
-import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
-import { aiProposalsRepository } from "@/db/repositories/ai-proposals-repository";
-import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
-import { gameStatesRepository } from "@/db/repositories/game-states-repository";
-import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
-import { charactersRepository } from "@/db/repositories/characters-repository";
-import { locationsRepository } from "@/db/repositories/locations-repository";
-import { itemsRepository } from "@/db/repositories/items-repository";
-import { questsRepository } from "@/db/repositories/quests-repository";
-import { summariesRepository } from "@/db/repositories/summaries-repository";
-import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
-import { pluginDataRepository } from "@/db/repositories/plugin-data-repository";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { entityCacheKey } from "@/db/entity-cache-key";
+import { requestToPromise, runInTransaction } from "@/db/indexed-db";
+import type { StoreName } from "@/db/schema";
+import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import { createBranch } from "@/modules/save/timeline-manager";
+import { purgeTimelineCascade, purgeWorldCascade } from "@/modules/save/cascade-delete-service";
+import { resetDatabase, startTemplateWorld, testWorld } from "@/tests/helpers/engine-test-utils";
 
-vi.mock("@/db/repositories/worlds-repository", () => ({
-  worldsRepository: { delete: vi.fn() },
-}));
+const worldId = "world-1";
+const timelineId = "world-1:main";
+const scope = { worldId, timelineId };
 
-vi.mock("@/db/repositories/timelines-repository", () => ({
-  timelinesRepository: {
-    byWorld: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
+const fixtureRows: Array<[StoreName, { id: string; [key: string]: unknown }]> = [
+  ["worlds", { id: worldId }],
+  ["timelines", { id: timelineId, worldId }],
+  ["events", { id: "e-1", seq: 1, ...scope }],
+  ["events", { id: "e-2", seq: 2, ...scope }],
+  ["snapshots", { id: "s-1", seq: 1, ...scope }],
+  ["memories", { id: "m-1", status: "active", ...scope }],
+  ["narrativeHistory", { id: "n-1", seq: 1, ...scope }],
+  ["aiProposals", { id: "p-1", ...scope }],
+  ["summaries", { id: "sum-1", fromSeq: 1, ...scope }],
+  ["gameStates", { id: "head-1", ...scope }],
+  ["characters", { id: "char-1", ...scope }],
+  ["locations", { id: "loc-1", ...scope }],
+  ["items", { id: "item-1", ...scope }],
+  ["quests", { id: "quest-1", ...scope }],
+  ["saveSlots", { id: "slot-1", ...scope }],
+  ["aiConfigs", { id: "cfg-1", worldId }],
+  ["pluginData", { id: "pdata-1", worldId }],
+  ["requestLogs", { id: "log-1", worldId, createdAt: 1 }],
+];
 
-vi.mock("@/db/repositories/events-repository", () => ({
-  eventsRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
+function seedRows(rows = fixtureRows): Promise<void> {
+  return runInTransaction([...new Set(rows.map(([name]) => name))], "readwrite", (tx) => {
+    for (const [name, record] of rows) tx.objectStore(name).add(record);
+  });
+}
 
-vi.mock("@/db/repositories/snapshots-repository", () => ({
-  snapshotsRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
+function readRows(rows = fixtureRows): Promise<unknown[]> {
+  return runInTransaction([...new Set(rows.map(([name]) => name))], "readonly", (tx) =>
+    Promise.all(rows.map(([name, record]) => {
+      const store = tx.objectStore(name);
+      const key = Array.isArray(store.keyPath)
+        ? entityCacheKey(String(record.worldId), String(record.timelineId), record.id)
+        : record.id;
+      return requestToPromise(store.get(key));
+    })),
+  );
+}
 
-vi.mock("@/db/repositories/memories-repository", () => ({
-  memoriesRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
+describe("原子级联删除", () => {
+  beforeEach(resetDatabase);
 
-vi.mock("@/db/repositories/narrative-history-repository", () => ({
-  narrativeHistoryRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/ai-proposals-repository", () => ({
-  aiProposalsRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/request-logs-repository", () => ({
-  requestLogsRepository: {
-    recent: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/game-states-repository", () => ({
-  GameStatesRepository: {
-    headId: (w: string, t: string) => `${w}:${t}`,
-  },
-  gameStatesRepository: {
-    get: vi.fn(),
-    delete: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/save-slots-repository", () => ({
-  saveSlotsRepository: {
-    listForWorld: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/characters-repository", () => ({
-  charactersRepository: {
-    byIndex: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/locations-repository", () => ({
-  locationsRepository: {
-    byIndex: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/items-repository", () => ({
-  itemsRepository: {
-    byIndex: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/quests-repository", () => ({
-  questsRepository: {
-    byIndex: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/summaries-repository", () => ({
-  summariesRepository: {
-    byTimeline: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/ai-configs-repository", () => ({
-  aiConfigsRepository: {
-    listForWorld: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-vi.mock("@/db/repositories/plugin-data-repository", () => ({
-  pluginDataRepository: {
-    byWorld: vi.fn(),
-    deleteMany: vi.fn(),
-  },
-}));
-
-describe("cascade-delete-service", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.mocked(saveSlotsRepository.listForWorld).mockResolvedValue([]);
-    vi.mocked(charactersRepository.byIndex).mockResolvedValue([]);
-    vi.mocked(locationsRepository.byIndex).mockResolvedValue([]);
-    vi.mocked(itemsRepository.byIndex).mockResolvedValue([]);
-    vi.mocked(questsRepository.byIndex).mockResolvedValue([]);
-    vi.mocked(summariesRepository.byTimeline).mockResolvedValue([]);
-    vi.mocked(aiConfigsRepository.listForWorld).mockResolvedValue([]);
-    vi.mocked(pluginDataRepository.byWorld).mockResolvedValue([]);
+  it("无时间线时仍删除世界定义与日志，其他世界保持原样", async () => {
+    const rows: typeof fixtureRows = [
+      fixtureRows[0], fixtureRows.at(-1)!,
+      ["requestLogs", { id: "unrelated", worldId: "world-2", createdAt: 1 }],
+    ];
+    await seedRows(rows);
+    expect(await purgeWorldCascade(worldId)).toMatchObject({ worldId, timelinesDeleted: 0, requestLogsDeleted: 1 });
+    expect(await readRows(rows)).toEqual([undefined, undefined, rows[2][1]]);
   });
 
-  it("无关联时间线时级联删除世界定义与日志", async () => {
-    vi.mocked(timelinesRepository.byWorld).mockResolvedValueOnce([]);
-    vi.mocked(requestLogsRepository.recent).mockResolvedValueOnce([
-      { id: "log-1" } as any,
-    ]);
-
-    const report = await purgeWorldCascade("world-1");
-
-    expect(report.worldId).toBe("world-1");
-    expect(report.timelinesDeleted).toBe(0);
-    expect(report.requestLogsDeleted).toBe(1);
-    expect(worldsRepository.delete).toHaveBeenCalledWith("world-1");
-    expect(requestLogsRepository.deleteMany).toHaveBeenCalledWith(["log-1"]);
+  it("完整删除世界所属时间线及各仓库记录", async () => {
+    await seedRows();
+    expect(await purgeWorldCascade(worldId)).toEqual({
+      worldId, timelinesDeleted: 1, eventsDeleted: 2, snapshotsDeleted: 1, memoriesDeleted: 1,
+      narrativesDeleted: 1, proposalsDeleted: 1, requestLogsDeleted: 1, gameStatesDeleted: 1,
+      saveSlotsDeleted: 1, charactersDeleted: 1, locationsDeleted: 1, itemsDeleted: 1,
+      questsDeleted: 1, summariesDeleted: 1, aiConfigsDeleted: 1, pluginDataDeleted: 1,
+    });
+    expect(await readRows()).toEqual(fixtureRows.map(() => undefined));
   });
 
-  it("完整级联删除关联的时间线、事件、快照、记忆、提议、实体与全部从属数据", async () => {
-    vi.mocked(timelinesRepository.byWorld).mockResolvedValueOnce([
-      { id: "world-1:main", worldId: "world-1" } as any,
-    ]);
-    vi.mocked(eventsRepository.byTimeline).mockResolvedValueOnce([
-      { id: "e-1" } as any,
-      { id: "e-2" } as any,
-    ]);
-    vi.mocked(snapshotsRepository.byTimeline).mockResolvedValueOnce([
-      { id: "s-1" } as any,
-    ]);
-    vi.mocked(memoriesRepository.byTimeline).mockResolvedValueOnce([
-      { id: "m-1" } as any,
-    ]);
-    vi.mocked(narrativeHistoryRepository.byTimeline).mockResolvedValueOnce([
-      { id: "n-1" } as any,
-    ]);
-    vi.mocked(aiProposalsRepository.byTimeline).mockResolvedValueOnce([
-      { id: "p-1" } as any,
-    ]);
-    vi.mocked(summariesRepository.byTimeline).mockResolvedValueOnce([
-      { id: "sum-1" } as any,
-    ]);
-    vi.mocked(gameStatesRepository.get).mockResolvedValueOnce({ id: "world-1:world-1:main" } as any);
-    vi.mocked(charactersRepository.byIndex).mockResolvedValueOnce([{ id: "char-1" } as any]);
-    vi.mocked(saveSlotsRepository.listForWorld).mockResolvedValueOnce([{ id: "slot-1" } as any]);
-    vi.mocked(aiConfigsRepository.listForWorld).mockResolvedValueOnce([{ id: "cfg-1" } as any]);
-    vi.mocked(pluginDataRepository.byWorld).mockResolvedValueOnce([{ id: "pdata-1" } as any]);
-    vi.mocked(requestLogsRepository.recent).mockResolvedValueOnce([]);
+  it("清理最后阶段遇到写入故障时保留全部原始记录", async () => {
+    await seedRows();
+    const realDelete = IDBObjectStore.prototype.delete;
+    const fail = vi.spyOn(IDBObjectStore.prototype, "delete").mockImplementation(function (this: IDBObjectStore, key) {
+      if (this.name === "worlds") throw new Error("模拟删除失败");
+      return realDelete.call(this, key);
+    });
+    try {
+      await expect(purgeWorldCascade(worldId)).rejects.toThrow("模拟删除失败");
+    } finally {
+      fail.mockRestore();
+    }
+    expect(await readRows()).toEqual(fixtureRows.map(([, record]) => record));
+  });
 
-    const report = await purgeWorldCascade("world-1");
-
-    expect(report.timelinesDeleted).toBe(1);
-    expect(report.eventsDeleted).toBe(2);
-    expect(report.snapshotsDeleted).toBe(1);
-    expect(report.memoriesDeleted).toBe(1);
-    expect(report.narrativesDeleted).toBe(1);
-    expect(report.proposalsDeleted).toBe(1);
-    expect(report.summariesDeleted).toBe(1);
-    expect(report.gameStatesDeleted).toBe(1);
-    expect(report.charactersDeleted).toBe(1);
-    expect(report.saveSlotsDeleted).toBe(1);
-    expect(report.aiConfigsDeleted).toBe(1);
-    expect(report.pluginDataDeleted).toBe(1);
-
-    expect(eventsRepository.deleteMany).toHaveBeenCalledWith(["e-1", "e-2"]);
-    expect(snapshotsRepository.deleteMany).toHaveBeenCalledWith(["s-1"]);
-    expect(memoriesRepository.deleteMany).toHaveBeenCalledWith(["m-1"]);
-    expect(narrativeHistoryRepository.deleteMany).toHaveBeenCalledWith(["n-1"]);
-    expect(aiProposalsRepository.deleteMany).toHaveBeenCalledWith(["p-1"]);
-    expect(summariesRepository.deleteMany).toHaveBeenCalledWith(["sum-1"]);
-    expect(gameStatesRepository.delete).toHaveBeenCalledWith("world-1:world-1:main");
-    expect(charactersRepository.deleteMany).toHaveBeenCalledWith(["char-1"]);
-    expect(saveSlotsRepository.deleteMany).toHaveBeenCalledWith(["slot-1"]);
-    expect(aiConfigsRepository.deleteMany).toHaveBeenCalledWith(["cfg-1"]);
-    expect(pluginDataRepository.deleteMany).toHaveBeenCalledWith(["pdata-1"]);
-    expect(timelinesRepository.deleteMany).toHaveBeenCalledWith(["world-1:main"]);
-    expect(worldsRepository.delete).toHaveBeenCalledWith("world-1");
+  it("只删除目标分支并解除子分支依赖，陈旧运行时无法追加事件", async () => {
+    const runtime = await startTemplateWorld(testWorld());
+    const checkpoint = runtime.getState().lastEventSeq;
+    const branch = await createBranch(runtime.worldId, runtime.timelineId, checkpoint);
+    const child = await createBranch(runtime.worldId, branch.id, checkpoint);
+    const stale = (await GameRuntime.load(runtime.worldId, branch.id))!;
+    const report = await purgeTimelineCascade(runtime.worldId, branch.id);
+    expect(report.timelineDeleted).toBe(true);
+    expect(report.eventsDeleted).toBe(checkpoint);
+    await expect(stale.submit({ type: "rest", actorId: stale.getPlayer()!.id, parameters: { hours: 1 } })).rejects.toThrow(/其他标签页/);
+    const [deletedBranch, childRow] = await runInTransaction(["timelines", "events"], "readonly", (tx) => {
+      const range = IDBKeyRange.bound([branch.id, -Infinity], [branch.id, Infinity]);
+      return Promise.all([
+        requestToPromise(tx.objectStore("events").index("timelineId_seq").count(range)),
+        requestToPromise(tx.objectStore("timelines").get(child.id)),
+      ]);
+    });
+    expect(deletedBranch).toBe(0);
+    expect(childRow.parentTimelineId).toBeUndefined();
+    expect((await GameRuntime.load(runtime.worldId, child.id))?.getPlayer()).toBeDefined();
+    expect((await GameRuntime.load(runtime.worldId, runtime.timelineId))?.getPlayer()).toBeDefined();
   });
 });

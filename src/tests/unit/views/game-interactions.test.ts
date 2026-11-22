@@ -33,7 +33,7 @@ function mountGame() {
     entries: [entry("entry-1")], revision: 0, proposals: [], pendingLoot: [], timelineId: "timeline-1",
     currentEnding: null, inCombat: false, submitting: false, generating: false, generationPreview: null,
     turnCount: 0, worldTime: 0, aiEnabled: false, ensureGame: vi.fn(async () => {}), submitAction: vi.fn(),
-    negotiateTrade: vi.fn(), acceptTradeDeal: vi.fn(),
+    negotiateTrade: vi.fn(), acceptTradeDeal: vi.fn(), getRuntime: () => null,
   });
   const root = document.createElement("div"); document.body.append(root);
   const app = createApp(GameView); app.component("RouterLink", { template: "<span><slot /></span>" }); app.mount(root);

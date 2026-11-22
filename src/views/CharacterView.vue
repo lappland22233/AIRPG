@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, watch } from "vue";
 import { useRoute } from "vue-router";
 import { User, Heart, Sparkles, Zap, Shield, Activity } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -12,7 +12,9 @@ const game = useGameStore();
 const { showError } = useToast();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
+watch([worldId, () => route.query.timeline], ([id]) => {
+  if (id) void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 
 const attributes = computed(() =>
   (game.world?.attributeDefinitions ?? []).map((def) => ({
@@ -24,7 +26,9 @@ const attributes = computed(() =>
 
 const equipment = computed(() => game.equippedGear);
 async function unequip(slot: string): Promise<void> {
+  const runtime = game.getRuntime();
   const result = await game.submitAction("unequip", { slot });
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "卸下装备失败");
 }
 </script>

@@ -4,8 +4,9 @@
 
 import type { MemoryRecord, TimelineId } from "@/types";
 import { BaseRepository } from "./base-repository";
-import { runInTransaction } from "../indexed-db";
+import { requestToPromise, runInTransaction } from "../indexed-db";
 import { deepClone } from "../clone";
+import { hasTimelineSourceEvents } from "../timeline-write-fence";
 
 export class MemoriesRepository extends BaseRepository<MemoryRecord> {
   constructor() {
@@ -24,6 +25,42 @@ export class MemoriesRepository extends BaseRepository<MemoryRecord> {
   async bySubject(timelineId: TimelineId, subjectId: string): Promise<MemoryRecord[]> {
     const all = await this.byTimeline(timelineId);
     return all.filter((m) => m.subjectIds.includes(subjectId) || m.relatedEntityIds.includes(subjectId));
+  }
+
+  async writeExtraction(
+    timelineId: TimelineId,
+    sourceIds: readonly string[] | undefined,
+    prepare: (existing: MemoryRecord[]) => MemoryRecord[],
+  ): Promise<boolean> {
+    return runInTransaction(sourceIds ? ["memories", "events"] : ["memories"], "readwrite", async (tx) => {
+      if (sourceIds && !await hasTimelineSourceEvents(tx, timelineId, sourceIds)) return false;
+      const store = tx.objectStore("memories");
+      const range = IDBKeyRange.bound([timelineId, ""], [timelineId, "\uffff"]);
+      const existing = await requestToPromise(store.index("timelineId_status").getAll(range) as IDBRequest<MemoryRecord[]>);
+      for (const memory of prepare(existing)) store.put(deepClone(memory));
+      return true;
+    });
+  }
+
+  /** Patch current rows in the write transaction and never recreate a deleted memory. */
+  async updateExisting<T extends { id: string }>(
+    updates: readonly T[],
+    patch: (latest: MemoryRecord, update: T) => MemoryRecord | undefined,
+  ): Promise<MemoryRecord[]> {
+    if (updates.length === 0) return [];
+    return runInTransaction(["memories"], "readwrite", async (tx) => {
+      const store = tx.objectStore("memories");
+      const applied: MemoryRecord[] = [];
+      for (const update of updates) {
+        const latest = await requestToPromise(store.get(update.id) as IDBRequest<MemoryRecord | undefined>);
+        const next = latest && patch(latest, update);
+        if (next) {
+          store.put(deepClone(next));
+          applied.push(next);
+        }
+      }
+      return applied;
+    });
   }
 
   /**

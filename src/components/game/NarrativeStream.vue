@@ -10,6 +10,7 @@ const props = defineProps<{
   generationPreview?: { narration: string; dialogue: DialogueLine[]; suggestedChoices: AiActionChoice[] } | null;
   generating?: boolean;
   submitting?: boolean;
+  canRetry?: boolean;
   aiEnabled?: boolean;
   revision?: number;
 }>();
@@ -234,7 +235,7 @@ const streamGroups = computed(() => {
       <button class="btn btn-sm" :disabled="!generating" @click="emit('stop')">
         <Square :size="13" /> 停止
       </button>
-      <button class="btn btn-sm" :disabled="generating || entries.length === 0" @click="emit('retry')">
+      <button class="btn btn-sm" :disabled="submitting || generating || !canRetry" @click="emit('retry')">
         <RotateCw :size="13" /> 重试叙事
       </button>
       <span class="hint">{{ aiEnabled ? "已配置 AI 叙事" : "离线本地叙事（未配置 AI）" }}</span>

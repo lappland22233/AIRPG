@@ -1,3 +1,4 @@
+import type { ProxyFetchRequest, ProxyFetchResponse, StreamEvent } from "../../../../electron/preload";
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import {
   isElectronEnvironment,
@@ -12,6 +13,7 @@ describe("electron-fetch-proxy", () => {
 
   afterEach(() => {
     delete (globalThis as unknown as { window?: unknown }).window;
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -95,68 +97,111 @@ describe("electron-fetch-proxy", () => {
       expect(await res.text()).toContain("electron output");
     });
 
-    it("proxyFetchStream 通过 onStreamEvent 接收分片推流", async () => {
-      let streamCallback: (event: { type: string; data?: string; error?: string }) => void = () => {};
-      const onStreamEventMock = vi.fn((_id: string, cb) => {
-        streamCallback = cb;
-        return () => {};
+    function mockStream() {
+      let emit!: (event: StreamEvent) => void;
+      let finish!: (result: ProxyFetchResponse) => void;
+      const unsubscribe = vi.fn();
+      const aiCancel = vi.fn().mockResolvedValue(undefined);
+      const aiFetchStream = vi.fn((_request: ProxyFetchRequest) => new Promise<ProxyFetchResponse>((resolve) => { finish = resolve; }));
+      const onStreamEvent = vi.fn((_id, listener: typeof emit) => {
+        emit = listener;
+        return unsubscribe;
       });
+      vi.stubGlobal("window", { electronAPI: { aiCancel, aiFetchStream, onStreamEvent } });
+      return { aiCancel, aiFetchStream, onStreamEvent, unsubscribe,
+        emit: (event: StreamEvent) => emit(event), finish: (response: ProxyFetchResponse) => finish(response) };
+    }
 
-      const aiFetchStreamMock = vi.fn().mockImplementation(async () => {
-        setTimeout(() => {
-          streamCallback({ type: "chunk", data: "data: line1\n\n" });
-          streamCallback({ type: "chunk", data: "data: line2\n\n" });
-          streamCallback({ type: "end" });
-        }, 10);
-        return { ok: true, status: 200 };
-      });
+    const url = "https://api.example.com/v1/chat/completions";
+    const init = { method: "POST", headers: {} };
+    const start = { type: "start", status: 200, statusText: "OK", headers: { "content-type": "text/event-stream" } } as const;
 
-      (globalThis as unknown as { window: { electronAPI: unknown } }).window.electronAPI = {
-        isElectron: true,
-        aiFetchStream: aiFetchStreamMock,
-        onStreamEvent: onStreamEventMock,
-        aiAbortStream: vi.fn(),
-      };
+    it("delivers the first streamed chunk before the main process completes the request", async () => {
+      const mock = mockStream();
+      const pending = proxyFetchStream(url, init);
+      mock.emit(start);
+      const response = await pending;
+      expect(response.headers.get("content-type")).toBe("text/event-stream");
+      const reader = response.body!.getReader();
+      mock.emit({ type: "chunk", data: "data: first\n\n" });
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe("data: first\n\n");
+      expect(mock.unsubscribe).not.toHaveBeenCalled();
 
-      const res = await proxyFetchStream("https://api.llm.com/v1/stream", {
-        method: "POST",
-        headers: {},
-      });
-
-      expect(res.ok).toBe(true);
-      const reader = res.body?.getReader();
-      expect(reader).toBeDefined();
-
-      const decoder = new TextDecoder();
-      let text = "";
-      while (true) {
-        const { done, value } = await reader!.read();
-        if (done) break;
-        text += decoder.decode(value);
-      }
-
-      expect(text).toContain("data: line1\n\ndata: line2\n\n");
+      mock.emit({ type: "end" });
+      mock.finish({ ok: true, status: 200 });
+      expect(await reader.read()).toEqual({ done: true, value: undefined });
+      expect(mock.unsubscribe).toHaveBeenCalledOnce();
+      expect(mock.aiCancel).not.toHaveBeenCalled();
     });
 
-    it("proxyFetchStream 在接收到 abort 信号时调用 aiAbortStream", async () => {
-      const abortMock = vi.fn();
-      (globalThis as unknown as { window: { electronAPI: unknown } }).window.electronAPI = {
-        isElectron: true,
-        aiFetchStream: vi.fn().mockResolvedValue({ ok: true, status: 200 }),
-        onStreamEvent: vi.fn().mockReturnValue(() => {}),
-        aiAbortStream: abortMock,
-      };
-
+    it("cancels an unfinished non-streaming request and retains the timeout reason", async () => {
+      const aiFetch = vi.fn((_request: ProxyFetchRequest) => new Promise(() => {}));
+      const aiCancel = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal("window", { electronAPI: { aiFetch, aiCancel } });
       const controller = new AbortController();
-      const res = await proxyFetchStream("https://api.llm.com/v1/stream", {
-        method: "POST",
-        headers: {},
-        signal: controller.signal,
-      });
+      const pending = proxyFetch(url, { ...init, signal: controller.signal, timeoutMs: 100 });
+      const reason = new DOMException("time budget", "TimeoutError");
+      controller.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+      expect(aiCancel).toHaveBeenCalledWith(aiFetch.mock.calls[0][0].id);
+    });
 
-      expect(res.ok).toBe(true);
+    it("rejects pre-aborted signals before registering a listener or sending IPC", async () => {
+      const mock = mockStream();
+      const aiFetch = vi.fn();
+      Object.assign(window.electronAPI!, { aiFetch });
+      const signal = AbortSignal.abort();
+      await expect(proxyFetch(url, { ...init, signal })).rejects.toMatchObject({ name: "AbortError" });
+      await expect(proxyFetchStream(url, { ...init, signal })).rejects.toMatchObject({ name: "AbortError" });
+      expect(aiFetch).not.toHaveBeenCalled();
+      expect(mock.aiFetchStream).not.toHaveBeenCalled();
+      expect(mock.onStreamEvent).not.toHaveBeenCalled();
+      expect(mock.aiCancel).not.toHaveBeenCalled();
+    });
+
+    it("cancels a stream when the consumer stops reading", async () => {
+      const mock = mockStream();
+      const pending = proxyFetchStream(url, init);
+      mock.emit(start);
+      const response = await pending;
+      await response.body!.cancel();
+      expect(mock.aiCancel).toHaveBeenCalledWith(mock.aiFetchStream.mock.calls[0][0].id);
+      expect(mock.unsubscribe).toHaveBeenCalledOnce();
+      mock.finish({ ok: false, errorName: "AbortError" });
+    });
+
+    it("uses the signal reason to abort streaming and detaches its subscription", async () => {
+      const mock = mockStream();
+      const controller = new AbortController();
+      const pending = proxyFetchStream(url, { ...init, signal: controller.signal });
+      mock.emit(start);
+      const response = await pending;
+      controller.abort(new DOMException("time budget", "TimeoutError"));
+      await expect(response.body!.getReader().read()).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(mock.aiCancel).toHaveBeenCalledOnce();
+      expect(mock.unsubscribe).toHaveBeenCalledOnce();
+      mock.finish({ ok: false, errorName: "AbortError" });
+    });
+
+    it("returns HTTP error text and removes streaming listeners without a start event", async () => {
+      const mock = mockStream();
+      const controller = new AbortController();
+      const pending = proxyFetchStream(url, { ...init, signal: controller.signal });
+      mock.finish({ ok: false, status: 429, body: "rate limited" });
+      const response = await pending;
+      expect(response.status).toBe(429);
+      expect(await response.text()).toBe("rate limited");
+      expect(mock.unsubscribe).toHaveBeenCalledOnce();
       controller.abort();
-      expect(abortMock).toHaveBeenCalled();
+      expect(mock.aiCancel).not.toHaveBeenCalled();
+    });
+
+    it("propagates transport errors raised before headers and cleans up", async () => {
+      const mock = mockStream();
+      const pending = proxyFetchStream(url, init);
+      mock.finish({ ok: false, error: "request timeout", errorName: "TimeoutError" });
+      await expect(pending).rejects.toMatchObject({ name: "TimeoutError" });
+      expect(mock.unsubscribe).toHaveBeenCalledOnce();
     });
   });
 });

@@ -3,10 +3,11 @@
  * 升级只允许向前（migration-manager 登记迁移）。
  */
 
-import { applyDatabaseMigrations } from "./migrations";
+import { applyDatabaseMigrations, ensureStoreIndexes } from "./migrations";
+import { ENTITY_CACHE_KEY_PATH } from "./entity-cache-key";
 
 export const DB_NAME = "worldloom";
-export const DB_VERSION = 5;
+export const DB_VERSION = 6;
 
 export const STORE_NAMES = [
   "worlds",
@@ -41,7 +42,7 @@ export interface IndexSchema {
 
 export interface StoreSchema {
   name: StoreName;
-  keyPath: string;
+  keyPath: string | string[];
   indexes: IndexSchema[];
 }
 
@@ -72,39 +73,47 @@ export const SCHEMA: StoreSchema[] = [
   },
   {
     name: "characters",
-    keyPath: "id",
+    keyPath: ENTITY_CACHE_KEY_PATH,
     indexes: [
       { name: "worldId", keyPath: "worldId" },
       { name: "timelineId", keyPath: "timelineId" },
+      { name: "worldId_timelineId", keyPath: ["worldId", "timelineId"] },
+      { name: "id", keyPath: "id" },
       { name: "locationId", keyPath: "locationId" },
       { name: "alive", keyPath: "alive" },
     ],
   },
   {
     name: "locations",
-    keyPath: "id",
+    keyPath: ENTITY_CACHE_KEY_PATH,
     indexes: [
       { name: "worldId", keyPath: "worldId" },
       { name: "timelineId", keyPath: "timelineId" },
+      { name: "worldId_timelineId", keyPath: ["worldId", "timelineId"] },
+      { name: "id", keyPath: "id" },
       { name: "locationId", keyPath: "locationId" },
     ],
   },
   {
     name: "items",
-    keyPath: "id",
+    keyPath: ENTITY_CACHE_KEY_PATH,
     indexes: [
       { name: "worldId", keyPath: "worldId" },
       { name: "timelineId", keyPath: "timelineId" },
+      { name: "worldId_timelineId", keyPath: ["worldId", "timelineId"] },
+      { name: "id", keyPath: "id" },
       { name: "ownerId", keyPath: "ownerId" },
       { name: "itemId", keyPath: "itemId" },
     ],
   },
   {
     name: "quests",
-    keyPath: "id",
+    keyPath: ENTITY_CACHE_KEY_PATH,
     indexes: [
       { name: "worldId", keyPath: "worldId" },
       { name: "timelineId", keyPath: "timelineId" },
+      { name: "worldId_timelineId", keyPath: ["worldId", "timelineId"] },
+      { name: "id", keyPath: "id" },
       { name: "status", keyPath: "status" },
     ],
   },
@@ -198,14 +207,10 @@ export function upgradeDatabase(tx: IDBTransaction, oldVersion: number): void {
     } else {
       objectStore = tx.objectStore(store.name);
     }
-    for (const index of store.indexes) {
-      if (!objectStore.indexNames.contains(index.name)) {
-        objectStore.createIndex(index.name, index.keyPath, { unique: index.unique ?? false });
-      }
+    // The v6 migration recreates old entity caches and their indexes together.
+    if (!Array.isArray(store.keyPath) || Array.isArray(objectStore.keyPath)) {
+      ensureStoreIndexes(objectStore, store.indexes);
     }
   }
-  if (oldVersion === 0) {
-    // 首次创建：无数据需要迁移
-  }
-  applyDatabaseMigrations(tx, oldVersion, DB_VERSION, STORE_NAMES);
+  applyDatabaseMigrations(tx, oldVersion, DB_VERSION, SCHEMA);
 }

@@ -4,6 +4,7 @@
 
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { GameRuntime } from "@/modules/engine/turn-pipeline";
+import * as recovery from "@/modules/engine/timeline-recovery";
 import { createNpcCharacter } from "@/modules/engine/character-factory";
 import { resetDatabase, testWorld } from "@/tests/helpers/engine-test-utils";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
@@ -59,6 +60,15 @@ async function setup(turns = 0): Promise<void> {
   }
 }
 
+/** Insert a real concurrent write after the scoped readonly transaction has supplied its inputs. */
+function changeDuringRecovery(write: () => Promise<unknown>) {
+  const restore = recovery.restoreTimelineState;
+  return vi.spyOn(recovery, "restoreTimelineState").mockImplementationOnce(async (input) => {
+    await write();
+    return restore(input);
+  });
+}
+
 describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", () => {
   beforeEach(async () => {
     await setup(0);
@@ -91,13 +101,9 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     await setup(2);
     const originalRead = eventsRepository.byTimeline.bind(eventsRepository);
     const before = await originalRead(timelineId);
-    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
-      const stale = await originalRead(id);
-      await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } });
-      return stale;
-    });
+    const spy = changeDuringRecovery(() => runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }));
     try {
-      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页修改/);
+      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页/);
     } finally {
       spy.mockRestore();
     }
@@ -114,14 +120,12 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     const originalRead = eventsRepository.byTimeline.bind(eventsRepository);
     const before = await originalRead(timelineId);
     const last = before.at(-1)!;
-    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
-      const stale = await originalRead(id);
+    const spy = changeDuringRecovery(async () => {
       await eventsRepository.delete(last.id);
       await eventsRepository.put({ ...last, id: `${last.id}-replacement` });
-      return stale;
     });
     try {
-      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页修改/);
+      await expect(rollbackTimeline(worldId, timelineId, before[0].seq)).rejects.toThrow(/其他标签页/);
     } finally {
       spy.mockRestore();
     }
@@ -149,14 +153,12 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     const events = await originalRead(timelineId);
     await eventsRepository.delete(events[1].id);
     const last = events.at(-1)!;
-    const spy = vi.spyOn(eventsRepository, "byTimeline").mockImplementationOnce(async (id) => {
-      const stale = await originalRead(id);
+    const spy = changeDuringRecovery(async () => {
       await eventsRepository.delete(last.id);
       await eventsRepository.put({ ...last, id: `${last.id}-concurrent` });
-      return stale;
     });
     try {
-      await expect(rollbackTimeline(worldId, timelineId, events[0].seq, { repairDamagedLog: true })).rejects.toThrow(/其他标签页修改/);
+      await expect(rollbackTimeline(worldId, timelineId, events[0].seq, { repairDamagedLog: true })).rejects.toThrow(/其他标签页/);
     } finally {
       spy.mockRestore();
     }
@@ -377,6 +379,54 @@ describe("存档系统：快照 / 回档 / 分支 / 完整性 / 导入导出", (
     expect(branchEvents2.some((e) => e.seq === branchSeq + 1)).toBe(true);
     const parentFinal = await eventsRepository.byTimeline(timelineId);
     expect(parentFinal.length).toBe(parentBefore.length);
+  });
+
+  it("分支忽略损坏或与源事件身份不符的快照，选用前一个有效快照", async () => {
+    const previous = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    await runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 2 } });
+    const latest = (await saveService.createManualSnapshot(worldId, timelineId))!;
+    const wrongSource = { ...latest, id: "wrong-source", sourceEventId: "other-event" };
+    const damaged = structuredClone(latest);
+    damaged.state.characters.find((character) => character.id === playerId)!.name = "错误的快照内容";
+    await snapshotsRepository.putMany([wrongSource, damaged]);
+
+    const branch = await createBranch(worldId, timelineId, latest.seq);
+    const [copied] = await snapshotsRepository.byTimeline(branch.id);
+    const restored = await GameRuntime.load(worldId, branch.id);
+    expect(copied.seq).toBe(previous.seq);
+    expect(copied.sourceEventId).toBe((await eventsRepository.byTimeline(branch.id)).find((event) => event.seq === previous.seq)?.id);
+    expect(restored?.getPlayer()?.name).toBe(runtime.getPlayer()?.name);
+    expect(restored?.getState().worldTime).toBe(runtime.getState().worldTime);
+  });
+
+  it("源时间线在分支准备后被其他标签更新时拒绝发布", async () => {
+    const sourceSeq = runtime.getState().lastEventSeq;
+    const spy = changeDuringRecovery(() => runtime.submit({ type: "rest", actorId: playerId, parameters: { hours: 1 } }));
+    try {
+      await expect(createBranch(worldId, timelineId, sourceSeq)).rejects.toThrow(/其他标签页/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await timelinesRepository.byWorld(worldId)).toHaveLength(1);
+    expect((await gameStatesRepository.getHead(worldId, timelineId))?.lastEventSeq).toBeGreaterThan(sourceSeq);
+  });
+
+  it("分支最后的事件写入失败时不发布时间线或关联记录", async () => {
+    const before = await eventsRepository.byTimeline(timelineId);
+    const headCount = await gameStatesRepository.count();
+    const add = IDBObjectStore.prototype.add;
+    const failure = vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === "events") throw new Error("模拟分支事件写入失败");
+      return add.call(this, value, key);
+    });
+    try {
+      await expect(createBranch(worldId, timelineId, before.at(-1)!.seq)).rejects.toThrow(/模拟分支事件写入失败/);
+    } finally {
+      failure.mockRestore();
+    }
+    expect(await timelinesRepository.byWorld(worldId)).toHaveLength(1);
+    expect(await gameStatesRepository.count()).toBe(headCount);
+    expect(await eventsRepository.byTimeline(timelineId)).toEqual(before);
   });
 
   it("分支只复制完整落在事件范围内的摘要，并重映射保留的来源", async () => {

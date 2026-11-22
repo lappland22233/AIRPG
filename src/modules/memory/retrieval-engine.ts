@@ -62,6 +62,21 @@ export function scoreMemory(
   return { relevance, importance, recency, causalRelevance, entityMatch };
 }
 
+export function memoryVisibilityIssue(
+  memory: MemoryRecord,
+  query: Pick<RetrievalQuery, "worldId" | "timelineId" | "currentSeq" | "currentWorldTime">,
+): string | undefined {
+  if (memory.worldId !== query.worldId || memory.timelineId !== query.timelineId) return "不属于当前时间线";
+  if (memory.status !== "active") return `状态为 ${memory.status}`;
+  if (query.currentSeq !== undefined && memory.sourceSeq !== undefined && memory.sourceSeq > query.currentSeq) {
+    return `来源事件 seq(${memory.sourceSeq}) 超过当前 seq(${query.currentSeq})`;
+  }
+  if (query.currentWorldTime !== undefined) {
+    if (memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime) return "已过有效期";
+  }
+  return undefined;
+}
+
 export function retrieve(
   index: MemoryIndex,
   query: RetrievalQuery,
@@ -87,17 +102,9 @@ export function retrieve(
 
   const scored: RetrievalHit[] = [];
   for (const memory of candidates) {
-    if (memory.status !== "active") {
-      excluded.push({ memoryId: memory.id, reason: `状态为 ${memory.status}` });
-      continue;
-    }
-    if (query.currentWorldTime !== undefined && memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime) {
-      excluded.push({ memoryId: memory.id, reason: "已过有效期" });
-      continue;
-    }
-    // currentSeq 过滤：排除来源事件 seq > currentSeq 的记忆（未来记忆）
-    if (query.currentSeq !== undefined && query.currentSeq > 0 && memory.sourceSeq !== undefined && memory.sourceSeq > query.currentSeq) {
-      excluded.push({ memoryId: memory.id, reason: `来源事件 seq(${memory.sourceSeq}) 超过当前 seq(${query.currentSeq})` });
+    const reason = memoryVisibilityIssue(memory, query);
+    if (reason) {
+      excluded.push({ memoryId: memory.id, reason });
       continue;
     }
     const breakdown = scoreMemory(memory, { ...query, adaptiveRecencyWindow: adaptiveWindow }, keywordHits, weights, uniqueTokenCount);

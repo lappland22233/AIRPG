@@ -54,6 +54,18 @@ describe("world query tools", () => {
     const anotherNpc = await tools.execute("read_entity", { kind: "character", id: npc.id, characterId: other.id });
     expect(JSON.stringify(anotherNpc)).not.toContain("knowledge");
   });
+  it("精读和关键词检索使用相同的回档起点时序边界", async () => {
+    const { state, world } = fixture();
+    state.lastEventSeq = 0;
+    state.worldTime = 100;
+    memoryService.index.add({ ...memory(world.id), sourceSeq: 1 });
+    const tools = createWorldTools({ state, role: "interaction" });
+    expect(await tools.execute("read_memories", { ids: ["secret"] })).toMatchObject({
+      data: [{ error: "not_found_or_not_visible" }],
+    });
+    expect(await tools.execute("search_memories", { query: "秘密" })).toMatchObject({ data: { items: [] } });
+  });
+
   it("requires an explicit character in multi-NPC tool schemas and hides undiscovered routes", async () => {
     const { state, player, npc, other } = fixture();
     state.world.locations.push({ ...state.world.locations[0], id: "hidden-place", name: "未发现的地点", discoveredByDefault: false });

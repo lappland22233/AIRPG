@@ -6,6 +6,8 @@
 
 import type { TimelineMeta, WorldId } from "@/types/save";
 import { BaseRepository } from "./base-repository";
+import { requestToPromise, runInTransaction } from "../indexed-db";
+import { assertTimelineWrite, TIMELINE_WRITE_STORES, type TimelineWriteFence } from "../timeline-write-fence";
 
 export function mainTimelineId(worldId: WorldId): string {
   return `${worldId}:main`;
@@ -18,6 +20,25 @@ export class TimelinesRepository extends BaseRepository<TimelineMeta> {
 
   async byWorld(worldId: WorldId): Promise<TimelineMeta[]> {
     return this.byIndex("worldId", worldId);
+  }
+
+  async startMemoryMaintenance(
+    worldId: WorldId,
+    timelineId: string,
+    turnCount: number,
+    interval: number,
+    fence: TimelineWriteFence,
+    signal: AbortSignal,
+  ): Promise<TimelineMeta | undefined> {
+    return runInTransaction(TIMELINE_WRITE_STORES, "readwrite", async (tx) => {
+      await assertTimelineWrite(tx, worldId, timelineId, fence);
+      const store = tx.objectStore("timelines");
+      const timeline = await requestToPromise<TimelineMeta | undefined>(store.get(timelineId));
+      if (signal.aborted || !timeline || turnCount - (timeline.lastMemoryMaintenanceTurn ?? 0) < interval) return;
+      const updated = { ...timeline, lastMemoryMaintenanceTurn: turnCount };
+      store.put(updated);
+      return updated;
+    });
   }
 
   async ensureMain(worldId: WorldId): Promise<TimelineMeta> {

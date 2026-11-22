@@ -3,14 +3,19 @@
  * 每条迁移：从 fromVersion 到 toVersion 的纯数据变换函数。
  */
 
-import type { StoreName } from "./schema";
+import { ENTITY_CACHE_KEY_PATH, ENTITY_CACHE_STORES } from "./entity-cache-key";
+import type { IndexSchema, StoreName, StoreSchema } from "./schema";
 
 export interface Migration {
   fromVersion: number;
   toVersion: number;
   name: string;
   /** 在 versionchange 事务内对指定仓库执行数据变换 */
-  run(tx: IDBTransaction, stores: Record<StoreName, IDBObjectStore | undefined>): void;
+  run(
+    tx: IDBTransaction,
+    stores: Record<StoreName, IDBObjectStore | undefined>,
+    schema: readonly StoreSchema[],
+  ): void;
 }
 
 export const MIGRATIONS: Migration[] = [
@@ -45,7 +50,12 @@ export const MIGRATIONS: Migration[] = [
         tx.db.deleteObjectStore("relationships");
       }
     },
-
+  },
+  {
+    fromVersion: 5,
+    toVersion: 6,
+    name: "builtin:5-6-scope-entity-cache-primary-keys",
+    run: migrateScopedEntityCaches,
   },
 ];
 
@@ -62,7 +72,7 @@ export function applyDatabaseMigrations(
   tx: IDBTransaction,
   oldVersion: number,
   targetVersion: number,
-  storeNames: readonly StoreName[],
+  schema: readonly StoreSchema[],
 ): void {
   if (oldVersion === 0) {
     const store = tx.objectStore("schemaVersions");
@@ -76,11 +86,11 @@ export function applyDatabaseMigrations(
     if (!migration || migration.toVersion !== version + 1) {
       throw new Error(`缺少数据库迁移：${version} → ${version + 1}`);
     }
-    const stores = Object.fromEntries(storeNames.map((name) => [
+    const stores = Object.fromEntries(schema.map(({ name }) => [
       name,
       tx.db.objectStoreNames.contains(name) ? tx.objectStore(name) : undefined,
     ])) as Record<StoreName, IDBObjectStore | undefined>;
-    migration.run(tx, stores);
+    migration.run(tx, stores, schema);
     applied.push(migration.name);
     version = migration.toVersion;
   }
@@ -90,4 +100,74 @@ export function applyDatabaseMigrations(
     appliedAt: Date.now(),
     migrations: applied,
   });
+}
+
+export function ensureStoreIndexes(store: IDBObjectStore, indexes: readonly IndexSchema[]): void {
+  for (const { name, keyPath, unique } of indexes) {
+    if (!store.indexNames.contains(name)) store.createIndex(name, keyPath, { unique: unique ?? false });
+  }
+}
+
+function isEntityCacheKeyPath(path: string | string[] | null): boolean {
+  return Array.isArray(path) && path.length === ENTITY_CACHE_KEY_PATH.length
+    && path.every((field, index) => field === ENTITY_CACHE_KEY_PATH[index]);
+}
+
+/** Preserve explicit scope. Repair missing scope only when the metadata is unambiguous. */
+function migrateScopedEntityCaches(
+  tx: IDBTransaction,
+  stores: Record<StoreName, IDBObjectStore | undefined>,
+  schema: readonly StoreSchema[],
+): void {
+  const caches = ENTITY_CACHE_STORES.flatMap((name) => {
+    const old = stores[name];
+    if (!old || isEntityCacheKeyPath(old.keyPath)) return [];
+    const definition = schema.find((entry) => entry.name === name)!;
+    return [{ definition, rows: old.getAll() as IDBRequest<Record<string, unknown>[]> }];
+  });
+  if (caches.length === 0) return;
+
+  const worldKeys = stores.worlds!.getAllKeys();
+  const timelines = stores.timelines!.getAll() as IDBRequest<Array<{ id: string; worldId: string }>>;
+  const requests = [worldKeys, timelines, ...caches.map(({ rows }) => rows)];
+  let pending = requests.length;
+  for (const req of requests) {
+    req.onsuccess = () => {
+      pending -= 1;
+      if (pending !== 0) return;
+      try {
+        const worlds = new Set(worldKeys.result);
+        const worldByTimeline = new Map<string, string>();
+        const timelinesByWorld = new Map<string, string[]>();
+        for (const timeline of timelines.result) {
+          if (!timeline.id || !worlds.has(timeline.worldId)) continue;
+          worldByTimeline.set(timeline.id, timeline.worldId);
+          const known = timelinesByWorld.get(timeline.worldId) ?? [];
+          known.push(timeline.id);
+          timelinesByWorld.set(timeline.worldId, known);
+        }
+        for (const { definition, rows } of caches) {
+          tx.db.deleteObjectStore(definition.name);
+          const updated = tx.db.createObjectStore(definition.name, { keyPath: definition.keyPath });
+          ensureStoreIndexes(updated, definition.indexes);
+          for (const row of rows.result) {
+            if (typeof row.id !== "string" || !row.id) continue;
+            let worldId = typeof row.worldId === "string" && row.worldId ? row.worldId : undefined;
+            let timelineId = typeof row.timelineId === "string" && row.timelineId ? row.timelineId : undefined;
+            if (!worldId && timelineId) worldId = worldByTimeline.get(timelineId);
+            if (!timelineId && worldId) {
+              const known = timelinesByWorld.get(worldId);
+              if (known?.length === 1) timelineId = known[0];
+            }
+            if (!worldId || !timelineId) continue;
+            updated.add({ ...row, id: row.id, worldId, timelineId });
+          }
+        }
+      } catch {
+        // The callback runs later than onupgradeneeded, so explicitly abort any
+        // synchronous copy/schema failure here. Failed requests abort natively.
+        tx.abort();
+      }
+    };
+  }
 }

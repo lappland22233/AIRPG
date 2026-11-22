@@ -322,7 +322,10 @@ export function buildCoreActionTypes(): ActionTypeDefinition[] {
         if (!currentLocation) throw new Error(`当前地点不存在：${actor.locationId}`);
         const poi = currentLocation.pointsOfInterest?.find((p) => p.id === poiId);
         if (!poi) throw new Error(`当前地点未找到兴趣点：${poiId}`);
-        if (poi.isDepleted) throw new Error(`该兴趣点已被耗尽或已开启：${poi.name}`);
+        const locationState = state.locationRuntime.get(currentLocation.id);
+        if (poi.isDepleted || locationState?.depletedPoiIds?.includes(poiId)) {
+          throw new Error(`该兴趣点已被耗尽或已开启：${poi.name}`);
+        }
 
         const actionDef = poi.actions.find((a) => a.actionId === actionId);
         if (!actionDef) throw new Error(`未找到针对 ${poi.name} 的交互动作：${actionId}`);

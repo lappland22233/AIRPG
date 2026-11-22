@@ -20,9 +20,9 @@ export interface ActionResult {
 }
 
 export interface GameProposalsContext {
-  worldId: Ref<string | null>;
-  timelineId: Ref<string | null>;
   getRuntime: () => GameRuntime | null;
+  submitting: Ref<boolean>;
+  getSessionSignal: () => AbortSignal;
   inCombat: ComputedRef<boolean>;
   applySnapshot: () => void;
   entries: Ref<NarrativeEntry[]>;
@@ -40,18 +40,24 @@ export function useGameProposals(ctx: GameProposalsContext) {
 
   /** 刷新待确认提议列表（confirm 级 pending） */
   async function refreshProposals(): Promise<void> {
-    if (!ctx.timelineId.value) {
+    const runtime = ctx.getRuntime();
+    if (!runtime) {
       proposals.value = [];
       return;
     }
-    proposals.value = await aiProposalsRepository.pendingByTimeline(ctx.timelineId.value);
+    const pending = await aiProposalsRepository.pendingByTimeline(runtime.timelineId);
+    if (ctx.getRuntime() === runtime) proposals.value = pending;
   }
 
   /** 回合失效：玩家进入新回合后，遗留的待确认提议一律标 stale */
   async function markStaleBeforeTurn(turnId: string): Promise<void> {
-    if (!ctx.timelineId.value) return;
-    await aiProposalsRepository.markStaleBeforeTurn(ctx.timelineId.value, turnId);
-    await refreshProposals();
+    const runtime = ctx.getRuntime();
+    if (!runtime) return;
+    await aiProposalsRepository.markStaleBeforeTurn(runtime.timelineId, turnId, {
+      fence: runtime.committedFence,
+      signal: ctx.getSessionSignal(),
+    });
+    if (ctx.getRuntime() === runtime) await refreshProposals();
   }
 
   /**
@@ -59,10 +65,10 @@ export function useGameProposals(ctx: GameProposalsContext) {
    * 归约器只做 `String()` 转换，伪造来源即可给任意 NPC 凭空注入知识；这里以事件日志为准逐条剔除。
    * 无此类事件时不做任何 IO。
    */
-  async function filterUnreachableKnowledge(events: ProposedEvent[]): Promise<{ accepted: ProposedEvent[]; dropped: string[] }> {
+  async function filterUnreachableKnowledge(timelineId: string, events: ProposedEvent[]): Promise<{ accepted: ProposedEvent[]; dropped: string[] }> {
     const knowledgeEvents = events.filter((e) => e.type === "NPC_LEARNED_FACT");
-    if (knowledgeEvents.length === 0 || !ctx.timelineId.value) return { accepted: events, dropped: [] };
-    const existing = new Set((await eventsRepository.byTimeline(ctx.timelineId.value)).map((e) => e.id));
+    if (knowledgeEvents.length === 0) return { accepted: events, dropped: [] };
+    const existing = new Set((await eventsRepository.byTimeline(timelineId)).map((e) => e.id));
     const dropped: string[] = [];
     const accepted = events.filter((event) => {
       if (event.type !== "NPC_LEARNED_FACT") return true;
@@ -87,19 +93,29 @@ export function useGameProposals(ctx: GameProposalsContext) {
     turnId: TurnId,
     validated: ValidatedProposal,
     failures: RuntimeFailureIssue[],
-    prepared: { preparedId?: string; expectedSeq?: number } = {},
+    options: { preparedId?: string; expectedSeq?: number; signal?: AbortSignal } = {},
   ): Promise<GameEvent[]> {
     const runtime = ctx.getRuntime();
-    if (!runtime || !ctx.worldId.value || !ctx.timelineId.value) throw new Error("游戏运行时已切换，草稿已取消");
+    if (!runtime) throw new Error("游戏运行时已切换，草稿已取消");
+    const { signal, ...prepared } = options;
+    const sessionSignal = ctx.getSessionSignal();
+    let fence = runtime.committedFence;
+    const requireCurrent = () => {
+      signal?.throwIfAborted();
+      if (ctx.getRuntime() !== runtime) throw new DOMException("游戏会话已切换", "AbortError");
+    };
+    requireCurrent();
     let committed: GameEvent[] = [];
     const landable = validated.decisions.filter((d) => d.decision.allowed).map((d) => d.event);
     if (landable.length) {
       const checked = prepared.preparedId ? { accepted: landable, rejected: [] } : verifyProposalEvents(landable, runtime.getState());
-      const reachable = await filterUnreachableKnowledge(checked.accepted);
+      const reachable = await filterUnreachableKnowledge(runtime.timelineId, checked.accepted);
+      requireCurrent();
       if (checked.rejected.length || reachable.dropped.length) throw new Error("事件引用或知识来源失效，整批草稿已取消");
       const result = await runtime.submitProposals({ actionId: `ai-prop-${turnId}`, turnId, events: reachable.accepted, ...prepared });
       committed = result.events;
-      if (!result.duplicate) ctx.applySnapshot();
+      fence = runtime.committedFence;
+      if (!result.duplicate && ctx.getRuntime() === runtime) ctx.applySnapshot();
     } else if (prepared.expectedSeq !== undefined && runtime.getState().lastEventSeq !== prepared.expectedSeq) {
       throw new Error("世界状态已变化，草稿已过期");
     }
@@ -110,8 +126,8 @@ export function useGameProposals(ctx: GameProposalsContext) {
       const index = item.index ?? validated.decisions.indexOf(item);
       records.push({
         id: await buildProposalId(turnId, index, item.event),
-        worldId: ctx.worldId.value,
-        timelineId: ctx.timelineId.value,
+        worldId: runtime.worldId,
+        timelineId: runtime.timelineId,
         turnId,
         batchActionId,
         index,
@@ -122,82 +138,121 @@ export function useGameProposals(ctx: GameProposalsContext) {
         createdAt: Date.now(),
       });
     }
-    const previous = (await aiProposalsRepository.byTurn(turnId)).filter((p) => p.status === "pending" && p.batchActionId === batchActionId);
-    if (previous.length) await aiProposalsRepository.deleteMany(previous.map((p) => p.id));
-    if (records.length) await aiProposalsRepository.putMany(records);
+    try {
+      if (records.length) {
+        requireCurrent();
+        await aiProposalsRepository.putMany(records, { fence, signal: signal ?? sessionSignal });
+      }
+      if (ctx.getRuntime() === runtime) await refreshProposals();
+    } catch (error) {
+      failures.push({ scope: "game", channel: "event-landing", summary: (error as Error).message });
+    }
     for (const rejection of validated.rejected) {
       // Confirm-tier candidates remain pending; they are not failed world facts.
       if (validated.decisions.some((d) => d.index === rejection.index && d.decision.tier === "confirm")) continue;
       failures.push({ scope: "game", channel: "event-validation", summary: rejection.reason });
     }
-    await refreshProposals();
     return committed;
   }
 
   async function confirmProposal(id: string): Promise<ActionResult> {
     const runtime = ctx.getRuntime();
-    if (!runtime || !ctx.worldId.value || !ctx.timelineId.value) return { ok: false, error: "游戏尚未就绪" };
+    if (!runtime) return { ok: false, error: "游戏尚未就绪" };
     if (ctx.inCombat.value) return { ok: false, error: "战斗结束后再确认剧情提议" };
+    if (ctx.submitting.value) return { ok: false, error: "上一行动仍在结算中，请稍候" };
+    ctx.submitting.value = true;
+    const current = () => ctx.getRuntime() === runtime;
+    const signal = ctx.getSessionSignal();
     const toast = useToast();
-    const record = await aiProposalsRepository.get(id);
-    if (!record) return { ok: false, error: "提议不存在" };
-    // 幂等：重复点确认 = duplicate no-op（语义：同回合以首次落地为准）
-    if (record.status === "landed") return { ok: true };
-    if (record.status !== "pending") return { ok: false, error: "提议已失效，无法确认" };
-
-    const check = verifyProposalEvent(record.event, runtime.getState());
-    if (!check.ok) {
-      await aiProposalsRepository.put({ ...record, status: "stale", resolvedAt: Date.now() });
-      await refreshProposals();
-      toast.show(`提议已失效：${check.reason}`, "warning");
-      await ctx.correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-validation", summary: check.reason }]);
-      return { ok: false, error: check.reason };
-    }
-
+    let turnId: TurnId | undefined;
     try {
+      const record = await aiProposalsRepository.get(id);
+      if (!current()) return { ok: false, error: "游戏会话已切换" };
+      if (!record || record.worldId !== runtime.worldId || record.timelineId !== runtime.timelineId) {
+        return { ok: false, error: "当前时间线没有这条提议" };
+      }
+      turnId = record.turnId;
+      if (record.status === "landed") return { ok: true };
+      if (record.status !== "pending") return { ok: false, error: "提议已失效，无法确认" };
+
+      const state = runtime.getState();
+      const check = verifyProposalEvent(record.event, state);
+      if (!check.ok) {
+        await aiProposalsRepository.put({ ...record, status: "stale", resolvedAt: Date.now() }, { fence: runtime.committedFence, signal });
+        if (current()) {
+          await refreshProposals();
+          if (current()) {
+            toast.show(`提议已失效：${check.reason}`, "warning");
+            await ctx.correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-validation", summary: check.reason }]);
+          }
+        }
+        return { ok: false, error: check.reason };
+      }
+
       const result = await runtime.submitProposals({
         actionId: `ai-confirm-${id}` as GameAction["id"],
         turnId: record.turnId,
+        expectedSeq: state.lastEventSeq,
         events: [check.patchedEvent ?? record.event],
       });
-      await aiProposalsRepository.put({ ...record, status: "landed", resolvedAt: Date.now() });
-      ctx.applySnapshot();
-      if (!result.duplicate) {
-        // 落地结果单独成条本地叙事（与玩家回合并列，不覆盖原叙事）
-        const entry = buildNarrativeEntry(ctx.worldId.value, ctx.timelineId.value, record.turnId, result.events, runtime.getState());
-        await narrativeHistoryRepository.put(entry);
-        ctx.entries.value = [...ctx.entries.value, entry];
+      const success = { ok: true, events: result.events.map((event) => event.type) };
+      if (!current()) return success;
+
+      try {
+        ctx.applySnapshot();
+        const fence = runtime.committedFence;
+        await aiProposalsRepository.put({ ...record, status: "landed", resolvedAt: Date.now() }, { fence, signal });
+        if (!current()) return success;
+        if (!result.duplicate) {
+          // Confirmation adds its own entry and leaves the original turn available for narration retry.
+          const entry = buildNarrativeEntry(runtime.worldId, runtime.timelineId, record.turnId, result.events, runtime.getState());
+          await narrativeHistoryRepository.put(entry, { fence, signal });
+          if (current()) ctx.entries.value = [...ctx.entries.value, entry];
+        }
+        if (current()) await refreshProposals();
+        if (current()) toast.showSuccess("AI 提议已执行");
+      } catch (error) {
+        if (current()) toast.show(`AI 提议已执行，但记录更新失败：${(error as Error).message}`, "warning");
       }
-      await refreshProposals();
-      toast.showSuccess("AI 提议已执行");
-      return { ok: true, events: result.events.map((e) => e.type) };
-    } catch (e) {
-      // schema / 归约抛错 → 整批（单条）丢弃：内存状态与事件日志不变，叙事条目不受影响
-      console.warn("[worldloom] AI 提议落地失败，已忽略：", e);
-      toast.show("AI 提议落地失败，已忽略", "warning");
-      await ctx.correctRuntimeFailures(record.turnId, [{ scope: "game", channel: "event-landing", summary: (e as Error).message }]);
-      return { ok: false, error: (e as Error).message };
+      return success;
+    } catch (error) {
+      const message = (error as Error).message;
+      if (current()) {
+        console.warn("[worldloom] AI 提议落地失败：", error);
+        toast.show("AI 提议落地失败，已忽略", "warning");
+        await ctx.correctRuntimeFailures(turnId, [{ scope: "game", channel: "event-landing", summary: message }]);
+      }
+      return { ok: false, error: message };
+    } finally {
+      if (current()) ctx.submitting.value = false;
     }
   }
 
-  /** 拒绝 AI 提议（confirm 级）：status="rejected" 入库 */
   async function rejectProposal(id: string): Promise<void> {
+    const runtime = ctx.getRuntime();
+    if (!runtime || ctx.submitting.value) return;
     const record = await aiProposalsRepository.get(id);
-    if (record && record.status === "pending") {
-      await aiProposalsRepository.put({ ...record, status: "rejected", resolvedAt: Date.now() });
+    if (ctx.getRuntime() !== runtime || ctx.submitting.value) return;
+    if (record?.status === "pending" && record.worldId === runtime.worldId && record.timelineId === runtime.timelineId) {
+      await aiProposalsRepository.put(
+        { ...record, status: "rejected", resolvedAt: Date.now() },
+        { fence: runtime.committedFence, signal: ctx.getSessionSignal() },
+      );
     }
-    await refreshProposals();
+    if (ctx.getRuntime() === runtime) await refreshProposals();
   }
 
-  /** 分区级「全部拒绝」 */
   async function rejectAllProposals(): Promise<void> {
-    const pending = proposals.value.filter((p) => p.status === "pending");
+    const runtime = ctx.getRuntime();
+    if (!runtime || ctx.submitting.value) return;
+    const pending = proposals.value.filter((p) => p.status === "pending" && p.timelineId === runtime.timelineId);
     if (pending.length > 0) {
       await aiProposalsRepository.putMany(
         pending.map((p) => ({ ...p, status: "rejected" as const, resolvedAt: Date.now() })),
+        { fence: runtime.committedFence, signal: ctx.getSessionSignal() },
       );
     }
-    await refreshProposals();
+    if (ctx.getRuntime() === runtime) await refreshProposals();
   }
 
   return {

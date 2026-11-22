@@ -18,8 +18,9 @@ export async function generateAiEventSummary(options: {
   worldId: string;
   timelineId: string;
   events: GameEvent[];
+  signal?: AbortSignal;
 }): Promise<string> {
-  const { config, worldId, timelineId, events } = options;
+  const { config, worldId, timelineId, events, signal } = options;
   if (events.length > MAX_EVENTS_PER_AI_SUMMARY) throw new Error(`AI 摘要每批最多 ${MAX_EVENTS_PER_AI_SUMMARY} 条事件，请分批处理`);
   const modelName = modelNameForTask(config, "summary");
   const turnId = events.at(-1)?.turnId;
@@ -64,7 +65,7 @@ export async function generateAiEventSummary(options: {
       baseUrl: config.apiBaseUrl,
       timeoutMs: config.requestTimeoutMs,
       customHeaders: config.customHeaders,
-    }, undefined, { maxRetries: 1 });
+    }, signal, { maxRetries: 1 });
     diagnostics.responseText = response.content;
     responseUsage = response.usage;
     const parsed = parseJsonPayload(response.content) as Record<string, unknown>;

@@ -233,14 +233,15 @@ install（写入 manifest + 依赖/冲突检查 + engineRange 校验）
   → enable（授权敏感权限 → setup() → 注册扩展点）
   → disable（反注册全部扩展点，保留数据）
   → uninstall（反注册 + 删除插件数据，需确认）
-  → upgrade（同 id 新版本：保留插件数据并重新 setup；数据格式兼容由插件代码负责）
+  → upgrade（准备迁移和新版 setup，统一提交清单与存储）
   → isolate（钩子连续失败达阈值自动进入，可手动恢复）
 ```
 
 ## 7. 存档集成
 
 - 插件数据存于 `pluginData` 仓库（`[worldId, pluginId, key]` 复合编码主键）。世界之间相互隔离；沙箱插件只能访问当前活动世界。旧版全局记录保留到用户指定目标世界并显式复制，复制成功后仍可单独删除旧副本。卸载插件会删除其所有世界的数据。
-- 插件可在 manifest 中声明 `dataSchemaVersion`（默认 1），存储 API 写入时会自动携带该版本号。插件升级且 `dataSchemaVersion` 递增时，宿主会调用插件注册的迁移器（通过 `dataMigrators` 步骤表、`migrateData` 钩子或 `api.registerDataMigrator`），自动将各世界存储记录逐级迁移至目标架构版本并原子持久化。
+- 插件可在 manifest 中声明 `dataSchemaVersion`（默认 1），存储 API 按运行版本写入。升级时，宿主先准备各世界和旧全局命名空间的迁移结果，完成候选插件初始化后，再一次提交新清单、迁移数据和初始化阶段的插件存储写入。任一阶段失败保留原有清单和数据。并发修改会报告冲突。
+- 内置插件和可信主页面插件可通过 `dataMigrators` 步骤表或 `migrateData` 钩子为新版本提供迁移。旧版也可提前用 `api.registerDataMigrator` 登记迁移器。沙箱入口支持带版本的存储，有旧数据且缺少可用迁移器时会拒绝升级。
 - 导出 SaveFile 时按各插件 `saveData` 策略处理：`included` 原样导出；`excluded` 不导出；`redacted` **脱敏清洗导出**：宿主优先调用插件提供的自定义脱敏清洗器（`PluginModule.redactSaveData` 或 `api.registerSaveRedactor`）；若未声明，则执行默认安全脱敏（递归识别 API Key、令牌、密码、密钥等敏感字段并打码为 `[REDACTED]`），同时完整保留正常的等级、解锁与进度等游戏数据。
 - 导入缺插件的存档：孤儿数据保留在 `pluginData`，UI 标记"缺少插件 X 的数据"，用户安装插件后可恢复，不静默丢弃。
 

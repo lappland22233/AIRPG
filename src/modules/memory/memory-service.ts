@@ -12,7 +12,7 @@ import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { MemoryIndex } from "./memory-index";
-import { retrieve, DEFAULT_WEIGHTS } from "./retrieval-engine";
+import { retrieve, DEFAULT_WEIGHTS, memoryVisibilityIssue } from "./retrieval-engine";
 import { extractMemoriesFromEvents, newMemoryId } from "./memory-extractors";
 import { runPluginExtractors } from "./memory-extractor-registry";
 import { summarizeEvents, verifySummary } from "./summarizer";
@@ -90,21 +90,28 @@ export class MemoryService {
     }
   }
 
+  indexUpdateEmbedding(memory: MemoryRecord): void {
+    if (!this.isActiveScope(memory.worldId, memory.timelineId)) return;
+    const indexed = this.index.get(memory.id);
+    if (indexed?.content !== memory.content) return;
+    this.index.add({ ...indexed, embedding: memory.embedding, embeddingModelName: memory.embeddingModelName });
+  }
+
   /** 从数据库加载索引 */
   async load(worldId: string, timelineId: string): Promise<void> {
     agentQueryCache.clear();
-    this.activeScope = { worldId, timelineId };
+    const scope = { worldId, timelineId };
+    this.activeScope = scope;
     this.index.clear();
     this.cachedRetentionWeights = null;
     this.cachedPreset = null;
     const all = await memoriesRepository.byTimeline(timelineId);
-    if (!this.isActiveScope(worldId, timelineId)) return;
+    if (this.activeScope !== scope) return;
     this.index.loadAll(all.filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId));
     // 加载世界配置中的 retentionWeights（死配置接线）
     try {
       const world = await worldsRepository.get(worldId);
-      if (world) {
-        const rw = world.memoryConfig?.contextBudget;
+      if (world && this.activeScope === scope) {
         if (world.ruleset?.memoryRetention?.retentionWeights) {
           this.cachedRetentionWeights = world.ruleset.memoryRetention.retentionWeights;
         }
@@ -122,6 +129,7 @@ export class MemoryService {
     timelineId: string,
     events: GameEvent[],
     readState?: StateReader,
+    verifySources = false,
   ): Promise<MemoryCommitResult> {
     const inputs = [
       ...extractMemoriesFromEvents(events),
@@ -129,45 +137,44 @@ export class MemoryService {
     ];
     const created: MemoryRecord[] = [];
     const superseded: Array<{ oldId: string; newId: string }> = [];
-    const timelineMemories = (await memoriesRepository.byTimeline(timelineId))
-      .filter((memory) => memory.worldId === worldId && memory.timelineId === timelineId);
+    if (inputs.length === 0) return { created, superseded };
 
-    for (const input of inputs) {
-      // 只取代同一事实的旧版本，不能因为共有一个主体就覆盖不同事件。
-      const conflicting = timelineMemories.filter(
-        (m) => m.status === "active" && sameFact(m, input),
-      );
+    const sourceIds = verifySources ? events.map((event) => event.id) : undefined;
+    const scope = this.activeScope;
+    const changed = new Map<string, MemoryRecord>();
+    await memoriesRepository.writeExtraction(timelineId, sourceIds, (existing) => {
+      const timelineMemories = existing.filter((memory) => memory.worldId === worldId);
+      for (const input of inputs) {
+        const conflicting = timelineMemories.filter((memory) => memory.status === "active" && sameFact(memory, input));
+        const record: MemoryRecord = {
+          ...input,
+          id: newMemoryId(),
+          worldId,
+          timelineId,
+          relatedEntityIds: input.relatedEntityIds ?? [],
+          confidence: input.confidence ?? 1,
+          factKind: input.factKind ?? "certain",
+          createdAt: Date.now(),
+          status: "active",
+          tags: input.tags ?? [],
+        };
+        changed.set(record.id, record);
+        timelineMemories.push(record);
+        created.push(record);
 
-      const record: MemoryRecord = {
-        ...input,
-        id: newMemoryId(),
-        worldId,
-        timelineId,
-        relatedEntityIds: input.relatedEntityIds ?? [],
-        confidence: input.confidence ?? 1,
-        factKind: input.factKind ?? "certain",
-        createdAt: Date.now(),
-        status: "active",
-        tags: input.tags ?? [],
-      };
-      await memoriesRepository.put(record);
-      if (this.isActiveScope(worldId, timelineId)) this.index.add(record);
-      timelineMemories.push(record);
-      created.push(record);
-
-      for (const old of conflicting) {
-        if (old.id === record.id) continue;
-        old.status = "superseded";
-        old.supersededBy = record.id;
-        old.validUntil = old.validUntil ?? record.validFrom;
-        if (this.isActiveScope(worldId, timelineId)) {
-          this.index.supersede(old.id, record.id, record.validFrom);
+        for (const old of conflicting) {
+          old.status = "superseded";
+          old.supersededBy = record.id;
+          old.validUntil = old.validUntil ?? record.validFrom;
+          changed.set(old.id, old);
+          superseded.push({ oldId: old.id, newId: record.id });
         }
-        await memoriesRepository.put(old);
-        superseded.push({ oldId: old.id, newId: record.id });
       }
+      return [...changed.values()];
+    });
+    if (this.activeScope === scope && this.isActiveScope(worldId, timelineId)) {
+      for (const memory of changed.values()) this.index.add(memory);
     }
-
     return { created, superseded };
   }
 
@@ -189,11 +196,10 @@ export class MemoryService {
       const memory = this.index.get(id);
       if (memory) memory.lastAccessedAt = now;
     }
-    // 批量落库（fire-and-forget，失败不影响游戏流程）
-    const records = ids.map((id) => this.index.get(id)).filter(Boolean) as MemoryRecord[];
-    if (records.length > 0) {
-      try { await memoriesRepository.putMany(records); } catch { /* ignore */ }
-    }
+    await memoriesRepository.updateExisting(ids.map((id) => ({ id })), (latest) => ({
+      ...latest,
+      lastAccessedAt: Math.max(latest.lastAccessedAt ?? 0, now),
+    }));
   }
 
   /**
@@ -204,29 +210,24 @@ export class MemoryService {
   async applyDecay(currentWorldTime: number): Promise<number> {
     const now = Date.now();
     const DAY_MS = 24 * 60 * 60 * 1000;
-    let decayed = 0;
-    for (const memory of this.index.all()) {
-      if (memory.status !== "active") continue;
-      if (memory.importanceLevel === "S") continue; // S 级永不降级
-      const lastAccess = memory.lastAccessedAt ?? memory.createdAt;
+    const scope = this.activeScope;
+    const candidates = this.index.all().filter((memory) => memory.status === "active" && memory.importanceLevel !== "S");
+    const updated = await memoriesRepository.updateExisting(candidates, (latest, original) => {
+      if (latest.timelineId !== original.timelineId || latest.worldId !== original.worldId || latest.status !== "active") return;
+      const lastAccess = latest.lastAccessedAt ?? latest.createdAt;
       const daysSinceAccess = (now - lastAccess) / DAY_MS;
-      const worldAge = currentWorldTime - memory.validFrom;
-      const worldDays = worldAge / (60 * 24);
-
-      if (memory.importanceLevel === "A" && daysSinceAccess > 90 && worldDays > 90) {
-        memory.importanceLevel = "B";
-        memory.importance = Math.max(0.3, memory.importance * 0.7);
-        decayed++;
-      } else if ((memory.importanceLevel === "B" || memory.importanceLevel === "C") && daysSinceAccess > 30) {
-        memory.importance = Math.max(0.1, memory.importance * 0.85);
-        decayed++;
+      const worldDays = (currentWorldTime - latest.validFrom) / (60 * 24);
+      if (latest.importanceLevel === "A" && daysSinceAccess > 90 && worldDays > 90) {
+        return { ...latest, importanceLevel: "B", importance: Math.max(0.3, latest.importance * 0.7) };
       }
+      if ((latest.importanceLevel === "B" || latest.importanceLevel === "C") && daysSinceAccess > 30) {
+        return { ...latest, importance: Math.max(0.1, latest.importance * 0.85) };
+      }
+    });
+    if (this.activeScope === scope) {
+      for (const memory of updated) this.indexAddIfActive(memory);
     }
-    if (decayed > 0) {
-      const all = this.index.all().filter((m) => m.status === "active");
-      try { await memoriesRepository.putMany(all); } catch { /* ignore */ }
-    }
-    return decayed;
+    return updated.length;
   }
 
   /** 获取当前活动的有效记忆配置（供 #23 接线 agent-tools 读取 retrievalTopK/maxContextTokens） */
@@ -255,8 +256,9 @@ export class MemoryService {
     if (!config.aiEmbeddings) return lexical;
     const modelName = modelNameForTask(config, "embedding");
     const vectorMemories = this.index.all().filter((memory) =>
-      memory.status === "active" && memory.embeddingModelName === modelName && Array.isArray(memory.embedding),
+      !memoryVisibilityIssue(memory, query) && memory.embeddingModelName === modelName && Array.isArray(memory.embedding),
     );
+    const indexVersion = this.index.Version;
     if (vectorMemories.length === 0) return lexical;
 
     try {
@@ -270,6 +272,8 @@ export class MemoryService {
         turnId,
         budget: runtime?.budget, signal: runtime?.signal,
       });
+      // A rollback or scope change rebuilds the index while the provider is working.
+      if (indexVersion !== this.index.Version) return this.search(query);
       const vector = vectors[0];
       if (!vector) return lexical;
       const lexicalById = new Map(lexical.hits.map((hit) => [hit.memory.id, hit]));
@@ -280,10 +284,7 @@ export class MemoryService {
 
       const hits: RetrievalHit[] = vectorMemories.flatMap((memory) => {
         const embedding = memory.embedding!;
-        if (embedding.length !== vector.length || (query.currentWorldTime !== undefined && memory.validUntil !== undefined && memory.validUntil <= query.currentWorldTime)) return [];
-        if (query.currentSeq !== undefined && query.currentSeq > 0 && memory.sourceSeq !== undefined && memory.sourceSeq > query.currentSeq) {
-          return [];
-        }
+        if (embedding.length !== vector.length) return [];
         const denominator = queryMagnitude * magnitude(embedding);
         if (denominator === 0) return [];
         const semanticRelevance = Math.max(0, Math.min(1, dot(vector, embedding) / denominator));
@@ -308,24 +309,26 @@ export class MemoryService {
     } catch (error) {
       if (error instanceof AiServiceError && (error.type === "agent_budget" || error.type === "aborted")) throw error;
       console.warn("[worldloom] 语义检索不可用，已回退关键词检索：", (error as Error).message);
-      return lexical;
+      return indexVersion === this.index.Version ? lexical : this.search(query);
     }
   }
 
   /** Vectorize new memories in bounded batches; a failed request never blocks game state. */
-  async embedMemories(config: AiConfig, memories: MemoryRecord[], turnId?: TurnId): Promise<number> {
+  async embedMemories(config: AiConfig, memories: MemoryRecord[], turnId?: TurnId, signal?: AbortSignal): Promise<number> {
     if (!config.aiEmbeddings) return 0;
     const modelName = modelNameForTask(config, "embedding");
     const pending = memories.filter((memory) => memory.embeddingModelName !== modelName);
     let embedded = 0;
     for (let offset = 0; offset < pending.length; offset += 32) {
+      if (signal?.aborted) break;
       const batch = pending.slice(offset, offset + 32);
       const result = await embedBatch({
         batch,
         config,
         turnId,
+        signal,
         onPersisted: (memories) => {
-          for (const memory of memories) this.indexAddIfActive(memory);
+          for (const memory of memories) this.indexUpdateEmbedding(memory);
         },
       });
       embedded += result.updates.length;
@@ -334,7 +337,14 @@ export class MemoryService {
   }
 
   /** 生成并持久化摘要（可恢复性校验后写入）；校验失败时返回 problems 并回退本地抽取式摘要 */
-  async createSummary(worldId: string, timelineId: string, events: GameEvent[], config?: AiConfig): Promise<{ ok: boolean; problems: string[] }> {
+  async createSummary(
+    worldId: string,
+    timelineId: string,
+    events: GameEvent[],
+    config?: AiConfig,
+    verifySources = false,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; problems: string[] }> {
     const problems: string[] = [];
     const ordered = [...events].sort((a, b) => a.seq - b.seq);
     if (ordered.length === 0) return { ok: true, problems: [] };
@@ -346,14 +356,16 @@ export class MemoryService {
       : [ordered];
     const prepared: SummaryRecord[] = [];
     for (const batch of batches) {
+      if (signal?.aborted) return { ok: false, problems };
       const summary = summarizeEvents({ worldId, timelineId, events: batch, createdAt: Date.now() });
       if (!summary) continue; // 空事件不落库
       const previous = existing.find((record) => record.worldId === worldId && record.fromSeq === summary.fromSeq && record.toSeq === summary.toSeq);
       if (previous) summary.id = previous.id;
       if (config?.aiSummaries && batch.length > 0) {
         try {
-          summary.content = await generateAiEventSummary({ config, worldId, timelineId, events: batch });
+          summary.content = await generateAiEventSummary({ config, worldId, timelineId, events: batch, signal });
         } catch (error) {
+          if (signal?.aborted) return { ok: false, problems };
           problems.push(`AI 摘要失败，已保存本地抽取式摘要：${(error as Error).message}`);
         }
       }
@@ -370,9 +382,16 @@ export class MemoryService {
       }
       prepared.push(summary);
     }
+    if (signal?.aborted) return { ok: false, problems };
     if (prepared.length === 0) return { ok: true, problems };
     // 一个回合产生多段摘要时整体写入，避免中途失败后同回合被误判为已摘要。
-    await summariesRepository.putMany(prepared);
+    if (verifySources) {
+      const saved = await summariesRepository.putManyWithSources(prepared, ordered.map((event) => event.id), signal);
+      if (signal?.aborted) return { ok: false, problems };
+      if (!saved) return { ok: false, problems: [...problems, "事件已回档或删除，未保存过期摘要"] };
+    } else {
+      await summariesRepository.putMany(prepared);
+    }
     return { ok: true, problems };
   }
 
@@ -383,7 +402,7 @@ export class MemoryService {
   async getSummariesInRange(timelineId: string, fromSeq: number, toSeq: number): Promise<SummaryRecord[]> {
     const summaries = await summariesRepository.byTimeline(timelineId);
     return summaries
-      .filter((s) => s.toSeq >= fromSeq && s.fromSeq <= toSeq)
+      .filter((s) => s.toSeq >= fromSeq && s.toSeq <= toSeq)
       .sort((a, b) => a.fromSeq - b.fromSeq);
   }
 

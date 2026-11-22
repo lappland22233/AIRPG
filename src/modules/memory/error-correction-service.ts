@@ -2,9 +2,11 @@ import type { AgentBudget } from "@/modules/ai/agent-runtime";
 import { estimateTokens } from "@/modules/ai/context-builder";
 import type { AiConfig, ContextCorrectionIssue, CorrectionScope, MemoryPromptCorrection, TurnId } from "@/types";
 import type { GameState } from "@/modules/engine/game-state";
-import { timelinesRepository } from "@/db/repositories/timelines-repository";
-import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { uuid } from "@/db/uuid";
+import { requestToPromise, runInTransaction } from "@/db/indexed-db";
+import { assertTimelineWrite, TIMELINE_WRITE_STORES, TimelineConflictError, type TimelineWriteFence } from "@/db/timeline-write-fence";
+import type { TimelineMeta } from "@/types/save";
+import type { WorldDefinition } from "@/types/world";
 import { createAdapter } from "@/modules/ai/providers/adapter-registry";
 import { managedChat } from "@/modules/ai/request-manager";
 import { cacheParamsFor } from "@/modules/ai/cache-manager";
@@ -30,24 +32,25 @@ async function saveContextIssues(input: {
   timelineId: string;
   turnId?: TurnId;
   issues: RuntimeFailureIssue[];
+  fence?: Readonly<TimelineWriteFence>;
 }): Promise<void> {
-  // 时间线不存在时直接返回，不伪造 meta 写入幽灵记录
-  const meta = await timelinesRepository.get(input.timelineId);
-  if (!meta) {
-    console.warn(`[worldloom] 上下文纠错跳过：时间线 ${input.timelineId} 不存在`);
-    return;
-  }
-  const current = meta.contextCorrections ?? [];
-  const added: ContextCorrectionIssue[] = input.issues.map((issue) => ({
-    id: issue.id ?? uuid(),
-    turnId: input.turnId,
-    scope: issue.scope,
-    summary: `${issue.channel}：${issue.summary}`.slice(0, 500),
-    createdAt: Date.now(),
-  }));
-  const seen = new Set(current.map((item) => item.id));
-  meta.contextCorrections = [...current, ...added.filter((item) => !seen.has(item.id))].slice(-24);
-  await timelinesRepository.put(meta);
+  await runInTransaction(TIMELINE_WRITE_STORES, "readwrite", async tx => {
+    if (input.fence) await assertTimelineWrite(tx, input.worldId, input.timelineId, input.fence);
+    const store = tx.objectStore("timelines");
+    const meta = await requestToPromise(store.get(input.timelineId) as IDBRequest<TimelineMeta | undefined>);
+    if (!meta || meta.worldId !== input.worldId) return;
+    const current = meta.contextCorrections ?? [];
+    const added: ContextCorrectionIssue[] = input.issues.map(issue => ({
+      id: issue.id ?? uuid(),
+      turnId: input.turnId,
+      sourceSeq: input.fence?.seq,
+      scope: issue.scope,
+      summary: `${issue.channel}：${issue.summary}`.slice(0, 500),
+      createdAt: Date.now(),
+    }));
+    const seen = new Set(current.map(item => item.id));
+    store.put({ ...meta, contextCorrections: [...current, ...added.filter(item => !seen.has(item.id))].slice(-24) });
+  });
 }
 
 function reflectionMessages(input: {
@@ -90,6 +93,7 @@ async function reflectAndSave(input: {
   turnId?: TurnId;
   config: AiConfig;
   issues: RuntimeFailureIssue[];
+  fence?: Readonly<TimelineWriteFence>;
   state?: GameState;
   budget?: AgentBudget;
   signal?: AbortSignal;
@@ -128,26 +132,30 @@ async function reflectAndSave(input: {
     const instruction = typeof parsed.instruction === "string" ? parsed.instruction.trim().slice(0, 500) : "";
     localParse = instruction ? "反思 JSON 通过；提示词修正规则已校验。" : "反思完成；未生成可复用的提示词修正规则。";
     if (instruction) {
-      const world = await worldsRepository.get(input.worldId);
-      if (!world) throw new Error("保存反思规则时世界不存在");
-      const issueId = input.issues.map((issue) => issue.id).filter(Boolean).join(",") || uuid();
-      const current = world.memoryConfig.promptCorrections ?? [];
-      // 去重按 scope + 规则文本归一（同一类失败不重复累积规则）
-      const duplicate = current.some((item) => item.scope === input.issues[0]?.scope && item.instruction === instruction);
-      if (!duplicate) {
+      await runInTransaction(TIMELINE_WRITE_STORES, "readwrite", async tx => {
+        if (input.fence) await assertTimelineWrite(tx, input.worldId, input.timelineId, input.fence);
+        if (input.signal?.aborted) return;
+        const store = tx.objectStore("worlds");
+        const world = await requestToPromise(store.get(input.worldId) as IDBRequest<WorldDefinition | undefined>);
+        if (!world) return;
+        const current = world.memoryConfig.promptCorrections ?? [];
+        const scope = input.issues[0]?.scope ?? "game";
+        if (current.some(item => item.timelineId === input.timelineId && item.scope === scope && item.instruction === instruction)) return;
         const correction: MemoryPromptCorrection = {
           id: uuid(),
-          issueId,
-          scope: input.issues[0]?.scope ?? "game",
+          issueId: input.issues.map(issue => issue.id).filter(Boolean).join(",") || uuid(),
+          scope,
           instruction,
           createdAt: Date.now(),
-          // 标记来源时间线，供读取侧按当前时间线过滤（消除跨分支污染）
           timelineId: input.timelineId,
+          turnId: input.turnId,
+          sourceSeq: input.fence?.seq,
         };
-        world.memoryConfig.promptCorrections = [...current, correction].slice(-MAX_PERSISTENT_PROMPT_CORRECTIONS);
-        world.updatedAt = Date.now();
-        await worldsRepository.put(world);
-      }
+        store.put({
+          ...world, updatedAt: Date.now(),
+          memoryConfig: { ...world.memoryConfig, promptCorrections: [...current, correction].slice(-MAX_PERSISTENT_PROMPT_CORRECTIONS) },
+        });
+      });
     }
     await writeRequestLog({
       worldId: input.worldId,
@@ -166,6 +174,7 @@ async function reflectAndSave(input: {
     });
     return true;
   } catch (error) {
+    if (error instanceof TimelineConflictError || input.signal?.aborted) return true;
     if (!requested) return false;
     const aiError = toAiError(error, resolveApiKey(input.config) || undefined);
     if (localParse === "等待错误反思") localParse = `反思失败：${aiError.type} · ${aiError.message}`;
@@ -198,6 +207,7 @@ export async function handleRuntimeFailures(input: {
   mode: "reflection" | "context";
   config?: AiConfig | null;
   issues: RuntimeFailureIssue[];
+  fence?: Readonly<TimelineWriteFence>;
   state?: GameState;
   budget?: AgentBudget;
   signal?: AbortSignal;
@@ -225,42 +235,50 @@ export async function handleRuntimeFailures(input: {
   try {
     await saveContextIssues({ ...input, issues });
   } catch (error) {
-    console.warn("[worldloom] 上下文纠错记录未能保存：", (error as Error).message);
+    if (!(error instanceof TimelineConflictError)) console.warn("[worldloom] 上下文纠错记录未能保存：", (error as Error).message);
   }
 }
 
-export async function clearTimelineContextCorrections(timelineId: string, scope?: CorrectionScope): Promise<void> {
-  const meta = await timelinesRepository.get(timelineId);
-  if (!meta) return;
-  meta.contextCorrections = scope
-    ? (meta.contextCorrections ?? []).filter((item) => item.scope !== scope)
-    : [];
-  if (meta.contextCorrections.length === 0) delete meta.contextCorrections;
-  await timelinesRepository.put(meta);
+async function filterTimelineContextCorrections(
+  timelineId: string,
+  keep: (issue: ContextCorrectionIssue) => boolean,
+): Promise<void> {
+  await runInTransaction(["timelines"], "readwrite", async tx => {
+    const store = tx.objectStore("timelines");
+    const meta = await requestToPromise(store.get(timelineId) as IDBRequest<TimelineMeta | undefined>);
+    if (meta) store.put({ ...meta, contextCorrections: (meta.contextCorrections ?? []).filter(keep) });
+  });
 }
 
-export async function clearOneTimelineContextCorrection(timelineId: string, correctionId: string): Promise<void> {
-  const meta = await timelinesRepository.get(timelineId);
-  if (!meta) return;
-  meta.contextCorrections = (meta.contextCorrections ?? []).filter((item) => item.id !== correctionId);
-  if (meta.contextCorrections.length === 0) delete meta.contextCorrections;
-  await timelinesRepository.put(meta);
+export function clearTimelineContextCorrections(timelineId: string, scope?: CorrectionScope): Promise<void> {
+  return filterTimelineContextCorrections(timelineId, issue => scope !== undefined && issue.scope !== scope);
 }
 
-export async function removeWorldPromptCorrection(worldId: string, correctionId: string): Promise<void> {
-  const world = await worldsRepository.get(worldId);
-  if (!world) return;
-  world.memoryConfig.promptCorrections = (world.memoryConfig.promptCorrections ?? []).filter((item) => item.id !== correctionId);
-  world.updatedAt = Date.now();
-  await worldsRepository.put(world);
+export function clearOneTimelineContextCorrection(timelineId: string, correctionId: string): Promise<void> {
+  return filterTimelineContextCorrections(timelineId, issue => issue.id !== correctionId);
 }
 
-export async function clearWorldPromptCorrections(worldId: string): Promise<void> {
-  const world = await worldsRepository.get(worldId);
-  if (!world) return;
-  world.memoryConfig.promptCorrections = [];
-  world.updatedAt = Date.now();
-  await worldsRepository.put(world);
+async function filterWorldPromptCorrections(
+  worldId: string,
+  keep: (correction: MemoryPromptCorrection) => boolean,
+): Promise<void> {
+  await runInTransaction(["worlds"], "readwrite", async tx => {
+    const store = tx.objectStore("worlds");
+    const world = await requestToPromise(store.get(worldId) as IDBRequest<WorldDefinition | undefined>);
+    if (world) store.put({
+      ...world,
+      updatedAt: Date.now(),
+      memoryConfig: { ...world.memoryConfig, promptCorrections: (world.memoryConfig.promptCorrections ?? []).filter(keep) },
+    });
+  });
+}
+
+export function removeWorldPromptCorrection(worldId: string, correctionId: string): Promise<void> {
+  return filterWorldPromptCorrections(worldId, correction => correction.id !== correctionId);
+}
+
+export function clearWorldPromptCorrections(worldId: string): Promise<void> {
+  return filterWorldPromptCorrections(worldId, () => false);
 }
 
 /**

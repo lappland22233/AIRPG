@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
+import { computed, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -50,7 +50,9 @@ function _unusedFulfill(promiseId: string): void {
 const { goal } = useGoalGuidance();
 const worldId = computed(() => route.params.worldId as string);
 
-onMounted(() => game.ensureGame(worldId.value, routeTimeline(route, worldId.value)));
+watch([worldId, () => route.query.timeline], ([id]) => {
+  if (id) void game.ensureGame(id, routeTimeline(route, id));
+}, { immediate: true });
 
 const grouped = computed(() => {
   const order: Array<{ status: string; label: string }> = [
@@ -78,12 +80,16 @@ function defOf(quest: QuestState) {
 }
 
 async function acceptQuest(quest: QuestState): Promise<void> {
+  const runtime = game.getRuntime();
   const result = await game.submitAction("accept_quest", { questId: quest.id });
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "无法接受任务");
 }
 
 async function acceptAgain(quest: QuestState): Promise<void> {
+  const runtime = game.getRuntime();
   const result = await game.submitAction("accept_quest", { questId: quest.id });
+  if (runtime !== game.getRuntime()) return;
   if (!result.ok) showError(result.error ?? "无法重新接受任务");
 }
 

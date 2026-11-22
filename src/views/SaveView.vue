@@ -15,6 +15,7 @@ import {
   ScrollText,
 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
+import { useGameStore } from "@/app/stores/game";
 import { useToast } from "@/app/composables/useToast";
 import { saveService } from "@/modules/save/save-service";
 import type { RepairPlan } from "@/modules/save/integrity-service";
@@ -22,6 +23,7 @@ import { listTimelineRows, loadHead, type TimelineRow } from "@/modules/save/sav
 import type { GameStateHead, ImportValidation, SaveDiagnostics, Snapshot, TimelineMeta } from "@/types";
 
 const store = useWorldStore();
+const game = useGameStore();
 const router = useRouter();
 const { showError, showSuccess } = useToast();
 
@@ -183,14 +185,17 @@ async function doRepair(): Promise<void> {
 
 async function confirmRepair(): Promise<void> {
   const plan = pendingRepair.value;
-  if (!plan || !selectedWorldId.value || !selectedTimelineId.value) return;
+  const worldId = selectedWorldId.value;
+  const timelineId = selectedTimelineId.value;
+  if (!plan || !worldId || plan.timelineId !== timelineId) return;
   repairing.value = true;
   try {
     // 备份失败必须中止：修复会不可逆删除事件与快照
-    const json = await saveService.exportSaveJson(selectedWorldId.value, selectedTimelineId.value);
-    const worldName = worlds.value.find((w) => w.id === selectedWorldId.value)?.name ?? "world";
-    downloadJson(`${worldName}-${selectedTimelineId.value}-repair-backup.json`, json);
-    const report = await saveService.repair(selectedWorldId.value, selectedTimelineId.value);
+    const json = await saveService.exportSaveJson(worldId, timelineId);
+    const worldName = worlds.value.find((w) => w.id === worldId)?.name ?? "world";
+    downloadJson(`${worldName}-${timelineId}-repair-backup.json`, json);
+    const report = await saveService.repair(worldId, timelineId);
+    if (game.timelineId === timelineId && report.repaired?.removedEvents) game.reset();
     diagnostics.value = report;
     pendingRepair.value = null;
     showSuccess(
@@ -223,10 +228,13 @@ function requestRollback(seq: number): void {
 
 async function confirmRollback(): Promise<void> {
   const seq = pendingRollbackSeq.value;
+  const worldId = selectedWorldId.value;
+  const timelineId = selectedTimelineId.value;
   pendingRollbackSeq.value = null;
-  if (seq === null || !selectedWorldId.value || !selectedTimelineId.value) return;
+  if (seq === null || !worldId || !timelineId) return;
   await run(async () => {
-    const result = await saveService.rollback(selectedWorldId.value!, selectedTimelineId.value!, seq);
+    const result = await saveService.rollback(worldId, timelineId, seq);
+    if (game.timelineId === timelineId) game.reset();
     const proposals = result.removedProposals ?? 0;
     return `已回档到 seq ${result.restoredSeq}（删除 ${result.removedEvents} 个事件${proposals > 0 ? `、清理 ${proposals} 条待确认提议` : ""}）`;
   });

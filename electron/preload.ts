@@ -6,6 +6,7 @@ export interface ProxyFetchRequest {
   method: string;
   headers: Record<string, string>;
   body?: string;
+  timeoutMs?: number;
 }
 
 export interface ProxyFetchResponse {
@@ -15,14 +16,14 @@ export interface ProxyFetchResponse {
   headers?: Record<string, string>;
   body?: string;
   error?: string;
+  errorName?: "AbortError" | "TimeoutError";
 }
 
-export interface StreamEvent {
-  type: "start" | "chunk" | "end" | "error";
-  status?: number;
-  data?: string;
-  error?: string;
-}
+export type StreamEvent =
+  | { type: "start"; status: number; statusText: string; headers: Record<string, string> }
+  | { type: "chunk"; data: string }
+  | { type: "end" }
+  | { type: "error"; error: string; errorName?: ProxyFetchResponse["errorName"] };
 
 export interface ElectronBridge {
   isElectron: boolean;
@@ -38,8 +39,8 @@ export interface ElectronBridge {
   aiFetch: (request: ProxyFetchRequest) => Promise<ProxyFetchResponse>;
   /** AI 请求代理（流式 SSE）：返回 Promise，流数据通过 onStreamEvent 回调推送 */
   aiFetchStream: (request: ProxyFetchRequest) => Promise<ProxyFetchResponse>;
-  /** 中止流式请求 */
-  aiAbortStream: (id: string) => Promise<void>;
+  /** 中止 AI 请求 */
+  aiCancel: (id: string) => Promise<void>;
   /** 监听流式事件 */
   onStreamEvent: (id: string, callback: (event: StreamEvent) => void) => () => void;
   /** safeStorage 加密 */
@@ -63,7 +64,7 @@ const electronAPI: ElectronBridge = {
 
   aiFetch: (request: ProxyFetchRequest) => ipcRenderer.invoke("ai:fetch", request),
   aiFetchStream: (request: ProxyFetchRequest) => ipcRenderer.invoke("ai:fetchStream", request),
-  aiAbortStream: (id: string) => ipcRenderer.invoke("ai:abortStream", id),
+  aiCancel: (id: string) => ipcRenderer.invoke("ai:cancel", id),
   onStreamEvent: (id: string, callback: (event: StreamEvent) => void) => {
     const channelId = `ai:stream:${id}`;
     const listener = (_event: Electron.IpcRendererEvent, data: StreamEvent) => callback(data);

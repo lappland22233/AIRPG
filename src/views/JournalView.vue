@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ScrollText, ListOrdered } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
@@ -21,18 +21,22 @@ const eventsLimit = ref(PAGE_SIZE);
 const displayedEntries = computed(() => game.entries.slice().reverse().slice(0, narrativeLimit.value));
 const displayedEvents = computed(() => events.value.slice(0, eventsLimit.value));
 
-async function loadEvents(): Promise<void> {
-  await game.ensureGame(worldId.value, routeTimeline(route, worldId.value));
-  if (game.timelineId) {
-    events.value = (await loadTimelineEvents(game.timelineId)).sort((a, b) => b.seq - a.seq);
-  }
-}
+const timelineId = computed(() => worldId.value ? routeTimeline(route, worldId.value) : undefined);
 
-onMounted(loadEvents);
-watch(worldId, loadEvents);
-watch(() => game.revision, () => {
-  if (game.timelineId) void loadTimelineEvents(game.timelineId).then((e) => (events.value = e.sort((a, b) => b.seq - a.seq)));
-});
+watch([worldId, timelineId], ([id, timeline]) => {
+  events.value = [];
+  narrativeLimit.value = PAGE_SIZE;
+  eventsLimit.value = PAGE_SIZE;
+  if (id && timeline) void game.ensureGame(id, timeline);
+}, { immediate: true });
+
+watch([timelineId, () => game.timelineId, () => game.lastEventSeq], async ([timeline], _previous, onCleanup) => {
+  if (!timeline || game.timelineId !== timeline) return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  const loaded = await loadTimelineEvents(timeline);
+  if (current && game.timelineId === timeline) events.value = loaded.sort((a, b) => b.seq - a.seq);
+}, { immediate: true });
 </script>
 
 <template>

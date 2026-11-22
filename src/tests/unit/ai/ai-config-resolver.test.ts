@@ -3,10 +3,10 @@
  * aiConfig 恒为 null，游戏里一次都不调用模型，且完全静默）。
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { activeGlobalConfigId, setActiveGlobalConfigId, resolveAiConfigForWorld, requireAiConfigForWorld, reasoningEffortForCombined, reasoningEffortForTask, modelNameForTask, normalizeAiConfig, maxOutputTokensForTask, maxOutputTokensForCombined } from "@/modules/ai/ai-config-resolver";
 import { aiConfigsRepository } from "@/db/repositories/ai-configs-repository";
-import { setMemoryKey } from "@/modules/ai/secure-config";
+import { resolveApiKey, setMemoryKey } from "@/modules/ai/secure-config";
 import { resetDatabase } from "@/tests/helpers/engine-test-utils";
 import type { AiConfig } from "@/types/ai";
 
@@ -39,6 +39,33 @@ function config(overrides: Partial<AiConfig> = {}): AiConfig {
 describe("AI 配置解析", () => {
   beforeEach(async () => {
     await resetDatabase();
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("hydrates a cold-start desktop credential through the world resolver", async () => {
+    const decryptSecret = vi.fn().mockResolvedValue("restored-key");
+    vi.stubGlobal("window", { electronAPI: { decryptSecret } });
+    await aiConfigsRepository.put(config({ id: "cold-start", apiKeyStorage: "local", apiKey: "enc:ciphertext" }));
+    setActiveGlobalConfigId("cold-start");
+
+    const resolved = await requireAiConfigForWorld("world-desktop");
+    expect(decryptSecret).toHaveBeenCalledWith("ciphertext");
+    expect(resolveApiKey(resolved)).toBe("restored-key");
+    expect(resolved.apiKey).toBe("enc:ciphertext");
+    expect((await aiConfigsRepository.get("cold-start"))?.apiKey).toBe("enc:ciphertext");
+  });
+
+  it("detects an updated encrypted credential even with the old one cached", async () => {
+    const decryptSecret = vi.fn().mockResolvedValue("new-key");
+    vi.stubGlobal("window", { electronAPI: { decryptSecret } });
+    setMemoryKey("rotated", "old-key", "enc:old-ciphertext");
+    await aiConfigsRepository.put(config({ id: "rotated", apiKeyStorage: "local", apiKey: "enc:new-ciphertext" }));
+    setActiveGlobalConfigId("rotated");
+
+    const resolved = await requireAiConfigForWorld("world-desktop");
+    expect(decryptSecret).toHaveBeenCalledWith("new-ciphertext");
+    expect(resolveApiKey(resolved)).toBe("new-key");
   });
 
   it("只有全局配置（无 worldId）时也能被解析到——这是游戏内 AI 不生效的直接原因", async () => {

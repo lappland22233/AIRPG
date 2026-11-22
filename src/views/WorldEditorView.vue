@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router";
 import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
 import { Bot, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
@@ -64,11 +64,18 @@ const activeSection = ref<SectionKey>("basic");
 const draft = ref<WorldDefinition | null>(null);
 const savedDraft = ref("");
 const dirty = computed(() => !!draft.value && !!savedDraft.value && JSON.stringify(draft.value) !== savedDraft.value);
-function markSaved(): void { savedDraft.value = JSON.stringify(draft.value); }
 function beforeUnload(event: BeforeUnloadEvent): void {
   if (dirty.value) { event.preventDefault(); event.returnValue = ""; }
 }
-onBeforeRouteLeave(() => !dirty.value || window.confirm("世界有未保存的修改，确定离开吗？"));
+function canLeaveDraft(): boolean {
+  if (dirty.value) return window.confirm("世界有未保存的修改，确定离开吗？");
+  if (generating.value) return window.confirm("离开会中止当前生成，确定离开吗？");
+  return true;
+}
+onBeforeRouteLeave(canLeaveDraft);
+onBeforeRouteUpdate((to, from) =>
+  (to.params.worldId === from.params.worldId && to.query.template === from.query.template) || canLeaveDraft(),
+);
 onMounted(() => window.addEventListener("beforeunload", beforeUnload));
 onBeforeUnmount(() => window.removeEventListener("beforeunload", beforeUnload));
 
@@ -86,25 +93,39 @@ const completionNotes = ref<string[]>([]);
 let generationController: AbortController | null = null;
 onBeforeUnmount(() => generationController?.abort());
 
+function startGeneration(kind: NonNullable<typeof generating.value>): AbortController {
+  const controller = new AbortController();
+  generationController = controller;
+  generating.value = kind;
+  return controller;
+}
+
+function finishGeneration(controller: AbortController): void {
+  if (generationController !== controller) return;
+  generating.value = null;
+  generationController = null;
+}
+
 async function runCompleteLore(): Promise<void> {
-  if (!draft.value) return;
-  generating.value = "lore";
+  const source = draft.value;
+  if (!source || generating.value) return;
+  const controller = startGeneration("lore");
   generationStage.value = "梳理已有设定，补全世界观与剧情骨架";
   pendingLore.value = null;
-  generationController = new AbortController();
   try {
-    const base = deepClone(draft.value);
+    const base = deepClone(source);
     const config = genConfig.value ?? (await resolveGenerationConfig(base.id));
-    const result = await completeWorldLore({ world: base, brief: worldBrief.value, config, signal: generationController.signal });
+    if (controller.signal.aborted) return;
+    const result = await completeWorldLore({ world: base, brief: worldBrief.value, config, signal: controller.signal });
+    if (controller.signal.aborted || draft.value !== source) return;
     pendingLore.value = result.world;
     completionNotes.value = [...result.notes, ...result.dropped];
     generationStage.value = "补全候选已生成，请审阅后采用";
     showSuccess("世界观补全完成，请审阅候选稿");
   } catch (error) {
-    showError((error as Error).message);
+    if (!controller.signal.aborted) showError((error as Error).message);
   } finally {
-    generating.value = null;
-    generationController = null;
+    finishGeneration(controller);
   }
 }
 function applyLoreCompletion(): void {
@@ -116,12 +137,9 @@ function applyLoreCompletion(): void {
   showSuccess("已采用世界观补全，保存后生效");
 }
 async function saveAndEnter(): Promise<void> {
-  if (!draft.value || !launchable.value?.ok) return;
-  try {
-    await store.saveWorld(draft.value);
-    markSaved();
-    await router.push(`/game/${draft.value.id}`);
-  } catch (error) { showError((error as Error).message); }
+  const source = draft.value;
+  if (!source || !launchable.value?.ok) return;
+  if (await saveDraft(source) && draft.value === source && !dirty.value) await router.push(`/game/${source.id}`);
 }
 
 /** 最近一次生成的结果报告（逐条含丢弃原因与规范化说明） */
@@ -129,28 +147,20 @@ const genReport = ref<{ title: string; lines: string[]; dropped: string[]; notes
 const genConfig = ref<AiConfig | null>(null);
 const genConfigError = ref<string | null>(null);
 
-async function detectConfig(): Promise<void> {
-  if (!draft.value) return;
-  try {
-    genConfig.value = await resolveGenerationConfig(draft.value.id);
-    genConfigError.value = null;
-  } catch (e) {
-    genConfig.value = null;
-    genConfigError.value = (e as Error).message;
-  }
-}
-
 /** 生成初始队友：含个性提示词与初始关系，全部标记为 isCompanion（开局即入队） */
 async function runGenerateCompanions(): Promise<void> {
-  if (!draft.value) return;
-  generating.value = "npcs";
+  const source = draft.value;
+  if (!source || generating.value) return;
+  const controller = startGeneration("npcs");
   genReport.value = null;
   try {
-    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
-    const result = await generateCompanions({ world: draft.value, config, count: companionCount.value });
-    draft.value.npcs = [...(draft.value.npcs ?? []), ...result.npcs];
+    const config = genConfig.value ?? (await resolveGenerationConfig(source.id));
+    if (controller.signal.aborted) return;
+    const result = await generateCompanions({ world: source, config, count: companionCount.value, signal: controller.signal });
+    if (controller.signal.aborted || draft.value !== source) return;
+    source.npcs = [...(source.npcs ?? []), ...result.npcs];
     const nameOf = (locationId: string): string =>
-      draft.value!.locations.find((l) => l.id === locationId)?.name ?? locationId;
+      source.locations.find((l) => l.id === locationId)?.name ?? locationId;
     genReport.value = {
       title: `生成初始队友：${result.npcs.length} 人`,
       lines: result.npcs.map(
@@ -163,22 +173,25 @@ async function runGenerateCompanions(): Promise<void> {
     if (result.npcs.length === 0) showError("AI 没有返回可用队友：请看下方丢弃原因后重试");
     else showSuccess(`已生成 ${result.npcs.length} 名初始队友（记得点「保存」）`);
   } catch (e) {
-    showError((e as Error).message);
+    if (!controller.signal.aborted) showError((e as Error).message);
   } finally {
-    generating.value = null;
+    finishGeneration(controller);
   }
 }
 
 /** 生成地点：结果只是候选，作者审阅后自行保存 */
 async function runGenerateLocations(): Promise<void> {
-  if (!draft.value) return;
-  generating.value = "locations";
+  const source = draft.value;
+  if (!source || generating.value) return;
+  const controller = startGeneration("locations");
   genReport.value = null;
   try {
-    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
-    const result = await generateLocations({ world: draft.value, config, count: locationCount.value });
-    draft.value.locations.push(...result.locations);
-    draft.value.connections.push(...result.connections);
+    const config = genConfig.value ?? (await resolveGenerationConfig(source.id));
+    if (controller.signal.aborted) return;
+    const result = await generateLocations({ world: source, config, count: locationCount.value, signal: controller.signal });
+    if (controller.signal.aborted || draft.value !== source) return;
+    source.locations.push(...result.locations);
+    source.connections.push(...result.connections);
     genReport.value = {
       title: `生成地点：采用 ${result.locations.length} 个、路线 ${result.connections.length} 条`,
       lines: result.locations.map((l) => `${l.name}（${l.id} · ${l.type} · 危险度 ${l.dangerLevel}${l.discoveredByDefault ? " · 开局起点" : ""}）`),
@@ -188,23 +201,26 @@ async function runGenerateLocations(): Promise<void> {
     if (result.locations.length === 0) showError("AI 没有返回可用地点：请看下方丢弃原因后重试");
     else showSuccess(`已生成 ${result.locations.length} 个地点（记得点「保存」）`);
   } catch (e) {
-    showError((e as Error).message);
+    if (!controller.signal.aborted) showError((e as Error).message);
   } finally {
-    generating.value = null;
+    finishGeneration(controller);
   }
 }
 
 /** 生成 NPC：必须落在已有地点上，因此建议先生成地点 */
 async function runGenerateNpcs(): Promise<void> {
-  if (!draft.value) return;
-  generating.value = "npcs";
+  const source = draft.value;
+  if (!source || generating.value) return;
+  const controller = startGeneration("npcs");
   genReport.value = null;
   try {
-    const config = genConfig.value ?? (await resolveGenerationConfig(draft.value.id));
-    const result = await generateNpcs({ world: draft.value, config, count: npcCount.value });
-    draft.value.npcs = [...(draft.value.npcs ?? []), ...result.npcs];
+    const config = genConfig.value ?? (await resolveGenerationConfig(source.id));
+    if (controller.signal.aborted) return;
+    const result = await generateNpcs({ world: source, config, count: npcCount.value, signal: controller.signal });
+    if (controller.signal.aborted || draft.value !== source) return;
+    source.npcs = [...(source.npcs ?? []), ...result.npcs];
     const nameOf = (locationId: string): string =>
-      draft.value!.locations.find((l) => l.id === locationId)?.name ?? locationId;
+      source.locations.find((l) => l.id === locationId)?.name ?? locationId;
     genReport.value = {
       title: `生成 NPC：采用 ${result.npcs.length} 个`,
       lines: result.npcs.map((n) => `${n.name}（${n.id} · ${nameOf(n.locationId)} · Lv${n.level}）`),
@@ -214,61 +230,79 @@ async function runGenerateNpcs(): Promise<void> {
     if (result.npcs.length === 0) showError("AI 没有返回可用 NPC：请看下方丢弃原因后重试");
     else showSuccess(`已生成 ${result.npcs.length} 个 NPC（记得点「保存」）`);
   } catch (e) {
-    showError((e as Error).message);
+    if (!controller.signal.aborted) showError((e as Error).message);
   } finally {
-    generating.value = null;
+    finishGeneration(controller);
   }
 }
 
 const validation = computed(() => (draft.value ? validateWorld(draft.value) : null));
 const launchable = computed(() => (draft.value ? checkWorldLaunchable(draft.value) : null));
 
-onMounted(async () => {
-  await store.loadWorlds();
-  const worldId = route.params.worldId as string | undefined;
-  const templateId = route.query.template as string | undefined;
+watch([() => route.params.worldId, () => route.query.template], async ([worldId, templateId], _previous, onCleanup) => {
+  if (route.name !== "world-edit" && route.name !== "world-new") return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  generationController?.abort();
+  generationController = null;
+  generating.value = null;
+  genReport.value = null;
+  worldBrief.value = "";
+  pendingLore.value = null;
+  completionNotes.value = [];
+  generationStage.value = "";
+  genConfig.value = null;
+  genConfigError.value = null;
+  draft.value = null;
+  savedDraft.value = "";
 
-  if (worldId) {
-    const world = store.getWorld(worldId);
-    if (!world) {
-      showError("世界不存在或已被删除");
-      await router.push("/");
-      return;
+  try {
+    await store.loadWorlds();
+    if (!current) return;
+    let initial: WorldDefinition;
+    if (typeof worldId === "string") {
+      const stored = store.getWorld(worldId);
+      if (!stored) throw new Error("世界不存在或已被删除");
+      initial = deepClone(stored);
+    } else if (typeof templateId === "string") {
+      initial = await store.createFromTemplate(templateId);
+      if (current) showSuccess(`已从模板创建《${initial.name}》，请继续编辑`);
+    } else {
+      initial = await store.createBlank();
     }
-    draft.value = deepClone(world);
-  } else if (templateId) {
+    if (!current) return;
+    draft.value = initial;
+    savedDraft.value = JSON.stringify(initial);
+
     try {
-      const created = await store.createFromTemplate(templateId);
-      draft.value = created;
-      showSuccess(`已从模板创建《${created.name}》，请继续编辑`);
-    } catch (e) {
-      showError((e as Error).message);
-      await router.push("/");
-      return;
+      const config = await resolveGenerationConfig(initial.id);
+      if (current) genConfig.value = config;
+    } catch (error) {
+      if (current) genConfigError.value = (error as Error).message;
     }
-  } else {
-    try {
-      draft.value = await store.createBlank();
-    } catch (e) {
-      showError((e as Error).message);
-      await router.push("/");
-      return;
-    }
+  } catch (error) {
+    if (!current) return;
+    showError((error as Error).message);
+    await router.push("/");
   }
-  markSaved();
-  // AI 配置探测：没有配置时在「AI 生成」页给出可执行提示（而不是点了按钮才失败）
-  await detectConfig();
-});
+}, { immediate: true });
+
+async function saveDraft(source: WorldDefinition): Promise<boolean> {
+  const snapshot = deepClone(source);
+  try {
+    await store.saveWorld(snapshot);
+    if (draft.value !== source) return false;
+    source.updatedAt = snapshot.updatedAt;
+    savedDraft.value = JSON.stringify(snapshot);
+    return true;
+  } catch (error) {
+    if (draft.value === source) showError((error as Error).message);
+    return false;
+  }
+}
 
 async function save(): Promise<void> {
-  if (!draft.value) return;
-  try {
-    await store.saveWorld(draft.value);
-    markSaved();
-    showSuccess("世界已保存");
-  } catch (e) {
-    showError((e as Error).message);
-  }
+  if (draft.value && await saveDraft(draft.value)) showSuccess("世界已保存");
 }
 
 function exportJson(): void {

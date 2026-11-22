@@ -31,6 +31,21 @@ describe("协商交易的原子结算", () => {
     await runtime.spawnCharacter(npc);
   });
 
+  it("共享库存的两份承诺依次完成", async () => {
+    const itemId = world.items[0].id;
+    for (let i = 0; i < 2; i++) {
+      await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: {
+        terms: {}, promise: { description: "交付一件", trigger: { kind: "collect", targetId: itemId, required: 1 }, rewardGold: 5 },
+      } });
+    }
+    for (const fulfilled of [1, 2]) {
+      const result = await runtime.submit({ type: "grant_item", actorId: playerId, parameters: { itemId, quantity: 1, reason: "交付测试" } });
+      expect(result.events.filter(event => event.type === "PROMISE_FULFILLED")).toHaveLength(1);
+      expect(runtime.getState().promises.filter(promise => promise.status === "fulfilled")).toHaveLength(fulfilled);
+      expect(runtime.getPlayer()!.inventory.some(item => item.itemId === itemId)).toBe(false);
+    }
+  });
+
   it("混合条款、角色和承诺报酬一同提交，达成条件后只发放一次", async () => {
     const result = await runtime.submit({ type: "negotiated_trade", actorId: playerId, targetIds: [npcId], parameters: {
       terms: { giveGold: 10, receiveCharacters: ["trade-companion"] },

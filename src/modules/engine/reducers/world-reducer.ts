@@ -240,13 +240,6 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
     case "POI_INTERACTED": {
       const locationId = String(p.locationId);
       const poiId = String(p.poiId);
-      const location = state.world.locations.find((l) => l.id === locationId);
-      if (location && location.pointsOfInterest) {
-        const poi = location.pointsOfInterest.find((item) => item.id === poiId);
-        if (poi && p.result === "success") {
-          poi.isDepleted = true;
-        }
-      }
       const rt = state.locationRuntime.get(locationId);
       if (rt && p.result === "success") {
         if (!rt.depletedPoiIds) rt.depletedPoiIds = [];

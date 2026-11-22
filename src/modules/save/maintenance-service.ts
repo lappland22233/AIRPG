@@ -11,7 +11,7 @@ import {
   runInTransaction,
 } from "@/db/indexed-db";
 import { STORE_NAMES } from "@/db/schema";
-import { clearLegacyLocalKeys } from "@/modules/ai/secure-config";
+import { clearAllMemoryKeys, clearLegacyLocalKeys } from "@/modules/ai/secure-config";
 import { setActiveGlobalConfigId } from "@/modules/ai/ai-config-resolver";
 import { REQUEST_LOG_STORAGE_LIMIT_BYTES, requestLogSizeBytes } from "@/modules/ai/request-log-storage";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
@@ -36,6 +36,7 @@ export async function resetAllLocalData(): Promise<ResetResult> {
       clearedStores += 1;
     }
   });
+  clearAllMemoryKeys();
   const purgedLegacyKeys = clearLegacyLocalKeys();
   setActiveGlobalConfigId(null);
   return { clearedStores, purgedLegacyKeys };

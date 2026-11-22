@@ -81,6 +81,10 @@ function handleMessage(data) {
       const mod = await import(ENTRY);
       plugin = mod.default || mod;
       if (!plugin || typeof plugin.setup !== "function") throw new Error("插件入口必须导出 setup(api)");
+      const manifest = plugin.manifest || mod.manifest;
+      if (manifest && (manifest.id !== data.params.pluginId || manifest.version !== data.params.version)) {
+        throw new Error("沙箱插件导出的 manifest 与已确认的 ID 或版本不一致");
+      }
       await plugin.setup(api);
       return null;
     }

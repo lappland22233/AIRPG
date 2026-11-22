@@ -8,6 +8,8 @@ import type {
   PluginApi,
   PluginLogger,
   PluginPermission,
+  PluginStorage,
+  PluginManifest,
   ActionTypeDefinition,
   EventTypeDefinition as PluginEventTypeDefinition,
   FormulaDefinition,
@@ -69,6 +71,9 @@ const noopDisposable: Disposable = { dispose() {} };
 
 export interface PluginApiOptions {
   getDataSchemaVersion?: () => number;
+  storageOwner?: PluginManifest;
+  storageCanWrite?: () => boolean;
+  storage?: PluginStorage;
   onRegisterDataMigrator?: (step: PluginDataMigrationStep) => Disposable;
   onRegisterSaveRedactor?: (redactor: PluginSaveRedactor) => Disposable;
 }
@@ -258,7 +263,7 @@ export function createPluginApi(
 
     get storage() {
       require("storage:namespaced");
-      const underlying = createPluginStorage(pluginId, options?.getDataSchemaVersion);
+      const underlying = options?.storage ?? createPluginStorage(pluginId, options?.getDataSchemaVersion, options?.storageOwner, options?.storageCanWrite);
       return new Proxy(underlying, {
         get(target, prop, receiver) {
           // 每次访问时实时检查权限（撤销即失效）

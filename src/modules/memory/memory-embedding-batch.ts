@@ -49,27 +49,19 @@ export async function embedBatch(options: {
     if (result.vectors.length !== batch.length) {
       return { updates: [], error: `向量数不匹配：期望 ${batch.length}，实际 ${result.vectors.length}` };
     }
-    const updates: MemoryRecord[] = [];
-    for (let i = 0; i < batch.length; i++) {
-      const latest = await memoriesRepository.get(batch[i].id);
-      if (latest) {
-        updates.push({
-          ...latest,
-          embedding: result.vectors[i],
-          embeddingModelName: result.modelName,
-        });
-      }
-    }
-    if (updates.length > 0) {
-      await memoriesRepository.putMany(updates);
-      // scope 校验由调用侧通过 onPersisted 回调完成；
-      // 入库已成功，索引回调失败不计为批次失败（只告警）
-      if (onPersisted) {
-        try {
-          onPersisted(updates);
-        } catch (indexErr) {
-          console.warn("[worldloom] 嵌入批次入索引失败（已落库）：", (indexErr as Error).message);
-        }
+    signal?.throwIfAborted();
+    const vectors = batch.map((original, index) => ({ id: original.id, original, embedding: result.vectors[index] }));
+    const updates = await memoriesRepository.updateExisting(vectors, (latest, update) => {
+      const { original, embedding } = update;
+      if (signal?.aborted || latest.worldId !== original.worldId || latest.timelineId !== original.timelineId ||
+        latest.content !== original.content || latest.embeddingModelName !== original.embeddingModelName) return;
+      return { ...latest, embedding, embeddingModelName: result.modelName };
+    });
+    if (updates.length > 0 && onPersisted) {
+      try {
+        onPersisted(updates);
+      } catch (indexErr) {
+        console.warn("[worldloom] 嵌入批次入索引失败（已落库）：", (indexErr as Error).message);
       }
     }
     return { updates };
@@ -117,7 +109,7 @@ export async function batchEmbedMemories(options: {
       config,
       signal,
       onPersisted: (memories) => {
-        for (const memory of memories) memoryService.indexAddIfActive(memory);
+        for (const memory of memories) memoryService.indexUpdateEmbedding(memory);
       },
     });
 

@@ -13,6 +13,7 @@ import { classifyHttpStatus, errorMessage, sanitizeErrorMessage, toAiError } fro
 import { SseParser, extractDeltaFromChunk, extractFromCompletion, normalizeUsage } from "../sse-parser";
 import type { TokenUsage } from "@/types/ai";
 import { AiServiceError } from "@/types/ai";
+import { isEncryptedKey } from "../secure-config";
 import { proxyFetch, proxyFetchStream } from "../electron-fetch-proxy";
 
 /**
@@ -48,8 +49,8 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
       "Content-Type": "application/json",
       ...extra,
     };
-    const apiKey = request.apiKey || this.config.apiKey;
-    if (apiKey) {
+    const apiKey = request.apiKey && !isEncryptedKey(request.apiKey) ? request.apiKey : this.config.apiKey;
+    if (apiKey && !isEncryptedKey(apiKey)) {
       headers.Authorization = `Bearer ${apiKey}`;
     }
     return headers;
@@ -85,7 +86,8 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
 
   async chat(request: AdapterChatRequest, signal?: AbortSignal): Promise<AdapterChatResult> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), resolveTimeoutMs(request.timeoutMs));
+    const timeoutMs = resolveTimeoutMs(request.timeoutMs);
+    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), timeoutMs);
     const onAbort = (): void => controller.abort(signal?.reason);
     if (signal) {
       if (signal.aborted) {
@@ -101,6 +103,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),
         signal: controller.signal,
+        timeoutMs,
       });
       if (!response.ok) {
         const text = await response.text().catch(() => "");
@@ -120,7 +123,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
       if (!content && !toolCalls?.length) throw new AiServiceError("empty_response", errorMessage("empty_response"), undefined, true);
       return { content, toolCalls, finishReason, usage: normalizeUsage(usage), raw: json };
     } catch (error) {
-      throw toAiError(error, this.config.apiKey);
+      throw toAiError(controller.signal.aborted ? controller.signal.reason ?? error : error, this.config.apiKey);
     } finally {
       clearTimeout(timeout);
       if (signal) signal.removeEventListener("abort", onAbort);
@@ -129,7 +132,8 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
 
   async *chatStream(request: AdapterChatRequest, signal?: AbortSignal): AsyncIterable<AdapterStreamChunk> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), resolveTimeoutMs(request.timeoutMs));
+    const timeoutMs = resolveTimeoutMs(request.timeoutMs);
+    const timeout = setTimeout(() => controller.abort(new DOMException("timeout", "TimeoutError")), timeoutMs);
     const onAbort = (): void => controller.abort(signal?.reason);
     if (signal) {
       if (signal.aborted) {
@@ -145,6 +149,7 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
         headers: this.headers(request, request.customHeaders),
         body: JSON.stringify(this.body(request)),
         signal: controller.signal,
+        timeoutMs,
       });
       if (!response.ok) {
         const text = await response.text().catch(() => "");
@@ -159,30 +164,36 @@ export class OpenAICompatibleAdapter implements AiProviderAdapter {
       if (!response.body) throw new AiServiceError("network", errorMessage("network"), undefined, true);
 
       const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      const parser = new SseParser();
-      let usage: TokenUsage | undefined = undefined;
-      let done = false;
+      let reachedEof = false;
+      try {
+        const decoder = new TextDecoder();
+        const parser = new SseParser();
+        let usage: TokenUsage | undefined = undefined;
+        let done = false;
 
-      while (!done) {
-        const { value, done: streamDone } = await reader.read();
-        if (streamDone) break;
-        const chunk = decoder.decode(value, { stream: true });
-        for (const event of parser.feed(chunk)) {
+        while (!done) {
+          const { value, done: streamDone } = await reader.read();
+          if (streamDone) { reachedEof = true; break; }
+          const chunk = decoder.decode(value, { stream: true });
+          for (const event of parser.feed(chunk)) {
+            const parsed = extractDeltaFromChunk(event.data);
+            if (parsed.usage) { usage = normalizeUsage(parsed.usage); yield { delta: "", done: false, usage }; }
+            if (parsed.delta || parsed.toolCalls || parsed.finishReason) yield { delta: parsed.delta, toolCalls: parsed.toolCalls, finishReason: parsed.finishReason, done: false };
+            if (parsed.done) done = true;
+          }
+        }
+        for (const event of parser.flush()) {
           const parsed = extractDeltaFromChunk(event.data);
           if (parsed.usage) { usage = normalizeUsage(parsed.usage); yield { delta: "", done: false, usage }; }
           if (parsed.delta || parsed.toolCalls || parsed.finishReason) yield { delta: parsed.delta, toolCalls: parsed.toolCalls, finishReason: parsed.finishReason, done: false };
-          if (parsed.done) done = true;
         }
+        yield { delta: "", done: true, usage };
+      } finally {
+        if (!reachedEof) void reader.cancel().catch(() => {});
+        reader.releaseLock();
       }
-      for (const event of parser.flush()) {
-        const parsed = extractDeltaFromChunk(event.data);
-        if (parsed.usage) { usage = normalizeUsage(parsed.usage); yield { delta: "", done: false, usage }; }
-        if (parsed.delta || parsed.toolCalls || parsed.finishReason) yield { delta: parsed.delta, toolCalls: parsed.toolCalls, finishReason: parsed.finishReason, done: false };
-      }
-      yield { delta: "", done: true, usage };
     } catch (error) {
-      throw toAiError(error, this.config.apiKey);
+      throw toAiError(controller.signal.aborted ? controller.signal.reason ?? error : error, this.config.apiKey);
     } finally {
       clearTimeout(timeout);
       if (signal) signal.removeEventListener("abort", onAbort);

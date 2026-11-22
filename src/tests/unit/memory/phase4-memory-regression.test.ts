@@ -2,11 +2,12 @@
  * 阶段四回归：倒排索引区分度、currentSeq 过滤、story 版本化、跨世界隔离、摘要空输入、承诺偏移。
  */
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { InvertedIndex } from "@/modules/memory/inverted-index";
 import { MemoryService } from "@/modules/memory/memory-service";
 import { summarizeEvents } from "@/modules/memory/summarizer";
 import { checkConflicts } from "@/modules/memory/conflict-checker";
+import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { createEmptyState, type GameState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
@@ -43,6 +44,35 @@ function storyEvent(id: string, seq: number, type: string, actorId: string): Gam
     sourceActionId: id, rulesetVersion: 1, importance: "A",
   } as GameEvent;
 }
+
+describe("异步记忆写入", () => {
+  beforeEach(async () => { await resetDatabase(); });
+
+  it("生产事件抽取拒绝已被删除的来源，保留当前合法事件写入", async () => {
+    const service = new MemoryService();
+    const event = storyEvent("committed", 1, "ITEM_ACQUIRED", "player");
+    const removed = storyEvent("removed", 2, "ITEM_ACQUIRED", "player");
+    await eventsRepository.put(event);
+    expect((await service.onEventsCommitted("w1", "w1:main", [removed], undefined, true)).created).toEqual([]);
+    expect(await memoriesRepository.byTimeline("w1:main")).toEqual([]);
+    expect((await service.onEventsCommitted("w1", "w1:main", [event], undefined, true)).created.length).toBeGreaterThan(0);
+  });
+
+  it("陈旧索引写访问时间时不复活已删除的记录或覆盖当前的生命周期", async () => {
+    const service = new MemoryService();
+    const removed = makeRecord({ id: "removed", content: "码头描述" });
+    const retained = makeRecord({ id: "retained", content: "码头描述" });
+    await memoriesRepository.putMany([removed, retained]);
+    await service.load("w1", "w1:main");
+    await memoriesRepository.delete(removed.id);
+    await memoriesRepository.put({ ...retained, status: "superseded", supersededBy: "new-id", tags: ["new-tag"] });
+    service.search({ worldId: "w1", timelineId: "w1:main", entityIds: [], keywords: ["码头"], questIds: [], locationIds: [], currentSeq: 0, topK: 5 });
+
+    await vi.waitFor(async () => expect((await memoriesRepository.get(retained.id))?.lastAccessedAt).toBeGreaterThan(0));
+    expect(await memoriesRepository.get(removed.id)).toBeUndefined();
+    expect(await memoriesRepository.get(retained.id)).toMatchObject({ status: "superseded", supersededBy: "new-id", tags: ["new-tag"] });
+  });
+});
 
 describe("倒排索引：IDF 区分度与精确删除（B5）", () => {
   it("稀有词得分高于全库通用 bigram（中文检索区分度）", () => {

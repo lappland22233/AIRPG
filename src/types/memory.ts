@@ -18,12 +18,15 @@ export interface MemoryPromptCorrection {
   createdAt: number;
   /** 产生该纠正规则的时间线（可选，用于跨分支过滤） */
   timelineId?: string;
+  turnId?: TurnId;
+  sourceSeq?: number;
 }
 
 /** Timeline-scoped issue injected into prompts until one successful generation. */
 export interface ContextCorrectionIssue {
   id: string;
   turnId?: TurnId;
+  sourceSeq?: number;
   scope: CorrectionScope;
   summary: string;
   createdAt: number;

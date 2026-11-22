@@ -28,11 +28,14 @@ export class SandboxPluginModule implements PluginModule {
   }
 
   async setup(api: PluginApi): Promise<void> {
+    const entry = new URL(this.instance.manifest.entry);
+    entry.searchParams.set("worldloom_version", this.instance.manifest.version);
     const host = new PluginSandboxHost({
       pluginId: this.instance.id,
-      entry: this.instance.manifest.entry,
+      entry: entry.toString(),
+      version: this.instance.manifest.version,
       granted: new Set(this.instance.grantedPermissions),
-      storage: createPluginStorage(this.instance.id),
+      storage: api.hasPermission("storage:namespaced") ? api.storage : createPluginStorage(this.instance.id),
       log: this.log,
       onRegister: (registration) => this.applyRegistration(api, registration),
       onFailure: this.onFailure,

@@ -6,25 +6,29 @@
 import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
 import { checksumOf } from "@/db/checksum";
+import { ENTITY_CACHE_VERSION } from "@/db/entity-cache-key";
 import type {
   ActionId,
   CommitResult,
   GameAction,
   GameEvent,
+  LocationRuntime,
   ProposedEvent,
   TimelineId,
   TurnId,
   WorldDefinition,
   WorldId,
 } from "@/types";
-import type { SerializedGameState } from "@/types/save";
+import type { GameStateHead, SerializedGameState, Snapshot, TimelineMeta } from "@/types/save";
+import { requestToPromise, runInTransaction } from "@/db/indexed-db";
+import { assertTimelineWrite, TIMELINE_WRITE_STORES, timelineWriteFence, TimelineConflictError, type TimelineWriteFence } from "@/db/timeline-write-fence";
 import type { CharacterState } from "@/types/character";
 import {
+  adoptCachedStaticLocationIds,
   applyEvents,
   cloneGameState,
   createEmptyState,
   createStateReader,
-  deserializeState,
   serializeState,
   type GameState,
 } from "./game-state";
@@ -49,13 +53,12 @@ import { charactersRepository } from "@/db/repositories/characters-repository";
 import { questsRepository } from "@/db/repositories/quests-repository";
 import { itemsRepository } from "@/db/repositories/items-repository";
 import { locationsRepository } from "@/db/repositories/locations-repository";
-import { gameStatesRepository } from "@/db/repositories/game-states-repository";
-import { timelinesRepository, mainTimelineId } from "@/db/repositories/timelines-repository";
+import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
+import { mainTimelineId } from "@/db/repositories/timelines-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
-import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
 import { formulaRegistry } from "./formula/formula-registry";
-import { countPlayerTurns } from "./turn-count";
-import { annotateQuestAcceptance, backfillQuestDeadlines, buildExpiredQuestEvents } from "./quest-deadline";
+import { restoreTimelineState } from "./timeline-recovery";
+import { annotateQuestAcceptance, buildExpiredQuestEvents } from "./quest-deadline";
 import { characterActionCompletedEvent } from "./skill-events";
 import { canFight, normalizeDamageEvents } from "./combat-events";
 import { eventTierOf } from "./event-catalog";
@@ -64,6 +67,7 @@ import { deriveCascadeEvents } from "./cascade-engine";
 import { buildResolveLootEvents } from "./loot-engine";
 import type { ResolveLootInput } from "@/types/loot";
 import { validateWorld } from "@/modules/world/world-validator";
+import { normalizeWorldDefinition } from "@/modules/world/world-serializer";
 import { stableStringify } from "@/utils/stable-stringify";
 import type { CombatMode } from "@/types/combat-session";
 
@@ -203,7 +207,6 @@ export class GameRuntime {
   private random: SeedableRandom;
   private lastRolls: RandomRecord[] = [];
   private combat?: CombatState;
-  private initialized = false;
   /** 提交后钩子（记忆抽取等外围关注点；失败不影响已提交状态） */
   private readonly afterCommitHooks: Array<(events: GameEvent[]) => void | Promise<void>> = [];
   /**
@@ -265,7 +268,13 @@ export class GameRuntime {
       for (const field of protectedFields) {
         (persistent as unknown as Record<string, unknown>)[field] = deepClone(stored[field]);
       }
-      await worldsRepository.put(persistent);
+      await runInTransaction(TIMELINE_WRITE_STORES, "readwrite", async tx => {
+        await assertTimelineWrite(tx, this.worldId, this.timelineId, this.committedFence);
+        const store = tx.objectStore("worlds");
+        const current = await requestToPromise(store.get(this.worldId) as IDBRequest<WorldDefinition>);
+        if (stableStringify(normalizeWorldDefinition(current)) !== stableStringify(stored)) throw new TimelineConflictError();
+        store.put(persistent);
+      });
       const updated = { ...this.state, world: merged };
       this.state = updated;
       this.transaction.swapState(updated);
@@ -292,10 +301,15 @@ export class GameRuntime {
     if (outcome && this.combat && this.combat.status === "active") this.combat.status = outcome;
   }
 
-  private constructor(state: GameState) {
+  private constructor(
+    state: GameState,
+    fence: TimelineWriteFence,
+    readonly needsEntityCacheRebuild = false,
+    eventChainIntact = true,
+  ) {
     this.state = state;
     this.eventStore = new EventStore(state.worldId, state.timelineId);
-    this.transaction = new TransactionEngine(state);
+    this.transaction = new TransactionEngine(state, fence, eventChainIntact);
     const hashSeed = (id: string): number => {
       let h = 2166136261 >>> 0;
       for (let i = 0; i < id.length; i++) {
@@ -346,49 +360,68 @@ export class GameRuntime {
       startingItems?: Array<{ itemId: string; quantity: number }>;
       seed?: string;
     },
+    options: { requireExistingWorld?: boolean } = {},
   ): Promise<GameRuntime> {
     GameRuntime.assertConditionsRegistered(world);
-    const timeline = await timelinesRepository.ensureMain(world.id);
+    const timeline: TimelineMeta = {
+      id: mainTimelineId(world.id), worldId: world.id, createdAt: Date.now(), label: "主时间线",
+    };
     const state = createEmptyState(world, timeline.id);
     instantiateQuests(state);
-    const runtime = new GameRuntime(state);
+    const previousHead = await gameStatesRepository.getHead(world.id, timeline.id);
+    const runtime = new GameRuntime(state, timelineWriteFence(previousHead));
     const playerCharacter = createPlayerCharacter(world, player);
     playerCharacter.timelineId = timeline.id;
-    await runtime.spawnCharacter(playerCharacter);
-    // 世界名册中的初始 NPC：同样走 CHARACTER_SPAWNED 事件，事件溯源重建后依然存在。
-    // 初始关系随角色快照落地（无需额外关系事件、不受单条关系变动上限约束）。
-    for (const npc of world.npcs ?? []) {
-      await runtime.spawnCharacter(
-        createNpcCharacter(world, timeline.id, {
-          id: npc.id,
-          name: npc.name,
-          description: npc.description,
-          locationId: npc.locationId,
-          factionId: npc.factionId,
-          level: npc.level,
-          attributeBonus: npc.attributeBonus,
-          personality: npc.personality,
-          initialRelationship: npc.initialRelationship
-            ? { towardsId: playerCharacter.id, ...npc.initialRelationship }
-            : undefined,
-        }),
-      );
+    const roster = world.npcs ?? [];
+    const characters = [playerCharacter, ...roster.map(npc => createNpcCharacter(world, timeline.id, {
+      id: npc.id,
+      name: npc.name,
+      description: npc.description,
+      locationId: npc.locationId,
+      factionId: npc.factionId,
+      level: npc.level,
+      attributeBonus: npc.attributeBonus,
+      personality: npc.personality,
+      initialRelationship: npc.initialRelationship
+        ? { towardsId: playerCharacter.id, ...npc.initialRelationship }
+        : undefined,
+    }))];
+    const startup: GameAction = {
+      id: uuid(), turnId: "startup", type: "system_batch", actorId: playerCharacter.id,
+      targetIds: [], parameters: {}, source: "system", createdAt: Date.now(), rulesetVersion: state.rulesetVersion,
+    };
+    const events = characters.map((character, index) => runtime.toGameEvent({
+      type: "CHARACTER_SPAWNED", actorId: character.id, targetIds: [],
+      payload: { character }, reason: "初始角色入场", importance: "A",
+    }, startup, state.worldTime, index + 1));
+    applyEvents(state, events);
+    state.lastEventSeq = events.length;
+
+    const companions = roster.filter(npc => npc.isCompanion);
+    if (companions.length) {
+      const companionDraft = runtime.resolveDraft({ ...startup, id: "world-roster-companions" }, companions.map(npc => ({
+        type: "COMPANION_RECRUITED",
+        actorId: playerCharacter.id,
+        targetIds: [npc.id],
+        payload: { characterId: npc.id, role: "初始队友", reason: "开局即同行" },
+        reason: "初始队友",
+        importance: "A",
+      })), { strictDerive: true, tolerantReduction: true });
+      runtime.state = companionDraft.draft;
+      runtime.transaction.swapState(companionDraft.draft);
+      events.push(...companionDraft.gameEvents);
     }
-    // 初始队友：名册里勾了 isCompanion 的角色开局即入队（走 COMPANION_RECRUITED 事件）
-    const companions = (world.npcs ?? []).filter((npc) => npc.isCompanion);
-    if (companions.length > 0) {
-      await runtime.submitProposals({
-        actionId: "world-roster-companions",
-        turnId: "startup",
-        events: companions.map((npc) => ({
-          type: "COMPANION_RECRUITED",
-          actorId: playerCharacter.id,
-          targetIds: [npc.id],
-          payload: { characterId: npc.id, role: "初始队友", reason: "开局即同行" },
-          reason: "初始队友",
-          importance: "A" as const,
-        })),
+    try {
+      await runtime.transaction.commit(startup, events, {
+        createTimeline: timeline,
+        ...(options.requireExistingWorld ? {} : { createWorld: world }),
       });
+    } catch (error) {
+      if (error instanceof TimelineConflictError) {
+        const initialized = await GameRuntime.load(world.id, timeline.id);
+        if (initialized) return initialized;
+      }
+      throw error;
     }
     if (player.seed) {
       applyGenesisSeeding(runtime.getState(), player.seed);
@@ -614,106 +647,44 @@ export class GameRuntime {
    * 从事件日志重建运行时（刷新/重开页面后恢复）。
    * 事件溯源：权威状态 = 快照（若有）+ 其后的增量事件回放；
    * 无可用快照时退化为空状态 + 全量事件回放。
-   * 持久化实体文档仅用于交叉校验与查询，不参与状态重建（避免双重记账）。
+   * 旧地点缓存仅提供静态地点的记录 ID。可变状态仍由快照和事件重建。
    */
   static async load(worldId: WorldId, timelineId: TimelineId = mainTimelineId(worldId)): Promise<GameRuntime | null> {
-    const store = new EventStore(worldId, timelineId);
-    const events = await store.loadAll();
-    // 事件链校验接线（P1-3）：加载即校验，问题显式告警（存档页的「完整性」提供可交互的修复流程）
-    const chain = store.verifyChain(events);
+    const range = IDBKeyRange.bound([timelineId, -Infinity], [timelineId, Infinity]);
+    const [world, timeline, head, events, snapshots, cachedLocations] = await runInTransaction([...TIMELINE_WRITE_STORES, "snapshots", "locations"], "readonly", tx => Promise.all([
+      requestToPromise(tx.objectStore("worlds").get(worldId) as IDBRequest<WorldDefinition | undefined>),
+      requestToPromise(tx.objectStore("timelines").get(timelineId) as IDBRequest<TimelineMeta | undefined>),
+      requestToPromise(tx.objectStore("gameStates").get(GameStatesRepository.headId(worldId, timelineId)) as IDBRequest<GameStateHead | undefined>),
+      requestToPromise(tx.objectStore("events").index("timelineId_seq").getAll(range) as IDBRequest<GameEvent[]>),
+      requestToPromise(tx.objectStore("snapshots").index("timelineId_seq").getAll(range) as IDBRequest<Snapshot[]>),
+      requestToPromise(tx.objectStore("locations").index("worldId_timelineId").getAll([worldId, timelineId]) as IDBRequest<LocationRuntime[]>),
+    ]));
+    if (!world || (events.length === 0 && (!head || (timelineId === mainTimelineId(worldId) && head.lastEventSeq === 0)))) {
+      return null;
+    }
+    if (timeline ? timeline.worldId !== worldId : timelineId !== mainTimelineId(worldId)) return null;
+    const definition = normalizeWorldDefinition(world);
+    GameRuntime.assertConditionsRegistered(definition);
+    const chain = new EventStore(worldId, timelineId).verifyChain(events);
     if (!chain.ok) {
-      const preview = chain.problems.slice(0, 3).join("；");
-      console.warn(
-        `[worldloom] 事件链完整性校验未通过（${chain.problems.length} 项）：${preview}${chain.problems.length > 3 ? "；…" : ""}`,
-      );
+      console.warn(`[worldloom] 事件链完整性校验未通过：${chain.problems.slice(0, 3).join("；")}`);
     }
-    const head = await gameStatesRepository.getHead(worldId, timelineId);
-    if (events.length === 0 && !head) return null;
-    const world = await worldsRepository.get(worldId);
-    if (!world) return null;
-    GameRuntime.assertConditionsRegistered(world);
+    const tail = events.at(-1);
+    if (head && head.lastEventSeq !== (tail?.seq ?? 0)) {
+      console.warn("[worldloom] 状态头与事件日志不一致，请检查存档完整性后再继续游玩。");
+    }
+    const { state, snapshot } = await restoreTimelineState({ world: definition, timelineId, events, snapshots, head });
+    adoptCachedStaticLocationIds(state, definition, cachedLocations, snapshot?.state.locations);
+    // v5 的投影曾被同 ID 的其他时间线覆盖，只有完整回放才能补齐缺失记录。
+    const needsEntityCacheRebuild = !!head
+      && head.entityCacheVersion !== ENTITY_CACHE_VERSION
+      && head.lastEventSeq === (tail?.seq ?? 0)
+      && chain.ok;
+    return new GameRuntime(state, timelineWriteFence(head, tail), needsEntityCacheRebuild, chain.ok);
+  }
 
-    const maxSeq = events.reduce((max, e) => Math.max(max, e.seq), 0);
-
-    // 选取不晚于 maxSeq 且摘要有效的最近快照（损坏快照自动跳过）
-    const candidates = (await snapshotsRepository.byTimeline(timelineId))
-      .filter((s) => s.seq <= maxSeq)
-      .sort((a, b) => b.seq - a.seq);
-    let snapshot: (typeof candidates)[number] | undefined;
-    let restoredSnapshotState: GameState | undefined;
-    for (const candidate of candidates) {
-      if ((await checksumOf(candidate.state)) === candidate.checksum) {
-        try {
-          restoredSnapshotState = deserializeState(candidate.state, world, timelineId);
-          snapshot = candidate;
-          break;
-        } catch (error) {
-          console.warn(`[worldloom] 跳过结构不合法的快照 ${candidate.id}：${(error as Error).message}`);
-        }
-      }
-    }
-
-    let state: GameState;
-    if (snapshot && restoredSnapshotState) {
-      state = restoredSnapshotState;
-      applyEvents(state, events.filter((e) => e.seq > snapshot.seq));
-    } else {
-      state = createEmptyState(world, timelineId);
-      // 任务初始实例化是确定性的（来自世界定义），先实例化再回放事件演化
-      instantiateQuests(state);
-      applyEvents(state, events);
-    }
-
-    state.lastEventSeq = Math.max(maxSeq, head?.lastEventSeq ?? 0, state.lastEventSeq);
-    // 完整事件链是回合数的权威来源；损坏或不完整时保留状态头以便诊断。
-    const completeLog = chain.ok && events.length > 0 && (!head || head.lastEventSeq === maxSeq);
-    if (completeLog) {
-      state.turnCount = countPlayerTurns(events);
-      if (head && head.turnCount !== state.turnCount) {
-        console.warn(`[worldloom] 状态头回合数 ${head.turnCount} 与事件日志 ${state.turnCount} 不一致，已按日志恢复`);
-      }
-    } else {
-      state.turnCount = head?.turnCount ?? countPlayerTurns(events);
-    }
-
-    // 交叉校验：事件回放结果应与状态头一致（不一致时以事件日志为准并记录）
-    if (head && head.lastEventSeq !== maxSeq) {
-      console.warn(
-        `[worldloom] 事件回放最大 seq(${maxSeq}) 与状态头(${head.lastEventSeq}) 不一致，以事件日志为准`,
-      );
-    }
-    state = backfillQuestDeadlines(state, events, completeLog);
-    const runtime = new GameRuntime(state);
-    // 从完整事件流恢复运行时会话，不依赖状态快照是否包含战斗字段。
-    for (const event of events) {
-      if (event.type === "COMBAT_SESSION_UPDATED") {
-        const session = event.payload.session as CombatState | undefined;
-        if (session && typeof session.id === "string" && Array.isArray(session.turnOrder) && Array.isArray(session.participants)) {
-          runtime.combat = structuredClone(session);
-          runtime.combat.worldId = worldId;
-          runtime.combat.timelineId = timelineId;
-          // 新字段兼容旧检查点，已经固定的顺序保持不变。
-          runtime.combat.commandSequence ??= 0;
-          // P0 NaN 防御：恢复战斗随机种子前校验，非法值抛明确错误（读档失败要可诊断，不得静默 NaN）
-          const rawSeed = Number(event.payload.randomState);
-          if (!Number.isFinite(rawSeed) || rawSeed < 0) {
-            throw new Error(
-              `战斗检查点 randomState 非法（${String(event.payload.randomState)}）：` +
-              `必须为非负有限数。事件 id=${event.id}，seq=${event.seq}`,
-            );
-          }
-          runtime.random = new SeedableRandom(rawSeed);
-        }
-      } else if (event.type === "COMBAT_ENDED" && runtime.combat && runtime.combat.id === event.payload.combatId) {
-        runtime.combat.status = event.payload.outcome as CombatState["status"];
-      }
-    }
-    if (runtime.combat) {
-      state.combatSession = deepClone(runtime.combat);
-      state.combatRandomState = runtime.random.snapshot();
-    }
-    runtime.initialized = true;
-    return runtime;
+  get committedFence(): Readonly<TimelineWriteFence> {
+    return this.transaction.committedFence;
   }
 
   getState(): GameState {

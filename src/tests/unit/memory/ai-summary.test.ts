@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryService } from "@/modules/memory/memory-service";
+import { eventsRepository } from "@/db/repositories/events-repository";
 import { summariesRepository } from "@/db/repositories/summaries-repository";
 import { requestLogsRepository } from "@/db/repositories/request-logs-repository";
 import { generateAiEventSummary } from "@/modules/ai/summary-service";
@@ -106,6 +107,22 @@ describe("AI 记忆摘要", () => {
     putMany.mockRestore();
     expect((await service.createSummary("w1", "w1:main", history, config)).ok).toBe(true);
     expect(await summariesRepository.byTimeline("w1:main")).toHaveLength(2);
+  });
+
+  it("拒绝保存回档后迟到的摘要，即便删掉的普通事件没有被列入关键事实引用", async () => {
+    const ordinary = { ...events[0], id: "ordinary", seq: 11, importance: "C" as const };
+    await eventsRepository.putMany([...events, ordinary]);
+    let finish!: (response: Response) => void;
+    const fetch = vi.fn(() => new Promise<Response>((resolve) => { finish = resolve; }));
+    vi.stubGlobal("fetch", fetch);
+    const pending = new MemoryService().createSummary("w1", "w1:main", [...events, ordinary], config, true);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    await eventsRepository.delete(ordinary.id);
+    await eventsRepository.put({ ...ordinary, id: "replacement-at-same-seq" });
+    finish(new Response(JSON.stringify({ choices: [{ message: { content: '{"summary":"旧时间线"}' } }] })));
+
+    await expect(pending).resolves.toMatchObject({ ok: false });
+    expect(await summariesRepository.byTimeline("w1:main")).toEqual([]);
   });
 
   it("相同事件范围的不同时间线各自保存，重试兼容旧摘要 ID", async () => {

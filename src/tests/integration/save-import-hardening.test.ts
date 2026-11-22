@@ -1,7 +1,7 @@
 /**
  * 存档导入加固（P1-2 / P2-12）：
  * - 事件载荷 Schema 校验 + 内存试重放：畸形载荷在写入前被拦截；
- * - 写入失败按清单回滚：不留下「合法前缀 + 无状态头」的半完成存档；
+ * - 同一事务发布全部记录：不留下「合法前缀 + 无状态头」的半完成存档；
  * - 插件数据限额与键约束：拒绝键碰撞与巨量写入。
  */
 
@@ -13,6 +13,9 @@ import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
 import { memoriesRepository } from "@/db/repositories/memories-repository";
 import { pluginDataRepository, legacyPluginDataId, pluginDataId } from "@/db/repositories/plugin-data-repository";
+import { gameStatesRepository } from "@/db/repositories/game-states-repository";
+import { snapshotsRepository } from "@/db/repositories/snapshots-repository";
+import { fnv1a64Hex, stableStringify } from "@/db/checksum";
 import { saveSlotsRepository } from "@/db/repositories/save-slots-repository";
 import { saveService, validateSaveFile } from "@/modules/save";
 import { computeSaveChecksum } from "@/modules/save/save-validator";
@@ -68,13 +71,11 @@ describe("存档导入加固", () => {
     const timelinesBefore = (await timelinesRepository.byWorld(worldId)).length;
     const eventsBefore = await eventsRepository.count();
 
-    // chunkSize=1：第 1 个事件批次写入成功，第 2 个批次失败 → 触发按清单回滚
-    const realPutMany = eventsRepository.putMany.bind(eventsRepository);
-    let calls = 0;
-    const spy = vi.spyOn(eventsRepository, "putMany").mockImplementation(async (batch) => {
-      calls += 1;
-      if (calls >= 2) throw new Error("模拟磁盘写入失败");
-      await realPutMany(batch);
+    const add = IDBObjectStore.prototype.add;
+    let addedEvents = 0;
+    const spy = vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === "events" && ++addedEvents === 2) throw new Error("模拟磁盘写入失败");
+      return add.call(this, value, key);
     });
     try {
       await expect(saveService.importSaveFile(json, { chunkSize: 1 })).rejects.toThrow(/已回滚/);
@@ -82,7 +83,7 @@ describe("存档导入加固", () => {
       spy.mockRestore();
     }
 
-    // 半完成写入被清理：世界 / 时间线 / 事件都回到导入前
+    // 事务中止后世界、时间线与事件都保持导入前状态
     expect((await worldsRepository.getAll()).length).toBe(worldsBefore);
     expect((await timelinesRepository.byWorld(worldId)).length).toBe(timelinesBefore);
     expect(await eventsRepository.count()).toBe(eventsBefore);
@@ -134,7 +135,11 @@ describe("存档导入加固", () => {
       save.pluginData = { "demo-plugin": { dataSchemaVersion: 1, values: { shared: { source: "imported" } } } };
     });
 
-    const failure = vi.spyOn(saveSlotsRepository, "put").mockRejectedValue(new Error("模拟收尾失败"));
+    const add = IDBObjectStore.prototype.add;
+    const failure = vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === "saveSlots") throw new Error("模拟收尾失败");
+      return add.call(this, value, key);
+    });
     try {
       await expect(saveService.importSaveFile(withCollision)).rejects.toThrow(/已回滚/);
     } finally {
@@ -144,5 +149,91 @@ describe("存档导入加固", () => {
     expect(await pluginDataRepository.get(id)).toMatchObject({
       value: { source: "existing" },
     });
+  });
+
+  it("首次并发导入分别发布原世界和完整副本", async () => {
+    const { json, worldId } = await buildSaveJson();
+    const source = JSON.parse(json) as SaveFile;
+    await resetDatabase();
+    let initialReads = 0;
+    let resume!: () => void;
+    const bothRead = new Promise<void>((resolve) => { resume = resolve; });
+    const originalGet = worldsRepository.get.bind(worldsRepository);
+    const barrier = vi.spyOn(worldsRepository, "get").mockImplementation(async (id) => {
+      const record = await originalGet(id);
+      if (id === worldId && initialReads < 2) {
+        initialReads += 1;
+        if (initialReads === 2) resume();
+        await bothRead;
+      }
+      return record;
+    });
+    const progress = vi.fn();
+    try {
+      const results = await Promise.all([
+        saveService.importSaveFile(json, { chunkSize: 1, onProgress: progress }),
+        saveService.importSaveFile(json),
+      ]);
+      expect(results.map((result) => result.renamed).sort()).toEqual([false, true]);
+      expect(new Set(results.map((result) => result.worldId)).size).toBe(2);
+      expect(await worldsRepository.getAll()).toHaveLength(2);
+      expect(await saveSlotsRepository.getAll()).toHaveLength(2);
+      for (const result of results) {
+        const runtime = await GameRuntime.load(result.worldId, result.timelineId);
+        expect(runtime?.getState().turnCount).toBe(source.gameState.turnCount);
+        expect(runtime?.getState().worldTime).toBe(source.gameState.worldTime);
+        expect(await eventsRepository.byTimeline(result.timelineId)).toHaveLength(source.events.length);
+      }
+      expect(progress.mock.calls.filter(([stage]) => stage === "events").map(([, done]) => done))
+        .toEqual(source.events.map((_, index) => index + 1));
+    } finally {
+      barrier.mockRestore();
+    }
+  });
+
+  it("读取插件清单失败时不会发布任何半成品", async () => {
+    const { json, worldId } = await buildSaveJson();
+    const originalEvents = await eventsRepository.count();
+    const originalHeads = await gameStatesRepository.count();
+    const getAllKeys = IDBObjectStore.prototype.getAllKeys;
+    const failure = vi.spyOn(IDBObjectStore.prototype, "getAllKeys").mockImplementation(function (this: IDBObjectStore, query, count) {
+      if (this.name === "plugins") throw new Error("模拟读取插件清单失败");
+      return getAllKeys.call(this, query, count);
+    });
+    try {
+      await expect(saveService.importSaveFile(json)).rejects.toThrow(/读取插件清单失败/);
+    } finally {
+      failure.mockRestore();
+    }
+    expect(await worldsRepository.getAll()).toHaveLength(1);
+    expect(await worldsRepository.get(worldId)).toBeDefined();
+    expect(await eventsRepository.count()).toBe(originalEvents);
+    expect(await gameStatesRepository.count()).toBe(originalHeads);
+  });
+
+  it("保留使用 FNV 摘要的旧手动快照，并绑定重映射后的事件", async () => {
+    const { json } = await buildSaveJson();
+    const source = JSON.parse(json) as SaveFile;
+    const input = await tampered(json, (save) => {
+      save.snapshots.push({
+        id: "legacy-manual",
+        worldId: source.world.id,
+        timelineId: source.activeTimelineId,
+        seq: save.gameState.lastEventSeq,
+        turnCount: save.gameState.turnCount,
+        rulesetVersion: save.gameState.rulesetVersion,
+        memoryIndexVersion: 0,
+        trigger: "manual",
+        state: save.gameState,
+        checksum: `${fnv1a64Hex(stableStringify(save.gameState))}-fnv1a`,
+        checksumAlg: "fnv64",
+        createdAt: Date.now(),
+      });
+    });
+    const imported = await saveService.importSaveFile(input);
+    const [snapshot] = await snapshotsRepository.byTimeline(imported.timelineId);
+    const events = await eventsRepository.byTimeline(imported.timelineId);
+    expect(snapshot.trigger).toBe("manual");
+    expect(snapshot.sourceEventId).toBe(events.at(-1)?.id);
   });
 });

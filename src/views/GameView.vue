@@ -23,6 +23,7 @@ import {
 } from "@lucide/vue";
 import { useGameStore } from "@/app/stores/game";
 import { routeTimeline } from "@/app/timeline-route";
+import { roleplayTimelineId } from "@/db/repositories/timelines-repository";
 import type { TradeDeal } from "@/modules/ai/trade-service";
 import type { CombatMode } from "@/types/combat-session";
 import { useTutorialStore } from "@/app/stores/tutorial";
@@ -34,6 +35,7 @@ import SkillPanel from "@/components/game/SkillPanel.vue";
 import LootPanel from "@/components/game/LootPanel.vue";
 import GodModePanel from "@/components/game/GodModePanel.vue";
 import NarrativeStream from "@/components/game/NarrativeStream.vue";
+import RoleplayScene from "@/components/game/RoleplayScene.vue";
 import KeyboardHelpModal from "@/components/game/KeyboardHelpModal.vue";
 import { useGameShortcuts } from "@/app/composables/useGameShortcuts";
 import TutorialCard from "@/components/guidance/TutorialCard.vue";
@@ -70,9 +72,10 @@ const customParams = ref("{}");
 const historyGrouping = ref<"timeline" | "character" | "location">("timeline");
 
 const worldId = computed(() => route.params.worldId as string);
+const selectedTimelineId = computed(() => routeTimeline(route, worldId.value));
 
 async function keepCombatInDedicatedView(): Promise<void> {
-  if (game.inCombat && route.name === "game" && game.worldId === worldId.value && game.timelineId === routeTimeline(route, worldId.value)) {
+  if (game.isReady && game.inCombat && route.name === "game" && game.worldId === worldId.value && game.timelineId === selectedTimelineId.value) {
     await router.replace({
       name: "combat",
       params: { worldId: worldId.value },
@@ -83,9 +86,9 @@ async function keepCombatInDedicatedView(): Promise<void> {
 
 watch(() => game.inCombat, () => void keepCombatInDedicatedView(), { flush: "post" });
 
-watch([worldId, () => route.query.timeline], async ([id]) => {
+watch([worldId, selectedTimelineId], async ([id, timelineId]) => {
   if (id) {
-    await game.ensureGame(id, routeTimeline(route, id));
+    await game.ensureGame(id, timelineId);
     await keepCombatInDedicatedView();
   }
 }, { immediate: true });
@@ -390,6 +393,7 @@ const hlStream = computed(() => tutHighlight.value === "stream");
 const hlQuestLink = computed(() => tutHighlight.value === "quest-link");
 
 const { showHelp: showKeyboardHelp } = useGameShortcuts({
+  enabled: () => !game.isRoleplay,
   onNumberKey: (index) => {
     const action = displayedRecommendations.value[index];
     if (action && !game.submitting && !game.generating) {
@@ -409,16 +413,18 @@ const { showHelp: showKeyboardHelp } = useGameShortcuts({
     }
   },
 });
+watch(selectedTimelineId, () => { showKeyboardHelp.value = false; });
 
 onBeforeUnmount(() => {
-  if (game.generating) {
+  if (!game.isRoleplay && game.generating) {
     game.stopGeneration();
   }
 });
 </script>
 
 <template>
-  <div class="game-view">
+  <RoleplayScene v-if="game.isReady && game.isRoleplay && !game.loading && !game.error" :key="game.timelineId ?? undefined" />
+  <div v-else class="game-view">
     <div v-if="game.loading" class="empty-state">正在加载世界…</div>
     <div v-else-if="game.error" class="empty-state panel">
       <AlertTriangle :size="36" />
@@ -495,6 +501,9 @@ onBeforeUnmount(() => {
         <header class="stream-head">
           <div class="stream-head-meta">
             <span>第 {{ game.turnCount }} 回合 · 世界时间 {{ game.worldTime }}</span>
+            <RouterLink :to="{ name: 'game', params: { worldId }, query: { timeline: roleplayTimelineId(worldId) } }" class="chip chip-clickable chip-ghost">
+              <MessageCircle :size="12" /> 纯角色扮演
+            </RouterLink>
             <RouterLink
               :to="{ name: 'god', params: { worldId } }"
               class="chip chip-clickable chip-god"

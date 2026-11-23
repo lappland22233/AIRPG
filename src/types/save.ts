@@ -39,6 +39,7 @@ export type StoredChecksum = string | Checksum;
 export interface TimelineMeta {
   id: TimelineId;
   worldId: WorldId;
+  mode?: "roleplay";
   parentTimelineId?: TimelineId;
   /** 从父时间线哪个 seq 分叉 */
   branchFromSeq?: number;

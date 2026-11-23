@@ -1,6 +1,6 @@
 import { checksumTaggedOf, fnv1a64Hex, inferChecksumAlgorithm, stableStringify } from "@/db/checksum";
 import { deepClone } from "@/db/clone";
-import type { CombatState, GameEvent, GameStateHead, Snapshot, TimelineId, WorldDefinition } from "@/types";
+import type { CombatState, GameEvent, GameStateHead, Snapshot, TimelineId, TimelineMeta, WorldDefinition } from "@/types";
 import { verifyEventChain } from "./event-store";
 import { applyEvents, createEmptyState, deserializeState, type GameState } from "./game-state";
 import { backfillQuestDeadlines } from "./quest-deadline";
@@ -42,6 +42,7 @@ export async function restoreTimelineState(input: {
   events: GameEvent[];
   snapshots: Snapshot[];
   head?: GameStateHead;
+  mode?: TimelineMeta["mode"];
 }): Promise<{ state: GameState; snapshot?: Snapshot }> {
   const { world, timelineId, head } = input;
   const events = [...input.events].sort((a, b) => a.seq - b.seq);
@@ -62,12 +63,17 @@ export async function restoreTimelineState(input: {
   }
   if (!state) {
     state = createEmptyState(world, timelineId);
-    instantiateQuests(state);
+    if (input.mode !== "roleplay") instantiateQuests(state);
   }
   applyEvents(state, snapshot ? events.filter((event) => event.seq > snapshot.seq) : events);
   state.lastEventSeq = maxSeq;
   const completeLog = verifyEventChain(events).ok && events.length > 0 && (!head || head.lastEventSeq === maxSeq);
   state.turnCount = completeLog ? countPlayerTurns(events) : (head?.turnCount ?? countPlayerTurns(events));
+  if (input.mode === "roleplay") {
+    state.combatSession = undefined;
+    state.combatRandomState = undefined;
+    return { state, snapshot };
+  }
   state = backfillQuestDeadlines(state, events, completeLog);
 
   let combat = state.combatSession ? deepClone(state.combatSession) : undefined;

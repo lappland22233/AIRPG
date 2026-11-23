@@ -13,6 +13,7 @@ const props = defineProps<{
   canRetry?: boolean;
   aiEnabled?: boolean;
   revision?: number;
+  roleplay?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -138,8 +139,8 @@ const streamGroups = computed(() => {
 </script>
 
 <template>
-  <div class="narrative-stream-wrapper">
-    <div class="history-controls" aria-label="历史记录分组">
+  <div class="narrative-stream-wrapper" :class="{ 'roleplay-stream': roleplay }">
+    <div v-if="!roleplay" class="history-controls" aria-label="历史记录分组">
       <span class="hint">历史显示</span>
       <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'timeline'" @click="historyGrouping = 'timeline'">时间线</button>
       <button class="btn btn-ghost btn-sm" :aria-pressed="historyGrouping === 'character'" @click="historyGrouping = 'character'">按人物折叠</button>
@@ -175,7 +176,7 @@ const streamGroups = computed(() => {
               </p>
             </div>
             <p class="narration">{{ entry.narration }}</p>
-            <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
+            <div v-if="!roleplay && entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
               <button
                 v-for="choice in entry.suggestedChoices"
                 :key="choice.id"
@@ -200,7 +201,7 @@ const streamGroups = computed(() => {
               </p>
             </div>
             <p class="narration">{{ entry.narration }}</p>
-            <div v-if="entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
+            <div v-if="!roleplay && entry.suggestedChoices?.length" class="inline-choices" aria-label="对话后可选行动">
               <button
                 v-for="choice in entry.suggestedChoices"
                 :key="choice.id"
@@ -228,10 +229,12 @@ const streamGroups = computed(() => {
         <p v-else class="hint">旁白正在生成…</p>
       </article>
 
-      <p v-if="entries.length === 0" class="hint">冒险尚未开始。选择右侧的行动开始吧。</p>
+      <slot v-if="entries.length === 0" name="empty">
+        <p class="hint">冒险尚未开始。选择右侧的行动开始吧。</p>
+      </slot>
     </div>
 
-    <footer class="stream-actions">
+    <footer v-if="!roleplay" class="stream-actions">
       <button class="btn btn-sm" :disabled="!generating" @click="emit('stop')">
         <Square :size="13" /> 停止
       </button>
@@ -325,6 +328,12 @@ const streamGroups = computed(() => {
 }
 .narration {
   line-height: 1.6;
+}
+.roleplay-stream .player-message,
+.roleplay-stream .narration,
+.roleplay-stream .line-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .inline-choices {
   display: flex;

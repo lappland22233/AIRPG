@@ -58,6 +58,11 @@ export async function persistState(runtime: GameRuntime, signal?: AbortSignal): 
   });
 }
 
+function assertRoleplayRosterRetained(events: GameEvent[], targetSeq: number): void {
+  const rosterEnd = events.filter((event) => event.turnId === "startup" && event.type === "CHARACTER_SPAWNED").at(-1)?.seq ?? 1;
+  if (targetSeq < rosterEnd) throw new Error("纯角色扮演时间线必须保留开场角色名册，请选择更晚的序号。");
+}
+
 /**
  * 回档：截断时间线到 targetSeq，删除其后的事件/快照/叙事/记忆，并重建权威状态与状态头。
  * 返回删除统计与恢复后的回合数。
@@ -70,14 +75,16 @@ export async function rollbackTimeline(
 ): Promise<RollbackResult> {
   const range = IDBKeyRange.bound([timelineId, -Infinity], [timelineId, Infinity]);
   const headId = GameStatesRepository.headId(worldId, timelineId);
-  const [world, head, events, snapshots, cachedLocations] = await runInTransaction([...TIMELINE_WRITE_STORES, "snapshots", "locations"], "readonly", tx => Promise.all([
+  const [world, source, head, events, snapshots, cachedLocations] = await runInTransaction([...TIMELINE_WRITE_STORES, "snapshots", "locations"], "readonly", tx => Promise.all([
     requestToPromise(tx.objectStore("worlds").get(worldId) as IDBRequest<WorldDefinition | undefined>),
+    requestToPromise(tx.objectStore("timelines").get(timelineId) as IDBRequest<TimelineMeta | undefined>),
     requestToPromise(tx.objectStore("gameStates").get(headId) as IDBRequest<GameStateHead | undefined>),
     requestToPromise(tx.objectStore("events").index("timelineId_seq").getAll(range) as IDBRequest<GameEvent[]>),
     requestToPromise(tx.objectStore("snapshots").index("timelineId_seq").getAll(range) as IDBRequest<Snapshot[]>),
     requestToPromise(tx.objectStore("locations").index("worldId_timelineId").getAll([worldId, timelineId]) as IDBRequest<LocationRuntime[]>),
   ]));
   if (!world) throw new Error("世界不存在，无法回档");
+  if (source?.mode === "roleplay" && !options.repairDamagedLog) assertRoleplayRosterRetained(events, targetSeq);
   const tail = events.at(-1);
   const kept = events.filter(event => event.seq <= targetSeq);
   const removed = events.filter(event => event.seq > targetSeq);
@@ -92,7 +99,7 @@ export async function rollbackTimeline(
   const discardSnapshotIds = new Set(options.discardSnapshotIds);
   const definition = normalizeWorldDefinition(world);
   const { state, snapshot } = await restoreTimelineState({
-    world: definition, timelineId, events: kept,
+    world: definition, timelineId, mode: source?.mode, events: kept,
     snapshots: snapshots.filter(candidate => !discardSnapshotIds.has(candidate.id)),
   });
   adoptCachedStaticLocationIds(state, definition, cachedLocations, snapshot?.state.locations);
@@ -217,6 +224,7 @@ export async function createBranch(
     ]),
   );
   if (!worldRecord || !source || source.worldId !== worldId) throw new Error(`源时间线不存在：${sourceTimelineId}`);
+  if (source.mode === "roleplay") assertRoleplayRosterRetained(events, fromSeq);
   const world = normalizeWorldDefinition(worldRecord);
   const kept = events.filter((event) => event.seq <= fromSeq);
   if (!verifyEventChain(kept).ok) throw new Error("分支范围内的事件链不完整，请先检查存档完整性。");
@@ -231,6 +239,7 @@ export async function createBranch(
     branchReason: options.reason ?? "manual",
     createdAt: now,
     label: options.label ?? `分支 @${fromSeq}`,
+    ...(source.mode ? { mode: source.mode } : {}),
   };
   const eventIds = new Map(kept.map((event) => [event.id, uuid()]));
   const remapEventIds = (ids: string[]) => ids.flatMap((id) => eventIds.get(id) ?? []);
@@ -293,6 +302,7 @@ export async function createBranch(
   const { state } = await restoreTimelineState({
     world,
     timelineId,
+    mode: timeline.mode,
     events: copiedEvents,
     snapshots: branchSnapshot ? [branchSnapshot] : [],
   });

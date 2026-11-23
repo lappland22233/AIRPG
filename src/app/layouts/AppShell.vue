@@ -7,6 +7,8 @@ import { useGameStore } from '@/app/stores/game';
 import { useGoalGuidance } from '@/app/composables/useGoalGuidance';
 import { useToast } from '@/app/composables/useToast';
 import { useNavigation } from '@/app/navigation';
+import { routeTimeline } from '@/app/timeline-route';
+import { roleplayTimelineId } from '@/db/repositories/timelines-repository';
 import ToastHost from '@/components/common/ToastHost.vue';
 import TopbarGoalChip from '@/components/guidance/TopbarGoalChip.vue';
 import { LOCAL_STORAGE_UPDATED_EVENT, STORAGE_WARNING_EVENT } from '@/modules/save/storage-events';
@@ -24,11 +26,16 @@ const drawer = ref<HTMLElement>();
 const storageLabel = ref('—');
 const isGameRoute = computed(() => route.path.startsWith('/game/'));
 const gameWorldId = computed(() => typeof route.params.worldId === 'string' ? route.params.worldId : game.worldId ?? '');
-const combatLocked = computed(() => game.isReady && game.inCombat);
-const pageTitle = computed(() => String(route.meta.title ?? '织世引擎'));
+const selectedTimeline = computed(() => routeTimeline(route, gameWorldId.value));
+const activeAdventure = computed(() => game.timelineId === selectedTimeline.value && game.worldId === gameWorldId.value);
+const roleplayRoute = computed(() => isGameRoute.value && (
+  selectedTimeline.value === roleplayTimelineId(gameWorldId.value) || (activeAdventure.value && game.isRoleplay)
+));
+const combatLocked = computed(() => game.isReady && game.inCombat && (!isGameRoute.value || activeAdventure.value));
+const pageTitle = computed(() => roleplayRoute.value ? '纯角色扮演' : String(route.meta.title ?? '织世引擎'));
 const navigation = useNavigation(router, () => isGameRoute.value ? gameWorldId.value : '');
 const workspaceNav = computed(() => navigation.value.filter(item => item.section === 'workspace'));
-const adventureNav = computed(() => navigation.value.filter(item => item.section === 'adventure'));
+const adventureNav = computed(() => roleplayRoute.value ? [] : navigation.value.filter(item => item.section === 'adventure'));
 const isGameSubPage = computed(() => isGameRoute.value && route.name !== 'game' && !combatLocked.value);
 const mobileTabs = computed(() => isGameRoute.value ? adventureNav.value.slice(0, 5) : workspaceNav.value);
 
@@ -69,10 +76,10 @@ watch(mobileNavOpen, async open => {
   if (open) { await nextTick(); drawer.value?.querySelector<HTMLElement>('button')?.focus(); }
 });
 watch(() => route.fullPath, () => closeMobileNav());
-watch([() => game.inCombat, () => game.isReady, () => route.fullPath], () => {
+watch([combatLocked, () => route.fullPath], () => {
   if (combatLocked.value && game.worldId && route.name !== 'combat') {
     closeMobileNav();
-    void router.replace({ name: 'combat', params: { worldId: game.worldId } });
+    void router.replace({ name: 'combat', params: { worldId: game.worldId }, query: { timeline: game.timelineId } });
   }
 }, { immediate: true });
 onMounted(() => { void refreshStorage(); window.addEventListener('focus', refreshStorage); window.addEventListener(LOCAL_STORAGE_UPDATED_EVENT, refreshStorage); window.addEventListener(STORAGE_WARNING_EVENT, handleStorageWarning); window.addEventListener('keydown', handleKey); });
@@ -80,7 +87,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
 </script>
 
 <template>
-  <div class="shell" :class="{ 'shell-adventure': isGameRoute, 'shell-combat': combatLocked, 'shell-game': route.name === 'game' }">
+  <div class="shell" :class="{ 'shell-adventure': isGameRoute, 'shell-combat': combatLocked, 'shell-game': route.name === 'game', 'shell-roleplay': roleplayRoute }">
     <a class="skip-link" href="#main-content">跳至主要内容</a>
     <header class="topbar">
       <div class="topbar-inner">
@@ -102,7 +109,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
       </div>
     </header>
 
-    <div v-if="isGameRoute && !combatLocked" class="contextbar">
+    <div v-if="isGameRoute && !combatLocked && !roleplayRoute" class="contextbar">
       <nav class="contextbar-nav" aria-label="冒险导航">
         <RouterLink v-for="item in adventureNav" :key="item.id" :to="item.to" class="context-link" :class="{ 'context-link-active': route.name === item.routeName }" :aria-current="route.name === item.routeName ? 'page' : undefined"><component :is="item.icon" :size="15" /><span>{{ item.label }}</span></RouterLink>
       </nav>
@@ -122,7 +129,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
     <main id="main-content" class="main" tabindex="-1" :aria-label="pageTitle"><router-view /></main>
     <ToastHost :toast="toast" @dismiss="dismiss" />
     <footer class="statusbar"><span class="status-item"><Swords v-if="combatLocked" :size="13" /><Compass v-else :size="13" />{{ combatLocked ? '战斗结束后返回探索' : '每个选择，织就你的世界' }}</span><RouterLink to="/storage" class="status-item status-storage" title="打开本地存储管理"><HardDrive :size="13" /> 本地存储 {{ storageLabel }} <ChevronRight :size="12" /></RouterLink></footer>
-    <nav v-if="!combatLocked" class="tabbar" aria-label="底部导航"><RouterLink v-for="item in mobileTabs" :key="item.id" :to="item.to" class="tab-link" :class="{ 'tab-link-active': route.name === item.routeName }"><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink></nav>
+    <nav v-if="!combatLocked && !roleplayRoute" class="tabbar" aria-label="底部导航"><RouterLink v-for="item in mobileTabs" :key="item.id" :to="item.to" class="tab-link" :class="{ 'tab-link-active': route.name === item.routeName }"><component :is="item.icon" :size="19" /><span>{{ item.label }}</span></RouterLink></nav>
   </div>
 </template>
 
@@ -150,7 +157,7 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
 .combat-mode span { padding-left: var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
 .main { flex: 1; min-width: 0; padding-top: var(--topbar-h); padding-bottom: calc(var(--statusbar-h) + var(--space-6)); }
 .shell-adventure .main { padding-top: 0; }
-.shell-combat .main { padding-top: var(--topbar-h); }
+.shell-combat .main,.shell-roleplay .main { padding-top: var(--topbar-h); }
 .main:focus { outline: none; }
 .statusbar { position: fixed; inset: auto 0 0; z-index: var(--z-sticky); height: var(--statusbar-h); display: flex; align-items: center; justify-content: space-between; gap: var(--space-5); padding: 0 var(--space-6); font-size: 11px; color: var(--text-muted); background: var(--bg-glass-strong); border-top: 1px solid var(--border-subtle); }
 .status-item { display: inline-flex; align-items: center; gap: 6px; }
@@ -173,10 +180,11 @@ onUnmounted(() => { window.removeEventListener('focus', refreshStorage); window.
   .topbar-inner { padding: 0 var(--space-4); }.topbar-nav,.contextbar,.statusbar { display: none; }.mobile-menu-button { display: inline-flex; }.brand-mark { width: 32px; height: 34px; font-size: 21px; }.brand-name { font-size: 14px; }.brand-subtitle { font-size: 8px; }.topbar-actions { gap: 2px; }.back-to-game { font-size: 11px; padding: 4px 6px; gap: 3px; }
   .shell-adventure .main,.main { padding-top: var(--topbar-h); padding-bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px) + var(--space-4)); }
   .shell-combat .main { padding-bottom: var(--space-4); }
+  .shell-roleplay .main { padding-bottom: calc(var(--space-2) + env(safe-area-inset-bottom, 0px)); }
   .tabbar { position: fixed; inset: auto 0 0; z-index: var(--z-sticky); min-height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px)); padding: 5px var(--space-2) env(safe-area-inset-bottom, 0px); display: flex; background: var(--bg-glass-strong); backdrop-filter: blur(18px); border-top: 1px solid var(--border-subtle); }
   .tab-link { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 10px; font-weight: 600; color: var(--text-muted); border-radius: var(--radius-sm); padding: 5px 0; }.tab-link-active { color: var(--accent); background: var(--accent-dim); }
   .combat-mode { margin-left: auto; font-size: var(--text-sm); }.combat-mode span { display: none; }
 }
-@media (min-width: 861px) { .shell-game .main { flex: 0 0 calc(100dvh - var(--topbar-h) - var(--contextbar-h) - 1px); min-height: 0; overflow: hidden; } }
+@media (min-width: 861px) { .shell-game:not(.shell-roleplay) .main { flex: 0 0 calc(100dvh - var(--topbar-h) - var(--contextbar-h) - 1px); min-height: 0; overflow: hidden; } }
 @media (max-width: 380px) { .brand-subtitle { display: none; }.brand-copy { display: none; } }
 </style>

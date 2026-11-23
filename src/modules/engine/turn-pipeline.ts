@@ -7,6 +7,7 @@ import { uuid } from "@/db/uuid";
 import { deepClone } from "@/db/clone";
 import { checksumOf } from "@/db/checksum";
 import { ENTITY_CACHE_VERSION } from "@/db/entity-cache-key";
+import { MAX_ROLEPLAY_MESSAGE_LENGTH } from "@/config/engine-constants";
 import type {
   ActionId,
   CommitResult,
@@ -19,7 +20,7 @@ import type {
   WorldDefinition,
   WorldId,
 } from "@/types";
-import type { GameStateHead, SerializedGameState, Snapshot, TimelineMeta } from "@/types/save";
+import type { GameStateHead, NarrativeEntry, SerializedGameState, Snapshot, TimelineMeta } from "@/types/save";
 import { requestToPromise, runInTransaction } from "@/db/indexed-db";
 import { assertTimelineWrite, TIMELINE_WRITE_STORES, timelineWriteFence, TimelineConflictError, type TimelineWriteFence } from "@/db/timeline-write-fence";
 import type { CharacterState } from "@/types/character";
@@ -54,7 +55,8 @@ import { questsRepository } from "@/db/repositories/quests-repository";
 import { itemsRepository } from "@/db/repositories/items-repository";
 import { locationsRepository } from "@/db/repositories/locations-repository";
 import { gameStatesRepository, GameStatesRepository } from "@/db/repositories/game-states-repository";
-import { mainTimelineId } from "@/db/repositories/timelines-repository";
+import { mainTimelineId, roleplayTimelineId, timelinesRepository } from "@/db/repositories/timelines-repository";
+import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { formulaRegistry } from "./formula/formula-registry";
 import { restoreTimelineState } from "./timeline-recovery";
@@ -70,6 +72,14 @@ import { validateWorld } from "@/modules/world/world-validator";
 import { normalizeWorldDefinition } from "@/modules/world/world-serializer";
 import { stableStringify } from "@/utils/stable-stringify";
 import type { CombatMode } from "@/types/combat-session";
+
+export class StaleRoleplayError extends TimelineConflictError {
+  constructor() {
+    super();
+    this.message = "角色扮演记录已在其他页面更新，请重新提交这条消息。";
+    this.name = "StaleRoleplayError";
+  }
+}
 
 export interface StartCombatOptions {
   mode?: CombatMode;
@@ -96,6 +106,17 @@ export interface SubmitActionInput {
   /** 显式 actionId（重试/恢复时复用，保证幂等） */
   actionId?: ActionId;
   turnId?: TurnId;
+}
+
+export interface SubmitRoleplayInput {
+  turnId: TurnId;
+  playerMessage: string;
+  narration: string;
+  dialogue: NarrativeEntry["dialogue"];
+  sceneTitle?: string;
+  locationId?: string;
+  expectedSeq?: number;
+  signal?: AbortSignal;
 }
 
 /** AI 提议事件落地输入（与 submit 差异见 GameRuntime.submitProposals 注释） */
@@ -175,6 +196,7 @@ export class GameRuntime {
 
   /** Prepare once; commit the exact same materialized events and reducer state. No writes. */
   prepareProposals(input: SubmitProposalsInput): { id: string; baseSeq: number; state: GameState; events: GameEvent[] } {
+    this.requireAdventureMode();
     if (input.expectedSeq !== undefined && input.expectedSeq !== this.state.lastEventSeq) {
       throw new ActionRejectedError("precondition_failed", "世界状态已变化，草稿已过期");
     }
@@ -229,6 +251,7 @@ export class GameRuntime {
 
   /** 保存玩家编辑的世界设定，保留当前时间线的运行时实体和动态定义。 */
   async updateWorldDefinition(world: WorldDefinition): Promise<void> {
+    this.requireAdventureMode();
     return this.enqueue(async () => {
       if (world.id !== this.state.worldId) throw new Error("不能把游戏切换到另一个世界");
       const revised = deepClone(world);
@@ -306,6 +329,7 @@ export class GameRuntime {
     fence: TimelineWriteFence,
     readonly needsEntityCacheRebuild = false,
     eventChainIntact = true,
+    readonly mode?: TimelineMeta["mode"],
   ) {
     this.state = state;
     this.eventStore = new EventStore(state.worldId, state.timelineId);
@@ -324,6 +348,12 @@ export class GameRuntime {
       if (Number.isFinite(state.combatRandomState)) this.random = new SeedableRandom(state.combatRandomState!);
     }
     this.registerActionTypes();
+  }
+
+  private requireAdventureMode(): void {
+    if (this.mode === "roleplay") {
+      throw new ActionRejectedError("precondition_failed", "纯角色扮演模式只接受角色台词和行动描述");
+    }
   }
 
   private registerActionTypes(): void {
@@ -360,17 +390,29 @@ export class GameRuntime {
       startingItems?: Array<{ itemId: string; quantity: number }>;
       seed?: string;
     },
-    options: { requireExistingWorld?: boolean } = {},
+    options: { requireExistingWorld?: boolean; mode?: TimelineMeta["mode"] } = {},
   ): Promise<GameRuntime> {
-    GameRuntime.assertConditionsRegistered(world);
-    const timeline: TimelineMeta = {
-      id: mainTimelineId(world.id), worldId: world.id, createdAt: Date.now(), label: "主时间线",
-    };
+    const isRoleplay = options.mode === "roleplay";
+    if (!isRoleplay) GameRuntime.assertConditionsRegistered(world);
+    const id = isRoleplay ? roleplayTimelineId(world.id) : mainTimelineId(world.id);
+    const existing = isRoleplay ? await timelinesRepository.get(id) : undefined;
+    if (existing && (existing.worldId !== world.id || existing.mode !== "roleplay")) {
+      throw new Error("角色扮演时间线元数据不匹配");
+    }
+    if (existing) {
+      const initialized = await GameRuntime.load(world.id, id);
+      if (initialized) return initialized;
+    }
+    const timeline: TimelineMeta = existing ?? (isRoleplay
+      ? { id, worldId: world.id, mode: "roleplay", createdAt: Date.now(), label: "纯角色扮演" }
+      : { id, worldId: world.id, createdAt: Date.now(), label: "主时间线" });
     const state = createEmptyState(world, timeline.id);
-    instantiateQuests(state);
+    if (!isRoleplay) instantiateQuests(state);
     const previousHead = await gameStatesRepository.getHead(world.id, timeline.id);
-    const runtime = new GameRuntime(state, timelineWriteFence(previousHead));
-    const playerCharacter = createPlayerCharacter(world, player);
+    const runtime = new GameRuntime(state, timelineWriteFence(previousHead), false, true, timeline.mode);
+    const playerCharacter = createPlayerCharacter(world, isRoleplay ? {
+      name: player.name, startLocationId: player.startLocationId, classId: player.classId, raceId: player.raceId,
+    } : player);
     playerCharacter.timelineId = timeline.id;
     const roster = world.npcs ?? [];
     const characters = [playerCharacter, ...roster.map(npc => createNpcCharacter(world, timeline.id, {
@@ -398,7 +440,7 @@ export class GameRuntime {
     state.lastEventSeq = events.length;
 
     const companions = roster.filter(npc => npc.isCompanion);
-    if (companions.length) {
+    if (!isRoleplay && companions.length) {
       const companionDraft = runtime.resolveDraft({ ...startup, id: "world-roster-companions" }, companions.map(npc => ({
         type: "COMPANION_RECRUITED",
         actorId: playerCharacter.id,
@@ -419,11 +461,11 @@ export class GameRuntime {
     } catch (error) {
       if (error instanceof TimelineConflictError) {
         const initialized = await GameRuntime.load(world.id, timeline.id);
-        if (initialized) return initialized;
+        if (initialized && initialized.mode === timeline.mode) return initialized;
       }
       throw error;
     }
-    if (player.seed) {
+    if (!isRoleplay && player.seed) {
       applyGenesisSeeding(runtime.getState(), player.seed);
     }
     return runtime;
@@ -431,6 +473,7 @@ export class GameRuntime {
 
   /** 手动播撒开局世界基因种子（微调势力初始关系、宏观环境标签与流言情报） */
   applyGenesisSeed(seed: string): GenesisSeedingResult {
+    this.requireAdventureMode();
     return applyGenesisSeeding(this.state, seed);
   }
 
@@ -439,6 +482,7 @@ export class GameRuntime {
    * NPC 生成也必须走事件——否则事件溯源重建后会丢失。
    */
   async spawnCharacter(character: CharacterState): Promise<CommitResult> {
+    this.requireAdventureMode();
     return this.enqueue(() => this.spawnCharacterLocked(character));
   }
 
@@ -500,6 +544,7 @@ export class GameRuntime {
 
   /** 开始战斗会话（回合制；行动顺序按速度，种子可复现） */
   async startCombat(enemyIds: string[], options: StartCombatOptions = {}): Promise<CommitResult> {
+    this.requireAdventureMode();
     return this.enqueue(() => this.startCombatLocked(enemyIds, options));
   }
 
@@ -605,6 +650,7 @@ export class GameRuntime {
     actionId?: string;
     expectedSequence?: number;
   }): Promise<CommitResult> {
+    this.requireAdventureMode();
     // 在排队前捕获序号；同一画面同时发送的指令复用幂等键。
     const requestedCombatId = this.combat?.id;
     const requestedSequence = input.expectedSequence ?? this.combat?.commandSequence ?? 0;
@@ -659,12 +705,13 @@ export class GameRuntime {
       requestToPromise(tx.objectStore("snapshots").index("timelineId_seq").getAll(range) as IDBRequest<Snapshot[]>),
       requestToPromise(tx.objectStore("locations").index("worldId_timelineId").getAll([worldId, timelineId]) as IDBRequest<LocationRuntime[]>),
     ]));
-    if (!world || (events.length === 0 && (!head || (timelineId === mainTimelineId(worldId) && head.lastEventSeq === 0)))) {
+    const isRootTimeline = timelineId === mainTimelineId(worldId) || timelineId === roleplayTimelineId(worldId);
+    if (!world || (events.length === 0 && (!head || (isRootTimeline && head.lastEventSeq === 0)))) {
       return null;
     }
     if (timeline ? timeline.worldId !== worldId : timelineId !== mainTimelineId(worldId)) return null;
     const definition = normalizeWorldDefinition(world);
-    GameRuntime.assertConditionsRegistered(definition);
+    if (timeline?.mode !== "roleplay") GameRuntime.assertConditionsRegistered(definition);
     const chain = new EventStore(worldId, timelineId).verifyChain(events);
     if (!chain.ok) {
       console.warn(`[worldloom] 事件链完整性校验未通过：${chain.problems.slice(0, 3).join("；")}`);
@@ -673,14 +720,14 @@ export class GameRuntime {
     if (head && head.lastEventSeq !== (tail?.seq ?? 0)) {
       console.warn("[worldloom] 状态头与事件日志不一致，请检查存档完整性后再继续游玩。");
     }
-    const { state, snapshot } = await restoreTimelineState({ world: definition, timelineId, events, snapshots, head });
+    const { state, snapshot } = await restoreTimelineState({ world: definition, timelineId, events, snapshots, head, mode: timeline?.mode });
     adoptCachedStaticLocationIds(state, definition, cachedLocations, snapshot?.state.locations);
     // v5 的投影曾被同 ID 的其他时间线覆盖，只有完整回放才能补齐缺失记录。
     const needsEntityCacheRebuild = !!head
       && head.entityCacheVersion !== ENTITY_CACHE_VERSION
       && head.lastEventSeq === (tail?.seq ?? 0)
       && chain.ok;
-    return new GameRuntime(state, timelineWriteFence(head, tail), needsEntityCacheRebuild, chain.ok);
+    return new GameRuntime(state, timelineWriteFence(head, tail), needsEntityCacheRebuild, chain.ok, timeline?.mode);
   }
 
   get committedFence(): Readonly<TimelineWriteFence> {
@@ -711,8 +758,71 @@ export class GameRuntime {
     return [...this.lastRolls];
   }
 
+  /** 将玩家台词和叙事原子归档，同时保留时间线序号用于存档与分支。 */
+  async submitRoleplay(input: SubmitRoleplayInput): Promise<NarrativeEntry> {
+    if (this.mode !== "roleplay") throw new ActionRejectedError("precondition_failed", "当前时间线不是纯角色扮演模式");
+    return this.enqueue(async () => {
+      input.signal?.throwIfAborted();
+      const player = this.getPlayer();
+      if (!player) throw new ActionRejectedError("actor_not_found", "角色扮演时间线缺少玩家角色");
+      const actionId = `roleplay-${input.turnId}`;
+      const [priorEvent] = await this.eventStore.findByActionId(actionId);
+      input.signal?.throwIfAborted();
+      if (priorEvent) {
+        const entries = await narrativeHistoryRepository.byIndex("timelineId_seq", [this.timelineId, priorEvent.seq]);
+        input.signal?.throwIfAborted();
+        const saved = entries.find((entry) => entry.eventIds.includes(priorEvent.id));
+        if (saved) return saved;
+        throw new Error("这条角色扮演记录缺少叙事，请检查存档完整性");
+      }
+
+      const previous = this.state;
+      if (input.expectedSeq !== undefined && input.expectedSeq !== previous.lastEventSeq) throw new StaleRoleplayError();
+      const playerMessage = input.playerMessage.trim();
+      const narration = input.narration.trim();
+      const dialogue = input.dialogue.filter((line) => (
+        previous.characters.get(line.characterId)?.kind === "npc" && line.text.trim().length > 0
+      ));
+      if (!input.turnId || input.turnId === "opening" || input.turnId === "startup" || !playerMessage || playerMessage.length > MAX_ROLEPLAY_MESSAGE_LENGTH || (!narration && dialogue.length === 0)) {
+        throw new ActionRejectedError("invalid_parameters", "角色扮演需要有效的玩家输入和叙事回应");
+      }
+      const createdAt = Date.now();
+      const action: GameAction = {
+        id: actionId, turnId: input.turnId, type: "roleplay", actorId: player.id,
+        targetIds: [], parameters: {}, source: "player", createdAt, rulesetVersion: previous.rulesetVersion,
+      };
+      const proposed: ProposedEvent = {
+        type: "ROLEPLAY_TURN_RECORDED", payload: { playerMessage }, reason: "归档角色扮演对话", importance: "C",
+      };
+      const seq = previous.lastEventSeq + 1;
+      const event = this.toGameEvent(proposed, action, previous.worldTime, seq);
+      const locationId = previous.world.locations.find((location) => location.id === input.locationId)?.id;
+      const entry: NarrativeEntry = {
+        id: uuid(), worldId: this.worldId, timelineId: this.timelineId, turnId: input.turnId,
+        seq, playerMessage, narration, dialogue, locationId, sceneTitle: input.sceneTitle?.trim() || undefined,
+        eventIds: [event.id], eventTypes: [event.type], createdAt,
+      };
+      const draft = { ...previous, lastEventSeq: seq };
+      this.transaction.swapState(draft);
+      try {
+        await this.transaction.commit(action, [event], {
+          since: previous,
+          narrative: entry,
+          signal: input.signal,
+        });
+      } catch (error) {
+        this.transaction.swapState(previous);
+        if (error instanceof TimelineConflictError) throw new StaleRoleplayError();
+        throw describeCommitError(error);
+      }
+      this.state = draft;
+      return entry;
+    });
+  }
+
   /** 提交行动（幂等：同一 actionId 重复提交返回既有结果；调用经串行化闸门） */
   async submit(input: SubmitActionInput): Promise<CommitResult> {
+    this.requireAdventureMode();
     return this.enqueue(() => this.submitLocked(input));
   }
 
@@ -818,6 +928,7 @@ export class GameRuntime {
 
   /** 整理奖励是零耗时的系统事务，不能经过 AI 的逐条容错归约。 */
   async resolveLoot(input: ResolveLootInput & { actionId?: string }): Promise<CommitResult> {
+    this.requireAdventureMode();
     return this.enqueue(async () => {
       const selection = {
         kind: input.kind, all: input.all === true,
@@ -881,6 +992,7 @@ export class GameRuntime {
    * - afterCommit 钩子失败 → 现有 try/catch 隔离。
    */
   async submitProposals(input: SubmitProposalsInput): Promise<CommitResult> {
+    this.requireAdventureMode();
     return this.enqueue(() => this.submitProposalsLocked(input));
   }
 
@@ -1160,7 +1272,7 @@ export class GameRuntime {
       payload: proposed.payload,
       occurredAt,
       sourceActionId: action.id,
-      countsAsPlayerTurn: !["spawn_character", "system_batch", "ai_proposal_batch", "god_director", "start_combat", "derive", "learn_initial_skills"].includes(action.type),
+      countsAsPlayerTurn: !["spawn_character", "system_batch", "ai_proposal_batch", "god_director", "start_combat", "derive", "learn_initial_skills", "roleplay"].includes(action.type),
       rulesetVersion: action.rulesetVersion,
       importance: proposed.importance,
     };

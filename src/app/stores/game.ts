@@ -8,14 +8,14 @@ import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { GameRuntime, ActionRejectedError } from "@/modules/engine/turn-pipeline";
 import type { PromiseRecord } from "@/types";
-import { mainTimelineId } from "@/db/repositories/timelines-repository";
+import { mainTimelineId, roleplayTimelineId, timelinesRepository } from "@/db/repositories/timelines-repository";
 import { narrativeHistoryRepository } from "@/db/repositories/narrative-history-repository";
 import { eventsRepository } from "@/db/repositories/events-repository";
-import { timelinesRepository } from "@/db/repositories/timelines-repository";
 import { worldsRepository } from "@/db/repositories/worlds-repository";
 import { applyGodOperation, type GodOperation } from "@/modules/god/god-director";
 import { deepClone } from "@/db/clone";
 import { TimelineConflictError } from "@/db/timeline-write-fence";
+import { uuid } from "@/utils/uuid";
 import { memoryService } from "@/modules/memory/memory-service";
 import { manageMemoriesWithAi } from "@/modules/memory/ai-memory-manager";
 import { resolveMemoryPreset } from "@/modules/memory/memory-settings";
@@ -28,6 +28,8 @@ import { stableStringify } from "@/utils/stable-stringify";
 import { AgentBudget } from "@/modules/ai/agent-runtime";
 
 import { resolveAiConfigForWorld } from "@/modules/ai/ai-config-resolver";
+import { generateRoleplay } from "@/modules/ai/roleplay-service";
+import { MAX_ROLEPLAY_MESSAGE_LENGTH } from "@/config/engine-constants";
 import { toAiError } from "@/modules/ai/error-classifier";
 import { resolveApiKey } from "@/modules/ai/secure-config";
 import { loadUsageReport, type UsageReport } from "@/modules/ai/usage-service";
@@ -66,6 +68,8 @@ export const useGameStore = defineStore("game", () => {
   const lastAction = ref<{ type: string; parameters: Record<string, unknown>; targetIds: string[] } | null>(null);
   const lastError = ref<string | null>(null);
   const ready = ref(false);
+  const isRoleplay = ref(false);
+  const roleplayGenerating = ref(false);
   const endingId = ref<string | null>(null);
   /** 运行时由 AI 新增的地点 id（LOCATION_ADDED 归约产物；地图页据此标注「AI 生成」） */
   const dynamicLocationIds = ref<string[]>([]);
@@ -84,8 +88,14 @@ export const useGameStore = defineStore("game", () => {
   let aiConfig: AiConfig | null = null;
   let sessionController = new AbortController();
   let loadingSession: { worldId: string; timelineId: string; task: Promise<void> } | undefined;
+  let roleplayController: AbortController | undefined;
+  let roleplayCommit: Promise<NarrativeEntry> | undefined;
   const summaryTasks = new Set<string>();
   const memoryMaintenanceInFlight = new Set<string>();
+
+  function getAdventureRuntime(): GameRuntime | null {
+    return isRoleplay.value ? null : runtime;
+  }
 
   async function correctRuntimeFailures(turnId: string | undefined, issues: RuntimeFailureIssue[], budget?: AgentBudget, signal?: AbortSignal): Promise<void> {
     const current = runtime;
@@ -126,7 +136,7 @@ export const useGameStore = defineStore("game", () => {
     submitting,
     lastAction,
     lastError,
-    getRuntime: () => runtime,
+    getRuntime: getAdventureRuntime,
     applySnapshot,
     generateNarration: (events, turnId, opts) => generateNarration(events, turnId, opts),
     correctRuntimeFailures,
@@ -141,7 +151,7 @@ export const useGameStore = defineStore("game", () => {
     rejectProposal,
     rejectAllProposals,
   } = useGameProposals({
-    getRuntime: () => runtime,
+    getRuntime: getAdventureRuntime,
     submitting,
     getSessionSignal: () => sessionController.signal,
     inCombat,
@@ -284,7 +294,7 @@ export const useGameStore = defineStore("game", () => {
     inCombat,
     submitting,
     lastError,
-    getRuntime: () => runtime,
+    getRuntime: getAdventureRuntime,
     getAiConfig: () => aiConfig,
     getSessionSignal: () => sessionController.signal,
     lastAction,
@@ -383,12 +393,12 @@ export const useGameStore = defineStore("game", () => {
   }
 
   const {
-    generating,
+    generating: adventureGenerating,
     generationPreview,
     canRetryNarration,
     generateNarration,
     retryNarration,
-    stopGeneration,
+    stopGeneration: stopAdventureGeneration,
     resetNarration,
   } = useGameNarrative({
     world,
@@ -396,7 +406,7 @@ export const useGameStore = defineStore("game", () => {
     revision,
     submitting,
     lastAction,
-    getRuntime: () => runtime,
+    getRuntime: getAdventureRuntime,
     getAiConfig: () => aiConfig,
     getSessionSignal: () => sessionController.signal,
     refreshUsage,
@@ -404,6 +414,13 @@ export const useGameStore = defineStore("game", () => {
     landProposals,
     maybeCreateSummary,
   });
+
+  const generating = computed(() => isRoleplay.value ? roleplayGenerating.value : adventureGenerating.value);
+
+  function stopGeneration(): void {
+    if (isRoleplay.value) roleplayController?.abort(new DOMException("已停止生成。", "AbortError"));
+    else stopAdventureGeneration();
+  }
 
   let turnSeq = 0;
 
@@ -435,7 +452,7 @@ export const useGameStore = defineStore("game", () => {
     if (loadingSession?.worldId === id && loadingSession.timelineId === tl) return loadingSession.task;
     if (ready.value && runtime?.worldId === id && runtime.timelineId === tl) {
       // The memory page may have changed the shared index's active scope.
-      return memoryService.load(id, tl);
+      return isRoleplay.value ? Promise.resolve() : memoryService.load(id, tl);
     }
     reset();
     loading.value = true;
@@ -447,24 +464,30 @@ export const useGameStore = defineStore("game", () => {
 
   async function loadGame(id: string, tl: string, signal: AbortSignal): Promise<void> {
     try {
+      // Finish an already-started write before taking a new snapshot of this timeline.
+      if (roleplayCommit) await roleplayCommit.catch(() => undefined);
+      if (signal.aborted) return;
       const [definition, meta] = await Promise.all([
         worldsRepository.get(id),
         timelinesRepository.get(tl),
       ]);
       if (signal.aborted) return;
       if (!definition) throw new Error(`世界不存在：${id}`);
-      if (tl !== mainTimelineId(id) && (!meta || meta.worldId !== id)) throw new Error("所选时间线不存在或不属于此世界");
-      if (meta && meta.worldId !== id) throw new Error("所选时间线不属于此世界");
+      const mainId = mainTimelineId(id);
+      const roleplayId = roleplayTimelineId(id);
+      if ((meta && meta.worldId !== id) || (!meta && tl !== mainId && tl !== roleplayId)) {
+        throw new Error("所选时间线不存在或不属于此世界");
+      }
 
       let loaded = await GameRuntime.load(id, tl);
       if (signal.aborted) return;
       if (!loaded) {
-        if (tl !== mainTimelineId(id)) throw new Error("所选时间线没有可恢复的游戏进度");
+        if (tl !== mainId && tl !== roleplayId) throw new Error("所选时间线没有可恢复的游戏进度");
         loaded = await GameRuntime.startNewGame(definition, {
           name: "旅者",
           startLocationId: definition.locations.find((l) => l.discoveredByDefault)?.id ?? definition.locations[0]?.id,
           startingGold: 100,
-        }, { requireExistingWorld: true });
+        }, { requireExistingWorld: true, mode: tl === roleplayId ? "roleplay" : undefined });
         if (signal.aborted) return;
       }
       const activeRuntime = loaded;
@@ -478,12 +501,15 @@ export const useGameStore = defineStore("game", () => {
         }
         if (signal.aborted) return;
       }
-      const [activeConfig, history] = await Promise.all([
+      const [activeConfig, loadedHistory] = await Promise.all([
         resolveAiConfigForWorld(id),
         narrativeHistoryRepository.byTimeline(tl),
-        memoryService.load(id, tl),
+        activeRuntime.mode !== "roleplay" ? memoryService.load(id, tl) : undefined,
       ]);
       if (signal.aborted) return;
+      const history = activeRuntime.mode === "roleplay"
+        ? loadedHistory.filter((entry) => entry.seq <= activeRuntime.getState().lastEventSeq)
+        : loadedHistory;
 
       if (history.length === 0 && definition.intro?.openingNarration) {
         const opening: NarrativeEntry = {
@@ -504,12 +530,19 @@ export const useGameStore = defineStore("game", () => {
       }
 
       runtime = activeRuntime;
+      isRoleplay.value = activeRuntime.mode === "roleplay";
       worldId.value = id;
       timelineId.value = tl;
       setActivePluginWorld(id);
       aiConfig = activeConfig;
       aiEnabled.value = !!activeConfig;
       entries.value = history;
+      if (isRoleplay.value) {
+        applySnapshot();
+        await refreshUsage();
+        if (!signal.aborted) ready.value = true;
+        return;
+      }
       activeRuntime.onAfterCommit(async (events) => {
         if (signal.aborted || runtime !== activeRuntime) return;
         const config = aiConfig;
@@ -607,8 +640,82 @@ export const useGameStore = defineStore("game", () => {
     }
   }
 
-  async function submitAction(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<ActionResult> {
+  async function submitRoleplay(message: string): Promise<ActionResult> {
     const current = runtime;
+    if (!current || !ready.value || !isRoleplay.value || !player.value) {
+      return { ok: false, error: "纯角色扮演场景尚未就绪" };
+    }
+    if (roleplayController) return { ok: false, error: "上一条剧情仍在处理，请稍候" };
+    const playerMessage = message.trim();
+    if (!playerMessage) return { ok: false, error: "请输入角色的台词或动作" };
+    if (playerMessage.length > MAX_ROLEPLAY_MESSAGE_LENGTH) {
+      return { ok: false, error: `台词和动作最多 ${MAX_ROLEPLAY_MESSAGE_LENGTH} 字` };
+    }
+
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, sessionController.signal]);
+    const config = aiConfig;
+    const state = current.getState();
+    const expectedSeq = state.lastEventSeq;
+    const turnId = uuid();
+    let commit: Promise<NarrativeEntry> | undefined;
+    roleplayController = controller;
+    roleplayGenerating.value = true;
+    lastError.value = null;
+    try {
+      const { narration, dialogue, locationId, sceneTitle, source } = await generateRoleplay({
+        state, turnId, message: playerMessage, config, history: entries.value, signal,
+      });
+      signal.throwIfAborted();
+
+      submitting.value = true;
+      roleplayGenerating.value = false;
+      commit = current.submitRoleplay({ turnId, playerMessage, narration, dialogue, locationId, sceneTitle, expectedSeq, signal });
+      roleplayCommit = commit;
+      const entry = await commit;
+      if (!signal.aborted && runtime === current) {
+        entries.value = [...entries.value, entry];
+        lastEventSeq.value = entry.seq;
+        revision.value += 1;
+        if (config && source === "local") useToast().show("AI 未能接续场景，本轮使用本地叙事。", "warning");
+      }
+      return { ok: true, narration: entry.narration, events: entry.eventTypes };
+    } catch (error) {
+      if (signal.aborted) return { ok: false, error: "已停止生成。" };
+      const message = (error as Error).message || "无法保存本轮剧情";
+      if (runtime === current) {
+        lastError.value = message;
+        if (error instanceof TimelineConflictError) {
+          try {
+            const latest = await GameRuntime.load(current.worldId, current.timelineId);
+            const history = await narrativeHistoryRepository.byTimeline(current.timelineId);
+            if (latest && !signal.aborted && runtime === current) {
+              runtime = latest;
+              entries.value = history.filter((entry) => entry.seq <= latest.getState().lastEventSeq);
+              applySnapshot();
+              return { ok: false, error: "场景已更新，请重新发送这条消息。" };
+            }
+          } catch (reloadError) {
+            console.warn("[worldloom] 重新读取角色扮演记录失败：", reloadError);
+            return { ok: false, error: "无法重新读取剧情，请刷新后再试。" };
+          }
+        }
+      }
+      return { ok: false, error: message };
+    } finally {
+      if (commit && roleplayCommit === commit) roleplayCommit = undefined;
+      if (roleplayController === controller) {
+        roleplayController = undefined;
+        roleplayGenerating.value = false;
+        submitting.value = false;
+        if (config) void refreshUsage();
+      }
+    }
+  }
+
+  async function submitAction(type: string, parameters: Record<string, unknown> = {}, targetIds: string[] = []): Promise<ActionResult> {
+    if (isRoleplay.value) return { ok: false, error: "请在纯角色扮演窗口输入台词或动作" };
+    const current = getAdventureRuntime();
     const actorId = player.value?.id;
     if (!current || !ready.value || !actorId) return { ok: false, error: "游戏尚未就绪" };
     if (inCombat.value) return { ok: false, error: "战斗进行中，请在战斗页面下达指令" };
@@ -705,6 +812,9 @@ export const useGameStore = defineStore("game", () => {
     loadingSession = undefined;
     runtime = null;
     resetNarration();
+    roleplayController = undefined;
+    roleplayGenerating.value = false;
+    isRoleplay.value = false;
     aiConfig = null;
     aiEnabled.value = false;
     lastAction.value = null;
@@ -763,6 +873,7 @@ export const useGameStore = defineStore("game", () => {
     lastError,
     aiEnabled,
     isReady,
+    isRoleplay,
     playerLocation,
     partyMembers,
     recruitableNpcs,
@@ -797,6 +908,7 @@ export const useGameStore = defineStore("game", () => {
     updateWorldDefinition,
     directWorld,
     submitAction,
+    submitRoleplay,
     confirmProposal,
     rejectProposal,
     rejectAllProposals,

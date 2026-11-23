@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory, createWebHashHistory, type RouteRecordRaw } from "vue-router";
+import { mainTimelineId, roleplayTimelineId, timelinesRepository } from "@/db/repositories/timelines-repository";
 
 /**
  * 路由表：游戏内子页面（角色/背包/任务/地图/关系/日志/记忆）与调试面板
@@ -158,6 +159,19 @@ router.beforeEach((to, from) => {
       typeof from.query.timeline === "string" && to.query.timeline === undefined) {
     return { path: to.path, query: { ...to.query, timeline: from.query.timeline }, hash: to.hash, replace: true };
   }
+});
+
+router.beforeEach(async (to) => {
+  const { worldId } = to.params;
+  const { timeline } = to.query;
+  if (to.name === "game" || !to.path.startsWith("/game/") || typeof worldId !== "string" ||
+      typeof timeline !== "string" || !timeline || timeline === mainTimelineId(worldId)) return;
+
+  if (timeline !== roleplayTimelineId(worldId)) {
+    const meta = await timelinesRepository.get(timeline);
+    if (meta?.worldId !== worldId || meta.mode !== "roleplay") return;
+  }
+  return { name: "game", params: { worldId }, query: to.query, replace: true };
 });
 
 const BASE_TITLE = "Worldloom Engine";

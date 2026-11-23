@@ -263,7 +263,8 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   const world = collected.world;
   if (!world) throw new Error(`世界不存在：${worldId}`);
   const timelines = collected.timelines;
-  if (!timelines.some((timeline) => timeline.id === timelineId)) throw new Error(`时间线不存在：${timelineId}`);
+  const activeTimeline = timelines.find((timeline) => timeline.id === timelineId);
+  if (!activeTimeline) throw new Error(`时间线不存在：${timelineId}`);
 
   const events = collected.events;
   const memories = collected.memories;
@@ -277,6 +278,7 @@ export async function collectSaveFile(worldId: WorldId, timelineId: TimelineId):
   const { state } = await restoreTimelineState({
     world,
     timelineId,
+    mode: activeTimeline.mode,
     events: timelineEvents,
     snapshots: timelineSnapshots,
     head: collected.heads.get(timelineId),
@@ -531,6 +533,7 @@ async function publishImportedWorld(
     const { state, snapshot } = await restoreTimelineState({
       world,
       timelineId: timeline.id,
+      mode: timeline.mode,
       events: eventsByTimeline.get(timeline.id) ?? [],
       snapshots: snapshots.filter((record) => record.timelineId === timeline.id),
     });

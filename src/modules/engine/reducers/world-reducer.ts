@@ -255,6 +255,7 @@ export function applyWorldEvent(state: GameState, event: GameEvent): boolean {
     }
     case "PLAYER_INTENT_DECLARED":
     case "CHARACTER_TALKED":
+    case "ROLEPLAY_TURN_RECORDED":
       // 无状态变化（叙事类事件；任务目标推导见 quest-engine）
       return true;
     case "RULESET_CHANGED": {

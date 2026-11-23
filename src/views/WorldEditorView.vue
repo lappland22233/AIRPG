@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from "vue-router";
-import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft } from "@lucide/vue";
+import { Save, Download, CheckCircle2, AlertTriangle, ArrowLeft, MessageCircle } from "@lucide/vue";
 import { Bot, Layers, ScrollText, Sparkles, Users, Wand2 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
+import { mainTimelineId, roleplayTimelineId } from "@/db/repositories/timelines-repository";
 import { deepClone } from "@/utils/clone";
 import { validateWorld, checkWorldLaunchable } from "@/modules/world";
 import {
@@ -136,10 +137,14 @@ function applyLoreCompletion(): void {
   activeSection.value = "lore";
   showSuccess("已采用世界观补全，保存后生效");
 }
-async function saveAndEnter(): Promise<void> {
+async function saveAndEnter(roleplay = false): Promise<void> {
   const source = draft.value;
   if (!source || !launchable.value?.ok) return;
-  if (await saveDraft(source) && draft.value === source && !dirty.value) await router.push(`/game/${source.id}`);
+  const saved = await saveDraft(source);
+  if (!saved || draft.value !== source || dirty.value) return;
+  const worldId = source.id;
+  const timeline = roleplay ? roleplayTimelineId(worldId) : route.query.timeline ? mainTimelineId(worldId) : undefined;
+  await router.push({ name: "game", params: { worldId }, query: { timeline } });
 }
 
 /** 最近一次生成的结果报告（逐条含丢弃原因与规范化说明） */
@@ -342,7 +347,10 @@ function exportJson(): void {
         <button class="btn btn-primary" :disabled="generating !== null || (validation ? !validation.ok : false)" @click="save">
           <Save :size="15" /> 保存
         </button>
-        <button class="btn btn-primary" :disabled="generating !== null || !launchable?.ok || pendingLore !== null" @click="saveAndEnter">保存并进入世界</button>
+        <button class="btn" :disabled="generating !== null || !launchable?.ok || pendingLore !== null" @click="saveAndEnter(true)">
+          <MessageCircle :size="15" /> 保存并进入纯角色扮演
+        </button>
+        <button class="btn btn-primary" :disabled="generating !== null || !launchable?.ok || pendingLore !== null" @click="saveAndEnter()">保存并进入世界</button>
       </div>
     </header>
 
@@ -522,7 +530,10 @@ function exportJson(): void {
 .creation-orbit { display: grid; place-items: center; flex-shrink: 0; width: 64px; height: 64px; border: 1px solid currentColor; border-radius: 50%; color: var(--accent); animation: world-pulse 1.6s ease-in-out infinite; }
 @keyframes world-pulse { 50% { transform: scale(1.08); opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .creation-orbit { animation: none; } }
-@media (max-width: 680px) { .creation-transition { flex-wrap: wrap; } .editor-actions { flex-wrap: wrap; } }
+@media (max-width: 680px) {
+  .creation-transition, .editor-bar, .editor-actions { flex-wrap: wrap; }
+  .editor-bar > .editor-actions { flex-basis: 100%; }
+}
 
 .editor {
   max-width: var(--content-max);

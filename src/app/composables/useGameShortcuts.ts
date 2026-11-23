@@ -6,6 +6,7 @@
 import { onMounted, onUnmounted, ref } from "vue";
 
 export interface GameShortcutHandlers {
+  enabled?: () => boolean;
   onNumberKey?: (index: number) => void;
   onEscape?: () => void;
   onSubmit?: () => void;
@@ -16,6 +17,7 @@ export function useGameShortcuts(handlers: GameShortcutHandlers) {
   const showHelp = ref(false);
 
   function handleKeyDown(event: KeyboardEvent): void {
+    if (handlers.enabled?.() === false) return;
     // 如果焦点在输入框或文本域内，不拦截纯数字键
     const target = event.target as HTMLElement | null;
     const isInput = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);

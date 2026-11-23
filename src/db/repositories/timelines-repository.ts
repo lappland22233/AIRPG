@@ -13,6 +13,10 @@ export function mainTimelineId(worldId: WorldId): string {
   return `${worldId}:main`;
 }
 
+export function roleplayTimelineId(worldId: WorldId): string {
+  return `${worldId}:roleplay`;
+}
+
 export class TimelinesRepository extends BaseRepository<TimelineMeta> {
   constructor() {
     super("timelines");

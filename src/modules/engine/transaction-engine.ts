@@ -5,7 +5,7 @@
  */
 
 import type { ActionId, CommitResult, GameAction, GameEvent, WorldDefinition } from "@/types";
-import type { GameStateHead, TimelineMeta } from "@/types/save";
+import type { GameStateHead, NarrativeEntry, TimelineMeta } from "@/types/save";
 import type { GameState } from "./game-state";
 import type { LocationRuntime } from "@/types/character";
 import { entityCacheKey, ENTITY_CACHE_STORES, ENTITY_CACHE_VERSION } from "@/db/entity-cache-key";
@@ -19,6 +19,14 @@ import { uuid } from "@/db/uuid";
 import { assertTimelineWrite, TIMELINE_WRITE_STORES, timelineWriteFence, TimelineConflictError, type TimelineWriteFence } from "@/db/timeline-write-fence";
 
 const WRITE_STORES: StoreName[] = [...TIMELINE_WRITE_STORES, ...ENTITY_CACHE_STORES];
+
+interface CommitOptions {
+  since?: GameState;
+  createTimeline?: TimelineMeta;
+  createWorld?: WorldDefinition;
+  narrative?: NarrativeEntry;
+  signal?: AbortSignal;
+}
 
 export class TransactionEngine {
   private state: GameState;
@@ -52,7 +60,7 @@ export class TransactionEngine {
    * 消除「每回合全量重写全部角色/任务/物品/地点」的写放大；
    * 未提供 `since` 时保持全量写入（重建/迁移场景）。
    */
-  async commit(action: GameAction, events: GameEvent[], options: { since?: GameState; createTimeline?: TimelineMeta; createWorld?: WorldDefinition } = {}): Promise<CommitResult> {
+  async commit(action: GameAction, events: GameEvent[], options: CommitOptions = {}): Promise<CommitResult> {
     // 串行化：等待前一次提交完成（oncomplete）后才开始本次事务
     const previousLock = this.commitLock;
     let releaseLock: () => void;
@@ -66,20 +74,24 @@ export class TransactionEngine {
     }
   }
 
-  private async commitInner(action: GameAction, events: GameEvent[], options: { since?: GameState; createTimeline?: TimelineMeta; createWorld?: WorldDefinition } = {}): Promise<CommitResult> {
+  private async commitInner(action: GameAction, events: GameEvent[], options: CommitOptions): Promise<CommitResult> {
     const state = this.state;
-    const since = options.since;
+    const { since, narrative, signal } = options;
+    signal?.throwIfAborted();
     if (!this.eventChainIntact) throw new Error("时间线事件日志不完整，请先检查并修复存档。");
     const revision = uuid();
     if (this.fence.headSeq !== undefined && this.fence.headSeq !== this.fence.seq) throw new TimelineConflictError();
-    const head = await runInTransaction(WRITE_STORES, "readwrite", async (tx) => {
+    const stores: StoreName[] = narrative ? [...WRITE_STORES, "narrativeHistory"] : WRITE_STORES;
+    const head = await runInTransaction(stores, "readwrite", async (tx) => {
       if (options.createWorld && await requestToPromise(tx.objectStore("worlds").getKey(state.worldId)) === undefined) {
         tx.objectStore("worlds").add(deepClone(options.createWorld));
       }
       const existing = await assertTimelineWrite(tx, state.worldId, state.timelineId, this.fence, !!options.createTimeline);
+      signal?.throwIfAborted();
       if (options.createTimeline) tx.objectStore("timelines").put(options.createTimeline);
       const eventStore = tx.objectStore("events");
       for (const event of events) eventStore.add(deepClone(event));
+      if (narrative) tx.objectStore("narrativeHistory").add(deepClone(narrative));
       if (!since || existing?.entityCacheVersion !== ENTITY_CACHE_VERSION) {
         await replaceEntityCache(tx, state);
       } else {

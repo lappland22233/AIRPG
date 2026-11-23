@@ -46,6 +46,7 @@ const pendingRepair = ref<RepairPlan | null>(null);
 const repairing = ref(false);
 
 const selectedTimeline = computed(() => timelines.value.find((t) => t.meta.id === selectedTimelineId.value) ?? null);
+const selectedRoleplay = computed(() => selectedTimeline.value?.meta.mode === "roleplay");
 const triggerLabels: Record<string, string> = {
   periodic: "周期",
   quest_major: "任务节点",
@@ -186,8 +187,8 @@ async function doRepair(): Promise<void> {
 async function confirmRepair(): Promise<void> {
   const plan = pendingRepair.value;
   const worldId = selectedWorldId.value;
-  const timelineId = selectedTimelineId.value;
-  if (!plan || !worldId || plan.timelineId !== timelineId) return;
+  if (!plan || !worldId || plan.timelineId !== selectedTimelineId.value) return;
+  const timelineId = plan.timelineId;
   repairing.value = true;
   try {
     // 备份失败必须中止：修复会不可逆删除事件与快照
@@ -195,7 +196,7 @@ async function confirmRepair(): Promise<void> {
     const worldName = worlds.value.find((w) => w.id === worldId)?.name ?? "world";
     downloadJson(`${worldName}-${timelineId}-repair-backup.json`, json);
     const report = await saveService.repair(worldId, timelineId);
-    if (game.timelineId === timelineId && report.repaired?.removedEvents) game.reset();
+    if (report.repaired?.removedEvents) invalidateLoadedTimeline(worldId, timelineId);
     diagnostics.value = report;
     pendingRepair.value = null;
     showSuccess(
@@ -234,10 +235,14 @@ async function confirmRollback(): Promise<void> {
   if (seq === null || !worldId || !timelineId) return;
   await run(async () => {
     const result = await saveService.rollback(worldId, timelineId, seq);
-    if (game.timelineId === timelineId) game.reset();
+    invalidateLoadedTimeline(worldId, timelineId);
     const proposals = result.removedProposals ?? 0;
     return `已回档到 seq ${result.restoredSeq}（删除 ${result.removedEvents} 个事件${proposals > 0 ? `、清理 ${proposals} 条待确认提议` : ""}）`;
   });
+}
+
+function invalidateLoadedTimeline(worldId: string, timelineId: string): void {
+  if (game.worldId === worldId && game.timelineId === timelineId) game.reset();
 }
 
 function downloadJson(filename: string, text: string): void {
@@ -326,17 +331,17 @@ async function confirmImport(): Promise<void> {
             @click="selectTimeline(row.meta.id)"
           >
             <div class="tl-head">
-              <span class="chip" :class="row.isMain ? 'chip-accent' : 'chip-info'">
-                {{ row.isMain ? "主时间线" : "分支" }}
+              <span class="chip" :class="row.isMain || row.meta.mode === 'roleplay' ? 'chip-accent' : 'chip-info'">
+                {{ row.meta.mode === "roleplay" ? "纯角色扮演" : row.isMain ? "主时间线" : "分支" }}
               </span>
-              <span class="tl-label">{{ row.meta.label ?? row.meta.id }}</span>
+              <span v-if="row.meta.mode !== 'roleplay' || (row.meta.label && row.meta.label !== '纯角色扮演')" class="tl-label">{{ row.meta.label ?? row.meta.id }}</span>
             </div>
             <div class="tl-meta">
-              <span>回合 {{ row.turnCount }}</span>
+              <span v-if="row.meta.mode !== 'roleplay'">回合 {{ row.turnCount }}</span>
               <span>事件 {{ row.eventCount }}</span>
               <span v-if="row.meta.parentTimelineId">分支自 seq {{ row.meta.branchFromSeq }}</span>
             </div>
-            <div v-if="row.summary" class="tl-summary">
+            <div v-if="row.summary && row.meta.mode !== 'roleplay'" class="tl-summary">
               <span v-if="row.summary.locationName" class="summary-pill"><MapPin :size="12" /> {{ row.summary.locationName }}</span>
               <span v-if="row.summary.playerLevel" class="summary-pill">Lv{{ row.summary.playerLevel }}<template v-if="row.summary.playerMaxHp"> · {{ Math.round((row.summary.playerHp ?? 0) / row.summary.playerMaxHp * 100) }}% 生命</template></span>
               <span v-if="row.summary.activeQuestsCount" class="summary-pill"><ScrollText :size="12" /> {{ row.summary.activeQuestsCount }} 个进行中任务</span>
@@ -348,10 +353,13 @@ async function confirmImport(): Promise<void> {
       <section v-if="selectedTimeline" class="detail panel">
         <div class="detail-head">
           <div>
-            <h2>{{ selectedTimeline.meta.label ?? selectedTimeline.meta.id }}</h2>
+            <h2>{{ selectedTimeline.meta.label ?? (selectedRoleplay ? "纯角色扮演" : selectedTimeline.meta.id) }}</h2>
             <p class="hint">
-              当前 seq {{ selectedHead?.lastEventSeq ?? 0 }} · 回合 {{ selectedHead?.turnCount ?? 0 }} ·
-              世界时间 {{ selectedHead?.worldTime ?? 0 }} · 规则版本 v{{ selectedHead?.rulesetVersion ?? "-" }}
+              当前 seq {{ selectedHead?.lastEventSeq ?? 0 }}
+              <template v-if="!selectedRoleplay">
+                · 回合 {{ selectedHead?.turnCount ?? 0 }} · 世界时间 {{ selectedHead?.worldTime ?? 0 }}
+                · 规则版本 v{{ selectedHead?.rulesetVersion ?? "-" }}
+              </template>
             </p>
           </div>
           <div class="detail-actions">
@@ -399,9 +407,9 @@ async function confirmImport(): Promise<void> {
           <thead>
             <tr>
               <th>seq</th>
-              <th>回合</th>
+              <th v-if="!selectedRoleplay">回合</th>
               <th>触发</th>
-              <th>规则版本</th>
+              <th v-if="!selectedRoleplay">规则版本</th>
               <th>创建时间</th>
               <th></th>
             </tr>
@@ -409,9 +417,9 @@ async function confirmImport(): Promise<void> {
           <tbody>
             <tr v-for="s in snapshots" :key="s.id">
               <td>{{ s.seq }}</td>
-              <td>{{ s.turnCount }}</td>
+              <td v-if="!selectedRoleplay">{{ s.turnCount }}</td>
               <td><span class="chip">{{ triggerLabels[s.trigger] ?? s.trigger }}</span></td>
-              <td>v{{ s.rulesetVersion }}</td>
+              <td v-if="!selectedRoleplay">v{{ s.rulesetVersion }}</td>
               <td>{{ formatTime(s.createdAt) }}</td>
               <td class="row-actions">
                 <button class="btn btn-ghost btn-sm" :disabled="busy" @click="requestRollback(s.seq)">
@@ -423,7 +431,9 @@ async function confirmImport(): Promise<void> {
               </td>
             </tr>
             <tr v-if="snapshots.length === 0">
-              <td colspan="6" class="hint">尚无快照。手动创建或完成 25 回合后自动生成。</td>
+              <td :colspan="selectedRoleplay ? 4 : 6" class="hint">
+                {{ selectedRoleplay ? "尚无快照。可手动创建。" : "尚无快照。手动创建或完成 25 回合后自动生成。" }}
+              </td>
             </tr>
           </tbody>
         </table>

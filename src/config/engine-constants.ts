@@ -78,3 +78,4 @@ export const ENGINE_CONSTANTS = {
 
 export type EngineConstants = typeof ENGINE_CONSTANTS;
 
+export const MAX_ROLEPLAY_MESSAGE_LENGTH = 2000;

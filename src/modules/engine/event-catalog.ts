@@ -4,6 +4,7 @@
  */
 
 import type { EventPermissionTier, GameEvent, Importance, JsonSchema } from "@/types";
+import { MAX_ROLEPLAY_MESSAGE_LENGTH } from "@/config/engine-constants";
 import { SKILL_EVENT_TYPES, SKILL_STATUS_EVENT_TYPES } from "./skill-events";
 import { LOOT_EVENT_TYPES } from "./loot-events";
 
@@ -37,6 +38,14 @@ export const CORE_EVENT_TYPES: EventTypeDefinition[] = [
   ...SKILL_EVENT_TYPES,
   ...SKILL_STATUS_EVENT_TYPES,
   ...LOOT_EVENT_TYPES,
+  {
+    type: "ROLEPLAY_TURN_RECORDED",
+    description: "纯角色扮演对话归档",
+    payloadSchema: object({ playerMessage: { type: "string", minLength: 1, maxLength: MAX_ROLEPLAY_MESSAGE_LENGTH } }, ["playerMessage"]),
+    importance: "C",
+    defaultTier: "restricted",
+    systemOnly: true,
+  },
   {
     type: "PLAYER_INTENT_DECLARED",
     description: "玩家声明尝试的行动；仅记录意图，不代表行动成功，不可由 AI 代写",

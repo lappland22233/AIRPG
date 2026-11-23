@@ -123,17 +123,21 @@ function jsonCalls(content: string): { calls: ToolCall[]; content: string } {
 export async function runAgent(input: {
   adapter: AiProviderAdapter; config: AiConfig; task: AiTextTask;
   scope: { worldId: string; timelineId: string; turnId: string };
-  messages: ChatMessage[]; tools: AgentToolset; budget: AgentBudget; signal?: AbortSignal;
+  messages: ChatMessage[]; tools?: AgentToolset; budget: AgentBudget; signal?: AbortSignal;
   validateFinal?: (content: string) => unknown;
   promptVersion: string; maxTokens?: number; onDelta?: (delta: string) => void; agentKey?: string; reserveRequests?: number;
 }): Promise<{ content: string; logs: RequestLog[]; messages: ChatMessage[] }> {
   const { config, task, budget, tools } = input;
   const model = modelNameForTask(config, task);
   const capabilityKey = `${config.apiBaseUrl}|${model}`;
-  let native = config.modelProfile.supportsTools !== false && nativeCapabilities.get(capabilityKey) !== false;
+  let native = !!tools && config.modelProfile.supportsTools !== false && nativeCapabilities.get(capabilityKey) !== false;
   let messages: ChatMessage[] = [];
   const setMessages = () => {
     const conversation = (messages.length ? messages : input.messages).filter(m => !(m.role === "system" && m.content.startsWith(PROTOCOL_MARKER)));
+    if (!tools) {
+      messages = conversation;
+      return;
+    }
     const normalized = native ? conversation : conversation.map((m): ChatMessage => m.role === "tool"
       ? { role: "user", content: JSON.stringify({ toolResults: [{ id: m.tool_call_id, result: m.content }] }) }
       : m.tool_calls ? { role: "assistant", content: JSON.stringify({ toolCalls: m.tool_calls.map(c => ({ id: c.id, name: c.function.name, arguments: c.function.arguments })) }) } : m);
@@ -149,12 +153,12 @@ export async function runAgent(input: {
   for (;;) {
     budget.check(input.signal);
     const maxTokens = input.maxTokens ?? maxOutputTokensForTask(config, task);
-    const inputTokens = estimateTokens(stableStringify({ messages, tools: native ? tools.definitions : [] }));
+    const inputTokens = estimateTokens(stableStringify({ messages, tools: native ? tools?.definitions : [] }));
     const contextWindow = config.modelProfile.contextWindow ?? 32000;
     if (inputTokens + maxTokens > contextWindow) throw new AiServiceError("context_overflow", "Agent 上下文超限，请减少查询范围或缩短世界核心设定");
     const step = budget.claim(task, inputTokens, maxTokens, input.signal, input.agentKey, input.reserveRequests);
     const request: AdapterChatRequest = {
-      model, messages: structuredClone(messages), tools: native ? tools.definitions : undefined,
+      model, messages: structuredClone(messages), tools: native ? tools?.definitions : undefined,
       temperature: config.temperature, topP: config.topP, reasoningEffort: reasoningEffortForTask(config, task),
       maxTokens, jsonMode: config.jsonMode, stream: false, extraParams: config.extraParams,
       cacheParams: cacheParamsFor(config.cacheConfig), apiKey: resolveApiKey(config), baseUrl: config.apiBaseUrl,
@@ -215,6 +219,7 @@ export async function runAgent(input: {
     budget.account(usage, inputTokens + maxTokens);
     if (usage) providerCacheTracker.record(usage);
     if (!error && !calls.length && result) calls = jsonCalls(result.content).calls;
+    if (!error && calls.length && !tools) error = new AiServiceError("schema_violation", "当前阶段不接受工具调用");
     const log = await writeRequestLog({
       ...input.scope, providerId: config.providerName, modelName: model,
       promptVersion: input.promptVersion, channel: task === "npcAgency" ? "npc-agency" : task as RequestLog["channel"],
@@ -259,6 +264,7 @@ export async function runAgent(input: {
         return { content: parsed.content, logs, messages };
       }
     }
+    if (!tools) throw new AiServiceError("schema_violation", "当前阶段不接受工具调用");
     if (calls.length > budget.limits.maxToolCalls - budget.tools) budget.fail();
     const ids = new Set<string>();
     for (const call of calls) {

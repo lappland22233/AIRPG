@@ -10,6 +10,7 @@ import {
   Trash2,
   Download,
   Play,
+  MessageCircle,
   MapPin,
   ScrollText,
   Package,
@@ -18,6 +19,7 @@ import {
 } from "@lucide/vue";
 import { useWorldStore } from "@/app/stores/world";
 import { useToast } from "@/app/composables/useToast";
+import { roleplayTimelineId } from "@/db/repositories/timelines-repository";
 import { listTemplates } from "@/modules/world";
 import type { WorldDefinition, WorldStyle } from "@/types";
 import PageHeader from "@/components/common/PageHeader.vue";
@@ -210,6 +212,9 @@ async function confirmDelete(): Promise<void> {
               <button class="btn btn-primary btn-sm" @click="router.push(`/game/${world.id}`)">
                 <Play :size="14" /> 继续冒险
               </button>
+              <RouterLink class="btn btn-sm" :to="{ name: 'game', params: { worldId: world.id }, query: { timeline: roleplayTimelineId(world.id) } }">
+                <MessageCircle :size="14" /> 纯角色扮演
+              </RouterLink>
               <button class="btn btn-sm" @click="router.push(`/worlds/${world.id}/edit`)">
                 <Pencil :size="14" /> 编辑
               </button>

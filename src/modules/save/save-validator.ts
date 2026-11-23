@@ -14,6 +14,7 @@
 import type { GameEvent } from "@/types/events";
 import type { Checksum, ImportValidation, SaveFile } from "@/types/save";
 import { checksumTaggedOf, compareChecksums, isStoredChecksum } from "@/db/checksum";
+import { mainTimelineId, roleplayTimelineId } from "@/db/repositories/timelines-repository";
 import { validateWorld } from "@/modules/world";
 import { applyEvents, createEmptyState, deserializeState } from "@/modules/engine/game-state";
 import { instantiateQuests } from "@/modules/engine/quest-engine";
@@ -29,6 +30,22 @@ export interface ValidateOutcome {
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
+}
+
+function hasRoleplayRoster(events: GameEvent[]): boolean {
+  const characterIds = new Set<string>();
+  let playerCount = 0;
+  for (const event of events) {
+    if (event.type !== "CHARACTER_SPAWNED") continue;
+    const character = event.payload?.character;
+    if (event.turnId !== "startup" || event.seq !== characterIds.size + 1 || !isObject(character) ||
+      typeof character.id !== "string" || characterIds.has(character.id) || (character.kind !== "player" && character.kind !== "npc")) {
+      return false;
+    }
+    characterIds.add(character.id);
+    if (character.kind === "player") playerCount += 1;
+  }
+  return playerCount === 1;
 }
 
 /**
@@ -115,8 +132,23 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
   }
 
   // ---- 步骤 6：事件链完整性 + 时间线归属 ----
-  const timelineIds = new Set(save.timelines.map((t) => t.id));
+  const timelineIds = new Set<string>();
+  const roleplayTimelineIds = new Set<string>();
+  for (const timeline of save.timelines) {
+    if (!isObject(timeline) || typeof timeline.id !== "string") {
+      errors.push("时间线记录缺少有效的 ID");
+      continue;
+    }
+    timelineIds.add(timeline.id);
+    if (timeline.mode === "roleplay") {
+      roleplayTimelineIds.add(timeline.id);
+      if (timeline.id === mainTimelineId(save.world.id)) errors.push("主时间线的玩法模式必须为规则冒险");
+    } else if (timeline.mode !== undefined || timeline.id === roleplayTimelineId(save.world.id)) {
+      errors.push(`时间线 ${timeline.id} 的玩法模式无效`);
+    }
+  }
   const byTimeline = new Map<string, GameEvent[]>();
+  const roleplayEvents = new Map<string, GameEvent>();
   const eventIds = new Set<string>();
   let duplicateIds = 0;
   for (const event of events) {
@@ -124,6 +156,14 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
     eventIds.add(event.id);
     if (!timelineIds.has(event.timelineId)) {
       errors.push(`事件 ${event.id} 引用了未声明的时间线 ${event.timelineId}`);
+    }
+    if (roleplayTimelineIds.has(event.timelineId)) {
+      if (event.countsAsPlayerTurn !== false || !["CHARACTER_SPAWNED", "ROLEPLAY_TURN_RECORDED"].includes(event.type)) {
+        errors.push(`纯角色扮演时间线包含规则事件 ${event.type}`);
+      }
+      if (event.type === "ROLEPLAY_TURN_RECORDED") roleplayEvents.set(event.id, event);
+    } else if (event.type === "ROLEPLAY_TURN_RECORDED") {
+      errors.push(`角色扮演事件 ${event.id} 引用了冒险时间线`);
     }
     const bucket = byTimeline.get(event.timelineId) ?? [];
     bucket.push(event);
@@ -143,6 +183,23 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
   }
   if (!timelineIds.has(save.activeTimelineId)) {
     errors.push(`activeTimelineId ${save.activeTimelineId} 不在时间线列表中`);
+  }
+  if (roleplayTimelineIds.size > 0) {
+    for (const timelineId of roleplayTimelineIds) {
+      const events = [...(byTimeline.get(timelineId) ?? [])].sort((a, b) => a.seq - b.seq);
+      if (!hasRoleplayRoster(events)) errors.push(`纯角色扮演时间线 ${timelineId} 缺少有效的开场角色名册`);
+    }
+    for (const entry of save.narrativeHistory) {
+      if (!isObject(entry) || typeof entry.timelineId !== "string" || !roleplayTimelineIds.has(entry.timelineId) || entry.turnId === "opening") continue;
+      const [eventId] = Array.isArray(entry.eventIds) && entry.eventIds.length === 1 ? entry.eventIds : [];
+      const event = typeof eventId === "string" ? roleplayEvents.get(eventId) : undefined;
+      if (!event || event.timelineId !== entry.timelineId || event.seq !== entry.seq || event.turnId !== entry.turnId || event.payload?.playerMessage !== entry.playerMessage) {
+        errors.push(`纯角色扮演叙事 ${entry.id} 缺少匹配的回合事件`);
+      } else {
+        roleplayEvents.delete(event.id);
+      }
+    }
+    if (roleplayEvents.size > 0) errors.push(`${roleplayEvents.size} 个纯角色扮演回合缺少叙事记录`);
   }
 
   // ---- 步骤 7：记忆/摘要引用事件存在 ----
@@ -207,7 +264,7 @@ export async function validateSaveFile(input: string | unknown): Promise<Validat
       try {
         for (const timeline of save.timelines) {
           const replayState = createEmptyState(save.world, timeline.id);
-          instantiateQuests(replayState);
+          if (timeline.mode !== "roleplay") instantiateQuests(replayState);
           applyEvents(replayState, (byTimeline.get(timeline.id) ?? []).sort((a, b) => a.seq - b.seq));
           if (!byTimeline.has(timeline.id) && save.meta?.allTimelinesIncluded !== true) warnings.push(`时间线 ${timeline.id} 没有事件；旧版导出可能遗漏了其历史`);
         }
